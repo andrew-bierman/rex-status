@@ -1,0 +1,89 @@
+# rex-status presets for `bellwether run --pty` (format: bellwether README "Watch mode",
+# crates/bellwether-cli/src/preset.rs). Output of the OSC 7501 protocol: Rex docs
+# build/program-status. Merge this file into ~/.config/bellwether/presets.toml; bellwether
+# reads exactly one user file and layers it over its built-ins (restic git apt dnf rsync cargo
+# plus the always-on sudo and ssh).
+#
+# git push needs no preset here: bellwether's built-in `git` preset already reads
+# "Writing objects: NN%" and the HTTPS credential prompts. tests/presets.sh replays a real
+# `git push --progress` capture through the built-in to prove it.
+#
+# Every pattern is checked by `mise run test:presets` against a fixture in tests/fixtures/.
+# The fixture name says whether it is a real capture (*.raw) or hand-written (*.synthetic.raw).
+#
+# How a preset is read: progress regexes run on each output line (and on each \r redraw) with
+# escape sequences stripped; prompt patterns run on the unfinished last line once output pauses.
+# A regex with named groups (?P<done>..) and (?P<total>..) reports done*100/total.
+# Names must be unique across the file; `commands` picks the preset by command basename.
+
+# pytest -v and the default dot output both end each line with "[ 42%]".
+[pytest]
+commands = ["pytest", "py.test"]
+progress = '\[\s*([0-9]{1,3})%\]\s*$'
+blocked = [
+  { pattern = '^(?:\(Pdb\+*\)|ipdb>)\s*$', kind = "question", msg = "Debugger prompt" },
+]
+
+# Opt-in: pytest with `console_output_style = count` prints "[ 5/12]" instead of a percent.
+# bellwether cannot read percent and count from one regex, so this is a separate preset:
+#   bellwether run --pty --preset pytest-count -- pytest
+[pytest-count]
+commands = ["pytest-count"]
+progress = '\[\s*(?P<done>[0-9]+)/(?P<total>[0-9]+)\]\s*$'
+blocked = [
+  { pattern = '^(?:\(Pdb\+*\)|ipdb>)\s*$', kind = "question", msg = "Debugger prompt" },
+]
+
+# make driven by CMake's Makefile generator: "[ 12%] Building C object ...".
+# Plain hand-written Makefiles print no percentage: the tab stays indeterminate-working.
+[make]
+commands = ["make", "gmake"]
+progress = '^\[\s*([0-9]{1,3})%\]'
+
+# npm has no progress line on a TTY (a spinner only), so this preset is prompts only.
+# "Ok to proceed? (y)" is npx / npm exec offering to install a package.
+[npm]
+commands = ["npm", "npx"]
+blocked = [
+  { pattern = '(?i)ok to proceed\? \([yn]\)\s*$', kind = "question", msg = "Install package? (y)" },
+  { pattern = '(?i)enter (?:one-time password|otp)[^:]*:\s*$', kind = "auth", msg = "npm one-time password" },
+]
+
+# pnpm: "Progress: resolved 3, reused 0, downloaded 3, added 3, done". `resolved` keeps growing
+# while dependencies are discovered, so added/resolved is an estimate, not a true percentage.
+[pnpm]
+progress = 'Progress: resolved (?P<total>[0-9]+), reused [0-9]+, downloaded [0-9]+, added (?P<done>[0-9]+)'
+blocked = [
+  { pattern = '\([Yy]/[Nn]\)\s*$', kind = "question" },
+]
+
+# bun install: "Resolving [1/2]" redrawn in place.
+[bun]
+progress = '\[(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
+
+# docker build / docker buildx build --progress=plain: "#7 [builder 3/5] RUN npm ci".
+# In the default TTY UI docker redraws a fancy bar that this cannot read; set
+# BUILDKIT_PROGRESS=plain (docker's own switch) to get step counts.
+[docker]
+progress = '^#[0-9]+ \[(?:[A-Za-z0-9_.-]+ )?(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
+blocked = [
+  { pattern = '^Username:\s*$', kind = "auth", msg = "Docker registry username" },
+]
+
+# Terraform / OpenTofu. The apply approval and variable prompts both end in "Enter a value:",
+# and a single-line pattern cannot tell them apart, so both report kind=permission.
+# There is no total in terraform's text output, so apply has no percentage.
+[terraform]
+commands = ["terraform", "tofu"]
+blocked = [
+  { pattern = '^\s*Enter a value:\s*$', kind = "permission", msg = "Terraform is waiting (type yes to approve)" },
+]
+
+# nix build: "[2/5 built]" (current) or "[1/2/5 built]" (done/running/expected, older).
+# SYNTHETIC-ONLY validation: nix is not installed on the development machine.
+[nix]
+commands = ["nix", "nix-build"]
+progress = '\[(?P<done>[0-9]+)(?:/[0-9]+)?/(?P<total>[0-9]+) built'
+blocked = [
+  { pattern = '\([yY]/[nN]\)\?\s*$', kind = "question" },
+]
