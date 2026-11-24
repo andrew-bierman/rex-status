@@ -5,7 +5,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0
-for part in shell.sh ci-wait.sh presets.sh golden.sh; do
+for part in hygiene.sh shell.sh ci-wait.sh presets.sh golden.sh; do
   if [ "$part" = golden.sh ] && [ "${REX_STATUS_SKIP_GOLDEN:-}" = 1 ]; then echo "== skipping golden.sh"; continue; fi
   echo "== $part"
   "$here/$part" || fail=1

@@ -37,3 +37,7 @@ run = "tests/shell.sh"
 [tasks."test:ci-wait"]
 description = "ci-wait against a fake gh on PATH"
 run = "tests/ci-wait.sh"
+
+[tasks."test:hygiene"]
+description = "Static guards: no home paths in goldens/fixtures, no bare array expansion in shipped scripts"
+run = "tests/hygiene.sh"
