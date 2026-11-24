@@ -1,0 +1,38 @@
+# Everything is installed through mise. Nothing here touches your shell rc files.
+[tools]
+"github:bscott/bellwether" = "0.1.2"          # wrapper, PTY runner and OSC 7501 encoder we build on
+terraform = "1.17.2"                           # real-output capture for the terraform preset
+"pipx:pytest" = "9.2.0"                        # real-output capture for the pytest preset
+"github:fish-shell/fish-shell" = "4.9.3"       # lets us test shell/rex-status.fish here
+cmake = "4.4.4"                               # real-output capture for [ NN%] make
+pnpm = "10.23.0"                               # real-output capture for pnpm
+jq = "latest"
+
+[env]
+# Scratch space lives on the SSD, never in /tmp (RAM).
+TMPDIR = "{{env.HOME}}/.cache/rex-status/tmp"
+XDG_CACHE_HOME = "{{env.HOME}}/.cache/rex-status/xdg-cache"
+
+[tasks.test]
+description = "Run every test: preset replay, shell wrappers, ci-wait and the Rex golden harness"
+run = "tests/run-all.sh"
+
+[tasks."test:golden"]
+description = "Rex golden-file harness (creates throwaway 'spike-rex-status' sessions)"
+run = "tests/golden.sh"
+
+[tasks."test:golden:update"]
+description = "Rewrite golden files from the current behaviour (review the diff before committing)"
+run = "tests/golden.sh --update"
+
+[tasks."test:presets"]
+description = "Replay captured tool output through bellwether with presets/presets.toml"
+run = "tests/presets.sh"
+
+[tasks."test:shell"]
+description = "Wrapper function behaviour (exit codes, signals, TTY gating, opt-out) per shell"
+run = "tests/shell.sh"
+
+[tasks."test:ci-wait"]
+description = "ci-wait against a fake gh on PATH"
+run = "tests/ci-wait.sh"
