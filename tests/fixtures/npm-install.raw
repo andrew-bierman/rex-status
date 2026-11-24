@@ -1,0 +1,3 @@
+[1mnpm[22m [33mwarn[39m [94mdeprecated[39m left-pad@1.3.0: use String.prototype.padStart()
+
+added 3 packages in 200ms

@@ -1,0 +1,20 @@
+# fixture	command (picks the preset by name)	replay.py options	"loose": no golden, assert shape (timing-dependent)
+pytest-v.raw	pytest	
+pytest-v.raw	py.test	
+pytest-count.raw	pytest-count	
+pytest-pdb-1-prompt.raw	pytest	
+make-cmake.raw	make	
+make-cmake.raw	gmake	
+terraform-apply-1-prompt.raw	terraform	
+terraform-apply-1-prompt.raw	tofu	
+terraform-apply-2-approved.raw	terraform	
+git-push.raw	git	--stride 6	loose
+npm-install.raw	npm	
+npx-prompt-1-prompt.raw	npx	
+pnpm-install.raw	pnpm	
+bun-install.raw	bun	
+docker-buildx-plain.synthetic.raw	docker	
+docker-login.synthetic.raw	docker	
+nix-build.synthetic.raw	nix	
+nix-allow.synthetic.raw	nix	
+npm-otp.synthetic.raw	npm	

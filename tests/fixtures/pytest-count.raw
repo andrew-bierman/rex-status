@@ -1,0 +1,19 @@
+[1m======================================= test session starts ========================================[0m
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0 -- /home/user/.local/share/mise/installs/pipx-pytest/9.2.0/pytest/bin/python
+rootdir: /work/py
+[1mcollecting ... [0m[1mcollected 12 items                                                                                 [0m
+
+test_slow.py::test_item[0] [32mPASSED[0m[32m                                                           [ 1/12][0m
+test_slow.py::test_item[1] [32mPASSED[0m[32m                                                           [ 2/12][0m
+test_slow.py::test_item[2] [32mPASSED[0m[32m                                                           [ 3/12][0m
+test_slow.py::test_item[3] [32mPASSED[0m[32m                                                           [ 4/12][0m
+test_slow.py::test_item[4] [32mPASSED[0m[32m                                                           [ 5/12][0m
+test_slow.py::test_item[5] [32mPASSED[0m[32m                                                           [ 6/12][0m
+test_slow.py::test_item[6] [32mPASSED[0m[32m                                                           [ 7/12][0m
+test_slow.py::test_item[7] [32mPASSED[0m[32m                                                           [ 8/12][0m
+test_slow.py::test_item[8] [32mPASSED[0m[32m                                                           [ 9/12][0m
+test_slow.py::test_item[9] [32mPASSED[0m[32m                                                           [10/12][0m
+test_slow.py::test_item[10] [32mPASSED[0m[32m                                                          [11/12][0m
+test_slow.py::test_item[11] [32mPASSED[0m[32m                                                          [12/12][0m
+
+[32m======================================== [32m[1m12 passed[0m[32m in 3.03s[0m[32m ========================================[0m

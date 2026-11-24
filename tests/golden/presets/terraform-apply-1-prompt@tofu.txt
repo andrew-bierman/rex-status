@@ -1,0 +1,3 @@
+working	-	-	-
+blocked	-	permission	Terraform is waiting (type yes to approve)
+done	-	-	-

@@ -1,0 +1,14 @@
+make: Entering directory '/work/cm/build'
+[ 12%] [32mBuilding C object CMakeFiles/a.dir/a.c.o[0m
+[ 25%] [1m[32mLinking C executable a[0m
+[ 25%] Built target a
+[ 37%] [32mBuilding C object CMakeFiles/b.dir/b.c.o[0m
+[ 50%] [1m[32mLinking C executable b[0m
+[ 50%] Built target b
+[ 62%] [32mBuilding C object CMakeFiles/c.dir/c.c.o[0m
+[ 75%] [1m[32mLinking C executable c[0m
+[ 75%] Built target c
+[ 87%] [32mBuilding C object CMakeFiles/d.dir/d.c.o[0m
+[100%] [1m[32mLinking C executable d[0m
+[100%] Built target d
+make: Leaving directory '/work/cm/build'

@@ -1,0 +1,28 @@
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile
+#1 transferring dockerfile: 214B done
+#1 DONE 0.0s
+
+#2 [internal] load metadata for docker.io/library/node:22-alpine
+#2 DONE 0.8s
+
+#3 [builder 1/5] FROM docker.io/library/node:22-alpine
+#3 DONE 0.0s
+
+#4 [builder 2/5] WORKDIR /app
+#4 CACHED
+
+#5 [builder 3/5] COPY package*.json ./
+#5 DONE 0.1s
+
+#6 [builder 4/5] RUN npm ci
+#6 1.204 added 220 packages in 3s
+#6 DONE 3.4s
+
+#7 [builder 5/5] RUN npm run build
+#7 DONE 2.0s
+
+#8 exporting to image
+#8 exporting layers 0.3s done
+#8 DONE 0.3s

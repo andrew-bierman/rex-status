@@ -1,0 +1,19 @@
+[1m======================================= test session starts ========================================[0m
+platform linux -- Python 3.14.8, pytest-9.2.0, pluggy-1.7.0
+rootdir: /work/py
+[1mcollecting ... [0m[1mcollected 1 item                                                                                   [0m
+
+test_fail.py [31mF[0m
+>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> traceback >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_boom[39;49;00m():[90m[39;49;00m
+>       [94massert[39;49;00m [94mFalse[39;49;00m[90m[39;49;00m
+[1m[31mE       assert False[0m
+
+[1m[31mtest_fail.py[0m:2: AssertionError
+>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>> entering PDB >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+>>>>>>>>>>>>>>>>>>>>>>>>>>>> PDB post_mortem (IO-capturing turned off) >>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+> /work/py/test_fail.py(2)test_boom()
+-> assert False
+(Pdb) 

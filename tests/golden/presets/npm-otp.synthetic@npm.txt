@@ -1,0 +1,3 @@
+working	-	-	-
+blocked	-	auth	npm one-time password
+done	-	-	-

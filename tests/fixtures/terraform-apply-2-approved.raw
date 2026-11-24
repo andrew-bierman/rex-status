@@ -1,0 +1,10 @@
+yes
+
+[0m[1mterraform_data.a: Creating...[0m[0m
+[0m[1mterraform_data.a: Creation complete after 0s [id=12d2eb05-ac33-a700-e59f-4214728d32cb][0m
+[0m[1mterraform_data.b: Creating...[0m[0m
+[0m[1mterraform_data.b: Creation complete after 0s [id=e00ff063-8288-2fdc-afd6-f2a16b8986bd][0m
+[0m[1mterraform_data.c: Creating...[0m[0m
+[0m[1mterraform_data.c: Creation complete after 0s [id=0aa64a57-e15a-b6f6-f658-3bf1d03169c0][0m
+[0m[1m[32m
+Apply complete! Resources: 3 added, 0 changed, 0 destroyed.[0m

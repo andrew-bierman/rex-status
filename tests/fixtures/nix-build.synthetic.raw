@@ -1,0 +1,3 @@
+this derivation will be built:
+  /nix/store/x-demo.drv
+[35;1m[0/1 built][0m[K[35;1m[0/1 built][0m building demo (configurePhase)[K[35;1m[1/3 built][0m building demo (buildPhase)[K[35;1m[2/3 built][0m building demo (installPhase)[K[35;1m[3/3 built][0m
