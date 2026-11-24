@@ -1,0 +1,98 @@
+# rex-status for fish. Source this from your own config.fish (shell/install.sh prints the line).
+# Same behaviour as rex-status.bash; see that file for the full description.
+#
+# Opt out for one command:  BELLWETHER=0 make test     (or REX_STATUS=0)
+# Change the allowlist:     set -g REX_STATUS_COMMANDS make pytest   (before sourcing)
+
+set -q REX_STATUS_COMMANDS; or set -g REX_STATUS_COMMANDS pytest py.test make npm pnpm bun docker terraform nix git cargo
+
+function _rex_status_takes_value
+    switch "$argv[1]:$argv[2]"
+        case 'git:-C' 'git:-c' 'docker:-H' 'docker:--host' 'docker:--context' 'docker:-c' 'docker:--config' 'docker:--log-level' 'docker:-l'
+            return 0
+    end
+    return 1
+end
+
+function _rex_status_wants
+    set -l cmd $argv[1]
+    set -e argv[1]
+    set -l sub ''
+    set -l sub2 ''
+    set -l skip 0
+    set -l n 0
+    for a in $argv
+        if test $skip = 1
+            set skip 0
+            continue
+        end
+        if test "$a" = --
+            break
+        end
+        if string match -q -- '-*' $a
+            if _rex_status_takes_value $cmd $a
+                set skip 1
+            end
+            continue
+        end
+        set n (math $n + 1)
+        if test $n = 1
+            set sub $a
+        else
+            set sub2 $a
+            break
+        end
+    end
+    switch $cmd
+        case pytest py.test make
+            return 0
+        case npm pnpm bun
+            switch $sub
+                case install i ci add test t build
+                    return 0
+                case run run-script
+                    switch $sub2
+                        case build test lint typecheck check compile
+                            return 0
+                    end
+            end
+        case docker
+            switch $sub
+                case build pull push
+                    return 0
+                case buildx
+                    test "$sub2" = build; and return 0
+            end
+        case terraform
+            contains -- $sub apply plan init destroy; and return 0
+        case nix
+            contains -- $sub build flake; and return 0
+        case git
+            contains -- $sub push pull fetch clone; and return 0
+        case cargo
+            contains -- $sub build b test t check c clippy install doc bench; and return 0
+        case '*'
+            return 0
+    end
+    return 1
+end
+
+function _rex_status_run
+    set -l cmd $argv[1]
+    set -e argv[1]
+    if test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0; or not isatty stdout
+        or not command -q bellwether; or not _rex_status_wants $cmd $argv
+        command $cmd $argv
+        return $status
+    end
+    command bellwether run --pty -- $cmd $argv
+    return $status
+end
+
+if test "$REX_STATUS" != 0
+    for c in $REX_STATUS_COMMANDS
+        function $c --wraps $c --inherit-variable c
+            _rex_status_run $c $argv
+        end
+    end
+end
