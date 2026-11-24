@@ -14,6 +14,7 @@
 #   REX_STATUS_EMIT_ARGS="--stdout"   pass extra flags to `bellwether emit` (used by the tests)
 #   REX_STATUS_BELLWETHER=PATH        bellwether binary (default: bellwether on PATH)
 set -u
+# Empty-array expansions use ${repo[@]+"${repo[@]}"}: plain "${repo[@]}" aborts under set -u on bash < 4.4.
 
 BW=${REX_STATUS_BELLWETHER:-bellwether}
 mode=run target= repo=()
@@ -76,17 +77,17 @@ finish_cancelled() {
 if [ "$mode" = run ]; then
   if [ -z "$target" ]; then
     branch=$(git branch --show-current 2>/dev/null)
-    target=$(gh run list "${repo[@]}" ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null)
+    target=$(gh run list ${repo[@]+"${repo[@]}"} ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null)
     [ -n "$target" ] && [ "$target" != null ] || { echo "ci-wait: no workflow run found${branch:+ for branch $branch}" >&2; exit 1; }
   fi
-  info=$(gh run view "$target" "${repo[@]}" --json workflowName,displayTitle --jq '.workflowName + "\t" + .displayTitle' 2>/dev/null)
+  info=$(gh run view "$target" ${repo[@]+"${repo[@]}"} --json workflowName,displayTitle --jq '.workflowName + "\t" + .displayTitle' 2>/dev/null)
   wf=${info%%$'\t'*} title=${info#*$'\t'}
   ID=ci/$(slug "${wf:-run-$target}")
   emit working "${wf:-Run $target}: ${title:-waiting}"
-  watch gh run watch "$target" "${repo[@]}" --exit-status
+  watch gh run watch "$target" ${repo[@]+"${repo[@]}"} --exit-status
   rc=$?
   [ -n "$cancelled" ] && finish_cancelled
-  concl=$(gh run view "$target" "${repo[@]}" --json conclusion --jq '.conclusion' 2>/dev/null)
+  concl=$(gh run view "$target" ${repo[@]+"${repo[@]}"} --json conclusion --jq '.conclusion' 2>/dev/null)
   case ${concl:-} in
     success | neutral | skipped) emit done "${wf:-Run $target}: ${concl}" ;;
     "") if [ "$rc" = 0 ]; then emit done "${wf:-Run $target}: finished"; else emit error "${wf:-Run $target}: failed (exit $rc)"; fi ;;
@@ -96,12 +97,12 @@ if [ "$mode" = run ]; then
 fi
 
 # pr mode
-num=$(gh pr view ${target:+"$target"} "${repo[@]}" --json number --jq .number 2>/dev/null)
+num=$(gh pr view ${target:+"$target"} ${repo[@]+"${repo[@]}"} --json number --jq .number 2>/dev/null)
 ID=ci/pr-${num:-checks}
 emit working "Waiting for checks on PR ${num:-?}"
-watch gh pr checks ${target:+"$target"} "${repo[@]}" --watch
+watch gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --watch
 rc=$?
 [ -n "$cancelled" ] && finish_cancelled
-summary=$(gh pr checks ${target:+"$target"} "${repo[@]}" --json bucket --jq '[.[].bucket] | group_by(.) | map("\(length) \(.[0])") | join(", ")' 2>/dev/null)
+summary=$(gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --json bucket --jq '[.[].bucket] | group_by(.) | map("\(length) \(.[0])") | join(", ")' 2>/dev/null)
 if [ "$rc" = 0 ]; then emit done "PR ${num:-?}: ${summary:-checks passed}"; else emit error "PR ${num:-?}: ${summary:-checks failed} (exit $rc)"; fi
 exit "$rc"

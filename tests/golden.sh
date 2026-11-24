@@ -82,7 +82,7 @@ run_scenario() {
 
   local json
   json=$(rex session new "$LABEL" --keep-open --json --cwd "$ROOT" -- \
-    env REX_STATUS_ROOT="$ROOT" PATH="$ROOT/tests/fake-bin:$PATH" XDG_CONFIG_HOME="$XDG" \
+    env REX_STATUS_ROOT="$ROOT" REX_STATUS_RC_LOG="$dir/rc.log" PATH="$ROOT/tests/fake-bin:$PATH" XDG_CONFIG_HOME="$XDG" \
     bash --noprofile --rcfile "$ROOT/tests/golden-rc.bash" -i) || { echo "FAIL $name: cannot create session"; return 1; }
   SID=$(printf '%s' "$json" | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["session_id"])')
   CREATED+=("$SID")
@@ -93,21 +93,24 @@ run_scenario() {
   local i
   for ((i = 0; i < 100; i++)); do grep -q client_connected "$EV" 2>/dev/null && break; sleep 0.1; done
 
+  local bad=0   # set when any wait times out; such a run is never recorded as golden
   send_line "$SCENARIO_CMD"
-  if declare -F scenario_drive >/dev/null; then scenario_drive || { echo "FAIL $name: scenario_drive timed out"; }; fi
-  if ! wait_report "$SCENARIO_END" 40; then echo "FAIL $name: end state never reported"; fi
+  if declare -F scenario_drive >/dev/null; then scenario_drive || { echo "FAIL $name: scenario_drive timed out"; bad=1; }; fi
+  if ! wait_report "$SCENARIO_END" 40; then echo "FAIL $name: end state never reported"; bad=1; fi
   sleep 1.2   # let trailing events (program_status_removed, ...) arrive
   rex block call -s "$SID" -b "$BLK" program_status >"$dir/snapshot.json" 2>"$dir/snapshot.err"
-  # exit status of the command, from the shell itself
-  send_line "echo rc=\$? > $dir/rc"
-  for ((i = 0; i < 100; i++)); do [ -s "$dir/rc" ] && break; sleep 0.1; done
-  rc=$(cat "$dir/rc" 2>/dev/null || echo rc=unknown)
+  # exit status of the command, from the shell itself: golden-rc.bash logs "rc=N" at every prompt.
+  # The first line is the initial prompt; the second is the prompt after the wrapped command.
+  for ((i = 0; i < 100; i++)); do [ "$(wc -l <"$dir/rc.log" 2>/dev/null || echo 0)" -ge 2 ] && break; sleep 0.1; done
+  rc=$(sed -n 2p "$dir/rc.log" 2>/dev/null)
+  if [ -z "$rc" ]; then rc=rc=unknown; echo "FAIL $name: shell prompt never returned"; bad=1; fi
   rex block capture -s "$SID" -b "$BLK" >"$dir/screen.txt" 2>&1
   kill "$EVPID" 2>/dev/null; wait "$EVPID" 2>/dev/null; EVPID=
   rex session kill "$SID" >/dev/null 2>&1
   CREATED=("${CREATED[@]/$SID}")
 
-  python3 -I "$ROOT/tests/normalize.py" "$EV" --snapshot "$dir/snapshot.json" --rc "$rc" --name "$name" >"$dir/actual.txt"
+  REX_STATUS_ROOT="$ROOT" python3 -I "$ROOT/tests/normalize.py" "$EV" --snapshot "$dir/snapshot.json" --rc "$rc" --name "$name" >"$dir/actual.txt"
+  [ "$bad" = 1 ] && { echo "FAIL $name: incomplete run; golden file not compared or updated"; return 1; }
   local golden=$ROOT/tests/golden/$name.txt
   if [ "$UPDATE" = 1 ]; then
     cp "$dir/actual.txt" "$golden"; echo "UPDATED $name"; return 0

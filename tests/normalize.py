@@ -11,6 +11,7 @@ Everything else (clients connecting, titles, process changes) is noise for this 
 Columns: id, state, progress, kind, app, msg ('-' means absent, '(root)' is the root record).
 """
 import json
+import os
 import re
 import sys
 
@@ -18,6 +19,10 @@ DURATION = re.compile(r"\b(?:\d+h )?(?:\d+m )?\d+(?:\.\d+)?(?:ms|s)\b")
 
 
 def clean(msg):
+    # The checkout path differs per machine; scenarios pass it as $REX_STATUS_ROOT.
+    root = os.environ.get("REX_STATUS_ROOT")
+    if root:
+        msg = msg.replace(root, "<ROOT>")
     return DURATION.sub("<T>", msg)
 
 
