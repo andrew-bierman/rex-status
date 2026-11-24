@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# ci-wait: wait for GitHub Actions through `gh`, and show it in the Rex tab (OSC 7501, Rex docs
+# build/program-status) as a record `ci/<workflow>`: working while it runs, then done or error.
+# Reports go through `bellwether emit`; this script writes no escape sequences itself.
+#
+#   ci-wait [run] [RUN_ID] [-R OWNER/REPO]   watch one workflow run (default: newest run of this branch)
+#   ci-wait pr [PR] [-R OWNER/REPO]          watch a pull request's checks (default: this branch's PR)
+#
+# Wraps `gh run watch --exit-status` / `gh pr checks --watch`. Their output is untouched; exit
+# status is theirs (0 passed, non-zero failed). Ctrl-C / SIGTERM: reports idle (cancelled) and
+# exits 130 / 143.
+#
+# Environment: BELLWETHER=0 silences reports (bellwether's own switch).
+#   REX_STATUS_EMIT_ARGS="--stdout"   pass extra flags to `bellwether emit` (used by the tests)
+#   REX_STATUS_BELLWETHER=PATH        bellwether binary (default: bellwether on PATH)
+set -u
+
+BW=${REX_STATUS_BELLWETHER:-bellwether}
+mode=run target= repo=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    run | pr) mode=$1 ;;
+    -R | --repo) repo=(-R "${2:?-R needs OWNER/REPO}"); shift ;;
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "ci-wait: unknown option $1" >&2; exit 2 ;;
+    *) target=$1 ;;
+  esac
+  shift
+done
+
+command -v gh >/dev/null 2>&1 || { echo "ci-wait: gh not found" >&2; exit 127; }
+command -v "$BW" >/dev/null 2>&1 || BW=
+
+ID=ci
+# emit STATE MSG [bellwether emit flags...]. Reporting must never change the exit status.
+emit() {
+  [ -n "$BW" ] || return 0
+  local state=$1 msg=$2
+  shift 2
+  # shellcheck disable=SC2086
+  "$BW" emit "$state" --app ci --id "$ID" --msg "$msg" "$@" ${REX_STATUS_EMIT_ARGS:-} 2>/dev/null || true
+}
+
+# A record id segment is [A-Za-z0-9_.+-]{1,32}.
+slug() {
+  local s
+  s=$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.+\n-' '-' | sed 's/--*/-/g;s/^-//;s/-$//' | cut -c1-32)
+  printf '%s' "${s:-run}"
+}
+
+child=
+cancelled=
+on_signal() {
+  cancelled=$1
+  [ -n "$child" ] && kill -TERM "$child" 2>/dev/null
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+watch() { # runs the gh watch command in the background so a signal can be handled, keeps its status
+  "$@" &
+  child=$!
+  local rc
+  wait "$child"; rc=$?
+  # a trapped signal interrupts `wait` itself; wait again for the real status
+  while [ -n "$cancelled" ] && kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done
+  child=
+  return "$rc"
+}
+
+finish_cancelled() {
+  emit idle "Cancelled while waiting for CI"
+  exit "$cancelled"
+}
+
+if [ "$mode" = run ]; then
+  if [ -z "$target" ]; then
+    branch=$(git branch --show-current 2>/dev/null)
+    target=$(gh run list "${repo[@]}" ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null)
+    [ -n "$target" ] && [ "$target" != null ] || { echo "ci-wait: no workflow run found${branch:+ for branch $branch}" >&2; exit 1; }
+  fi
+  info=$(gh run view "$target" "${repo[@]}" --json workflowName,displayTitle --jq '.workflowName + "\t" + .displayTitle' 2>/dev/null)
+  wf=${info%%$'\t'*} title=${info#*$'\t'}
+  ID=ci/$(slug "${wf:-run-$target}")
+  emit working "${wf:-Run $target}: ${title:-waiting}"
+  watch gh run watch "$target" "${repo[@]}" --exit-status
+  rc=$?
+  [ -n "$cancelled" ] && finish_cancelled
+  concl=$(gh run view "$target" "${repo[@]}" --json conclusion --jq '.conclusion' 2>/dev/null)
+  case ${concl:-} in
+    success | neutral | skipped) emit done "${wf:-Run $target}: ${concl}" ;;
+    "") if [ "$rc" = 0 ]; then emit done "${wf:-Run $target}: finished"; else emit error "${wf:-Run $target}: failed (exit $rc)"; fi ;;
+    *) emit error "${wf:-Run $target}: $concl" ;;
+  esac
+  exit "$rc"
+fi
+
+# pr mode
+num=$(gh pr view ${target:+"$target"} "${repo[@]}" --json number --jq .number 2>/dev/null)
+ID=ci/pr-${num:-checks}
+emit working "Waiting for checks on PR ${num:-?}"
+watch gh pr checks ${target:+"$target"} "${repo[@]}" --watch
+rc=$?
+[ -n "$cancelled" ] && finish_cancelled
+summary=$(gh pr checks ${target:+"$target"} "${repo[@]}" --json bucket --jq '[.[].bucket] | group_by(.) | map("\(length) \(.[0])") | join(", ")' 2>/dev/null)
+if [ "$rc" = 0 ]; then emit done "PR ${num:-?}: ${summary:-checks passed}"; else emit error "PR ${num:-?}: ${summary:-checks failed} (exit $rc)"; fi
+exit "$rc"
