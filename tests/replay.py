@@ -4,7 +4,7 @@ segments so bellwether's 200 ms progress throttle sees the same cadence a slow t
 
 usage: replay.py FIXTURE [--pause SECONDS] [--tail-pause SECONDS] [--stride N]
 
-Every Nth segment (default 1) is followed by --pause (default 0.22 s). The fixture is written
+Every Nth segment (default 1) is followed by --pause (default 0.3 s). The fixture is written
 byte for byte; only the timing is invented.
 """
 import re
@@ -13,7 +13,7 @@ import time
 
 args = sys.argv[1:]
 path = args.pop(0)
-opts = {"--pause": 0.22, "--tail-pause": 0.4, "--stride": 1}
+opts = {"--pause": 0.3, "--tail-pause": 0.6, "--stride": 1}
 while args:
     k = args.pop(0)
     opts[k] = float(args.pop(0)) if k != "--stride" else int(args.pop(0))

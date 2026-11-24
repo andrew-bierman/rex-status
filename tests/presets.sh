@@ -33,6 +33,23 @@ for line in sys.stdin:
         print(row)
     last = row'; }
 
+# replay: run the current $fixture/$cmd/$opts through bellwether into $RUN/$name.txt
+replay() {
+  # shellcheck disable=SC2086
+  XDG_CONFIG_HOME=$RUN/xdg bellwether run --pty --stdout -- "$RUN/bin/$cmd" "$ROOT/tests/fixtures/$fixture" $opts </dev/null 2>"$RUN/$name.err" |
+    bellwether decode | fmt >"$RUN/$name.txt"
+}
+
+loose_ok() { python3 -I - "$1" <<'PY'
+import sys
+rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])]
+prog = [int(r[1]) for r in rows if r[0] == "working" and r[1] != "-"]
+ok = (rows[0][0] == "working" and rows[-1][0] == "done" and prog == sorted(prog)
+      and len(set(prog)) >= 5 and prog[-1] == 100)
+sys.exit(0 if ok else 1)
+PY
+}
+
 fail=0 ran=0
 while IFS=$'\t' read -r -u 3 fixture cmd opts mode; do
   case $fixture in '#'* | '') continue ;; esac
@@ -42,23 +59,20 @@ while IFS=$'\t' read -r -u 3 fixture cmd opts mode; do
     [ $hit = 1 ] || continue
   fi
   ln -sf "$ROOT/tests/replay.py" "$RUN/bin/$cmd"
-  # shellcheck disable=SC2086
-  XDG_CONFIG_HOME=$RUN/xdg bellwether run --pty --stdout -- "$RUN/bin/$cmd" "$ROOT/tests/fixtures/$fixture" $opts </dev/null 2>"$RUN/$name.err" |
-    bellwether decode | fmt >"$RUN/$name.txt"
   golden=$ROOT/tests/golden/presets/$name.txt
+  replay
+  # Replay timing sits near bellwether's 200 ms progress throttle and 150 ms prompt-stability
+  # window, so a loaded machine can drop records. Retry a mismatch once before failing.
+  if [ "$UPDATE" != 1 ] && { if [ "${mode:-}" = loose ]; then ! loose_ok "$RUN/$name.txt"; else [ -f "$golden" ] && ! diff -q "$golden" "$RUN/$name.txt" >/dev/null; fi; }; then
+    echo "RETRY $name (timing-sensitive replay differed; running once more)"
+    replay
+  fi
   ran=$((ran + 1))
   if [ "${mode:-}" = loose ]; then
     # Replayed in bursts (--stride), so which intermediate percentages survive bellwether's 200 ms
     # throttle varies run to run. Assert the shape instead: working first, done last, percentages
     # never go backwards, at least 5 distinct values, and 100 is reached.
-    if python3 -I - "$RUN/$name.txt" <<'PY'
-import sys
-rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])]
-prog = [int(r[1]) for r in rows if r[0] == "working" and r[1] != "-"]
-ok = (rows[0][0] == "working" and rows[-1][0] == "done" and prog == sorted(prog)
-      and len(set(prog)) >= 5 and prog[-1] == 100)
-sys.exit(0 if ok else 1)
-PY
+    if loose_ok "$RUN/$name.txt"
     then echo "PASS $name (loose: shape only)"; else echo "FAIL $name (loose)"; cat "$RUN/$name.txt"; fail=1; fi
     rm -f "$golden"
     continue

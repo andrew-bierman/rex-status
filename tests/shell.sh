@@ -3,7 +3,7 @@
 # (script(1)) so "stdout is a TTY" is genuinely true. OSC 7501 reports are read back out of the
 # pty log. Covers: TTY gating, BELLWETHER=0 opt-out, exit codes, fatal signals, the subcommand
 # allowlist, nesting ids (BELLWETHER_PARENT_ID), and install.sh not touching rc files.
-# bash always; fish when installed (mise provides it); zsh is UNTESTED (not installed here).
+# bash always; fish and zsh when installed (mise provides both).
 #
 #   tests/shell.sh
 set -u
@@ -38,8 +38,9 @@ run_in() {
   case $kind in
     bash) inner=$(printf 'bash --noprofile --norc -c %q' ". '$ROOT/shell/rex-status.bash'; $cmd") ;;
     fish) inner=$(printf 'fish --no-config -c %q' "source '$ROOT/shell/rex-status.fish'; $cmd") ;;
+    zsh) inner=$(printf 'zsh -f -c %q' "source '$ROOT/shell/rex-status.zsh'; $cmd") ;;
   esac
-  script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
+  PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
   RC=$?
 }
 
@@ -54,8 +55,12 @@ check() { # name kind cmd want_rc want_osc(newline-joined, or NONE)
 
 shells=(bash)
 command -v fish >/dev/null && shells+=(fish) || echo "SKIP fish: not installed (mise install)"
-command -v zsh >/dev/null && echo "NOTE zsh is installed but shell/rex-status.zsh has no test here yet"
-echo "NOTE zsh: UNTESTED"
+command -v zsh >/dev/null && shells+=(zsh) || echo "SKIP zsh: not installed (mise install); the zsh snippet is then UNTESTED"
+
+# A mise-shim-like bellwether: found on PATH, but exits 1 without running anything.
+STUB=$RUN/broken-bellwether; mkdir -p "$STUB"
+printf '#!/bin/sh\necho "mise ERROR No version is set for shim: bellwether" >&2\nexit 1\n' >"$STUB/bellwether"
+chmod +x "$STUB/bellwether"
 
 for k in "${shells[@]}"; do
   S='working
@@ -63,6 +68,10 @@ done'
   check "tty: wrapped make reports working then done (rc 0)" "$k" 'make ok' 0 "$S"
   check "tty: failure keeps the exit code and reports error" "$k" 'make fail' 2 "working
 error"
+  check "stderr redirected: plain command (fd 2 would otherwise become a pty)" "$k" 'make ok 2>/dev/null' 0 NONE
+  check "stdin redirected: plain command (fd 0 would otherwise become a pty)" "$k" 'make ok </dev/null' 0 NONE
+  EXTRA_PATH=$STUB check "broken bellwether (shim, no version): command still runs, rc kept" "$k" 'make ok' 0 NONE
+  EXTRA_PATH=$STUB check "broken bellwether: failing command keeps its exit code" "$k" 'make fail' 2 NONE
   check "stdout piped: plain command, no reports" "$k" 'make ok | cat' 0 NONE
   check "stdout redirected: plain command, no reports" "$k" 'make ok > /dev/null' 0 NONE
   check "BELLWETHER=0: no reports, same exit code" "$k" 'BELLWETHER=0 make fail' 2 NONE
@@ -79,6 +88,23 @@ done"
 done id=build/make"
 done
 
+# definition safety, no pty needed: an alias for a wrapped name must not break sourcing, an existing
+# function (lazy-loader) must survive, and a hostile REX_STATUS_COMMANDS entry must not execute
+for k in "${shells[@]}"; do
+  S=$ROOT/shell/rex-status.$k
+  case $k in
+    bash) cmd="shopt -s expand_aliases; alias make='make -j4'; npm() { echo lazy; }; REX_STATUS_COMMANDS='make npm foo;echo PWNED'; . '$S'; declare -F make; npm"; sh=(bash --noprofile --norc -c "$cmd") ;;
+    zsh) cmd="alias make='make -j4'; npm() { echo lazy; }; REX_STATUS_COMMANDS='make npm foo;echo PWNED'; source '$S'; (( \$+functions[make] )) && echo make; npm"; sh=(zsh -f -c "$cmd") ;;
+    fish) cmd="function npm; echo lazy; end; set -g REX_STATUS_COMMANDS make npm 'foo;echo PWNED'; source '$S'; functions -q make; and echo make; npm"; sh=(fish --no-config -c "$cmd") ;;
+  esac
+  out=$("${sh[@]}" 2>"$RUN/defs.err"); err=$(cat "$RUN/defs.err")
+  if [ "$out" = "make
+lazy" ]; then ok "$k: alias does not break sourcing, existing function kept, no code from a bad name"
+  else bad "$k: definition safety" "stdout: $out" "stderr: $err"; fi
+  case $err in *"invalid command name"*) ok "$k: invalid command name is reported" ;; *) bad "$k: invalid name not reported" "stderr: $err" ;; esac
+  case $err in *"syntax error"*) bad "$k: alias caused a syntax error" "$err" ;; esac
+done
+
 # the allowlist table itself, no pty needed
 want() { # kind expect(0|1) cmd args...
   local kind=$1 exp=$2 got
@@ -86,6 +112,7 @@ want() { # kind expect(0|1) cmd args...
   case $kind in
     bash) bash --noprofile --norc -c ". '$ROOT/shell/rex-status.bash'; _rex_status_wants \"\$@\"" _ "$@"; got=$? ;;
     fish) fish --no-config -c "source '$ROOT/shell/rex-status.fish'; _rex_status_wants \$argv" "$@" 2>/dev/null; got=$? ;;
+    zsh) zsh -f -c "source '$ROOT/shell/rex-status.zsh'; _rex_status_wants \"\$@\"" _ "$@"; got=$? ;;
   esac
   if [ "$got" = "$exp" ]; then ok "$kind allowlist: $* -> $exp"; else bad "$kind allowlist: $*" "got $got want $exp"; fi
 }
