@@ -55,7 +55,6 @@ error id=ci/pr-17 app=ci msg=PR 17: 1 fail, 2 pass (exit 1)" -- FAKE_GH_CONCLUSI
 t "BELLWETHER=0: no reports, same exit status" 1 "" -- BELLWETHER=0 FAKE_GH_CONCLUSION=failure "$CW" run
 
 # Ctrl-C / SIGTERM while watching: idle (cancelled), exit 143 for TERM
-: > "$RUN/cancel.out"
 FAKE_GH_WATCH_SLEEP=31.7 "$CW" run >"$RUN/cancel.out" 2>/dev/null &
 pid=$!
 for _ in $(seq 50); do grep -q 'Refreshing' "$RUN/cancel.out" 2>/dev/null && break; sleep 0.1; done

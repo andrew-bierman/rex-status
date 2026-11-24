@@ -18,7 +18,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}
 export TMPDIR=${TMPDIR:-$HOME/.cache/rex-status/tmp}
 mkdir -p "$RUN" "$TMPDIR"
-LABEL=spike-rex-status
+LABEL=${REX_STATUS_GOLDEN_LABEL:-spike-rex-status}
 UPDATE=0
 names=()
 CREATED=()
