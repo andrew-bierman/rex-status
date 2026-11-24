@@ -66,9 +66,8 @@ for the reports, and a Rex golden scenario like `tests/scenarios/success.sh`.
    not wrapped. It must write a child id (for example `shell/<cmd>`), never the root record, for
    the overwrite reason in `docs/DESIGN.md`. Needs shell code written from scratch, since
    zsh-auto-notify is GPL-3.0.
-3. **A tested zsh snippet.** `shell/rex-status.zsh` is written but untested: zsh is not
-   installed on the development machine and mise has no zsh. Add a CI job or a one-off machine
-   that has it, and run the same table as `tests/shell.sh`.
+3. **zsh on macOS.** `tests/shell.sh` runs the zsh snippet under zsh 5.8 (static build from
+   `romkatv/zsh-bin`, installed by mise). Run the same table on the Mac's zsh 5.9.
 4. **Wrapper without functions**: a `PATH` shim directory of tiny scripts for the allowlist,
    so editors, `make` recipes and agents' non-interactive shells are covered too. Trade-off:
    recursion guards and surprise when the shim shadows a version manager's shim.

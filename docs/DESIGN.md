@@ -63,7 +63,13 @@ Why each condition:
 - A function only exists in the shell that sourced it. `make` called from a script, a Makefile,
   `xargs`, an editor task or an agent's non-interactive shell is not wrapped. This is the price
   of not shimming `PATH`.
-- Aliases and other functions of the same name are replaced (bash, zsh) or shadowed (fish).
+- An existing function of the same name is kept and skipped with a warning (bash, zsh, fish), so
+  the snippet must be sourced before lazy-loaders. An alias does not break sourcing (bash uses
+  the `function NAME` form; zsh assigns through `$functions`). Names are validated before
+  `eval`.
+- Wrapping requires fds 0, 1 and 2 to be terminals (bellwether `--pty` replaces all three) and a
+  working bellwether (`--version` probe; a mise shim with no active version exits 1).
+- `kill -9` of bellwether leaves a stale `working` record: no final report is emitted.
 - Under `--pty` there is no job control (Ctrl-Z does nothing) and the command's stdout is a
   pty (bellwether `NOTES.md`, "Known limitations").
 
