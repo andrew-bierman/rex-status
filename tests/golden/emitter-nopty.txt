@@ -1,0 +1,13 @@
+# scenario: emitter-nopty
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	working	-	-	outer	emitter
+(root)	working	-	-	emitter	Thinking
+(root)	blocked	-	permission	emitter	Run a command?
+(root)	working	-	-	emitter	Working
+(root)	idle	-	-	emitter	Ready
+(root)	done	-	-	outer	Finished in <T>
+## snapshot (rex block call program_status, after the run)
+(root)	done	-	-	outer	Finished in <T>
+## exit status of the wrapped command
+rc=0

@@ -1,0 +1,11 @@
+# scenario: blocked
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	working	-	-	terraform	terraform apply
+(root)	blocked	-	permission	terraform	Terraform is waiting (type yes to approve)
+(root)	working	-	-	terraform	terraform apply
+(root)	done	-	-	terraform	Finished in <T>
+## snapshot (rex block call program_status, after the run)
+(root)	done	-	-	terraform	Finished in <T>
+## exit status of the wrapped command
+rc=0

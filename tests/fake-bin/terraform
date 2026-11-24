@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Fake `terraform apply`: plan, the approval prompt left unfinished on its last line, then apply.
+[ "${1:-}" = apply ] || exit 0
+printf 'Plan: 2 to add, 0 to change, 0 to destroy.\n\nDo you want to perform these actions?\n  Terraform will perform the actions described above.\n  Only '"'"'yes'"'"' will be accepted to approve.\n\n  Enter a value: '
+read -r ans
+if [ "$ans" = yes ]; then
+  printf '\nterraform_data.a: Creating...\n'; sleep 0.35
+  printf 'terraform_data.a: Creation complete after 0s\n\nApply complete! Resources: 2 added, 0 changed, 0 destroyed.\n'
+  exit 0
+fi
+printf '\nApply cancelled.\n'; exit 1

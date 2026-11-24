@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stands in for a program that reports OSC 7501 itself (Claude Code, Codex, ...): root-record reports,
+# written to its stdout/terminal like the real ones. Honest limit: this is a stand-in, not the real thing.
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+printf '\033]7501;state=working:app=emitter:msg=%s\033\\' "$(b64 'Thinking')"; sleep 0.5
+printf '\033]7501;state=blocked:kind=permission:app=emitter:msg=%s\033\\' "$(b64 'Run a command?')"; sleep 0.5
+printf '\033]7501;state=working:app=emitter:msg=%s\033\\' "$(b64 'Working')"; sleep 0.5
+printf '\033]7501;state=idle:app=emitter:msg=%s\033\\' "$(b64 'Ready')"; sleep 0.3
+exit 0

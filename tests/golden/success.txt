@@ -1,0 +1,13 @@
+# scenario: success
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	working	-	-	make	make ok
+(root)	working	25	-	make	make ok
+(root)	working	50	-	make	make ok
+(root)	working	75	-	make	make ok
+(root)	working	100	-	make	make ok
+(root)	done	-	-	make	Finished in <T>
+## snapshot (rex block call program_status, after the run)
+(root)	done	-	-	make	Finished in <T>
+## exit status of the wrapped command
+rc=0

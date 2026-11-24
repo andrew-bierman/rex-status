@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fake `make` for the golden harness: CMake-style "[ NN%]" lines paced above bellwether's 200 ms throttle.
+case "${1:-ok}" in
+  ok)   for p in 25 50 75 100; do printf '[%3d%%] Building C object CMakeFiles/demo.dir/f%s.c.o\n' "$p" "$p"; sleep 0.35; done; exit 0 ;;
+  fail) for p in 25 50; do printf '[%3d%%] Building C object CMakeFiles/demo.dir/f%s.c.o\n' "$p" "$p"; sleep 0.35; done
+        echo "make: *** [Makefile:7: all] Error 2"; exit 2 ;;
+  slow) printf '[ 25%%] Building C object CMakeFiles/demo.dir/f.c.o\n'; sleep 60; exit 0 ;;
+  selfterm) kill -TERM $$; sleep 5 ;;
+  *)    exit 0 ;;
+esac

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Fake `pytest -v`: percent per test, then a failure summary and exit 1.
+for p in 33 66; do printf 'test_demo.py::test_%s PASSED%*s[%3d%%]\n' "$p" 10 "" "$p"; sleep 0.35; done
+printf 'test_demo.py::test_boom FAILED%*s[100%%]\n' 10 ""
+sleep 0.35
+echo "=== 1 failed, 2 passed in 1.05s ==="
+exit 1

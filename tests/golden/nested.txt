@@ -1,0 +1,16 @@
+# scenario: nested
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+build	working	-	-	outer	bash -c '. /home/andrewbierman/Code/rex-status/shell/rex-status.bash; make ok'
+build/make	working	-	-	make	make ok
+build/make	working	25	-	make	make ok
+build/make	working	50	-	make	make ok
+build/make	working	75	-	make	make ok
+build/make	working	100	-	make	make ok
+build/make	done	-	-	make	Finished in <T>
+build	done	-	-	outer	Finished in <T>
+## snapshot (rex block call program_status, after the run)
+build	done	-	-	outer	Finished in <T>
+build/make	done	-	-	make	Finished in <T>
+## exit status of the wrapped command
+rc=0

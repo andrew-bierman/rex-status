@@ -1,0 +1,12 @@
+# scenario: failure
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	working	-	-	pytest	pytest -v
+(root)	working	33	-	pytest	pytest -v
+(root)	working	66	-	pytest	pytest -v
+(root)	working	100	-	pytest	pytest -v
+(root)	error	-	-	pytest	Exited 1 after <T>
+## snapshot (rex block call program_status, after the run)
+(root)	error	-	-	pytest	Exited 1 after <T>
+## exit status of the wrapped command
+rc=1
