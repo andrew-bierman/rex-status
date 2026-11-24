@@ -5,6 +5,8 @@
 # so the Rex tab shows OSC 7501 status (Rex docs: build/program-status).
 # Otherwise (pipes, redirects, scripts, CI) it is a plain `command CMD ...`.
 #
+# Wrapped only when stdin, stdout and stderr are all terminals (and bellwether runs).
+#
 # Opt out for one command:  BELLWETHER=0 make test     (or REX_STATUS=0)
 # Opt out entirely:         set REX_STATUS=0 before sourcing, or `unset -f make npm ...`
 # Change the allowlist:     REX_STATUS_COMMANDS="make pytest" before sourcing.
@@ -63,11 +65,15 @@ _rex_status_wants() {
   return 1
 }
 
+# Wrap only when stdin, stdout AND stderr are all terminals: `bellwether run --pty` gives the
+# child a fresh pty for all three, so `make 2>err.log` or `tool </dev/null` would otherwise
+# change behaviour. bellwether must also actually work here: a mise shim for a tool with no
+# active version is found by `command -v` but exits 1 without running anything, so probe it.
 _rex_status_run() {
   local cmd=$1
   shift
-  if [ "${BELLWETHER-}" = 0 ] || [ "${REX_STATUS-}" = 0 ] || [ ! -t 1 ] ||
-    ! command -v bellwether >/dev/null 2>&1 || ! _rex_status_wants "$cmd" "$@"; then
+  if [ "${BELLWETHER-}" = 0 ] || [ "${REX_STATUS-}" = 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
+    ! _rex_status_wants "$cmd" "$@" || ! command bellwether --version >/dev/null 2>&1; then
     command "$cmd" "$@"
     return
   fi
@@ -75,9 +81,24 @@ _rex_status_run() {
   command bellwether run --pty -- "$cmd" "$@"
 }
 
+# Define one wrapper per name. Names are validated (they go through eval), and a name that
+# already has a function is skipped so a lazy-loader such as `npm()` is not overwritten:
+# source this file BEFORE such loaders. The `function NAME` form is not alias-expanded, so an
+# existing `alias make='make -j4'` neither breaks the definition nor is lost (it expands to
+# the wrapper).
 if [ "${REX_STATUS-}" != 0 ]; then
   for _rex_status_c in $REX_STATUS_COMMANDS; do
-    eval "${_rex_status_c}() { _rex_status_run ${_rex_status_c} \"\$@\"; }"
+    case $_rex_status_c in
+      *[!A-Za-z0-9._+-]* | '')
+        echo "rex-status: ignoring invalid command name '$_rex_status_c'" >&2
+        continue
+        ;;
+    esac
+    if declare -F -- "$_rex_status_c" >/dev/null 2>&1; then
+      case $- in *i*) echo "rex-status: '$_rex_status_c' is already a function, not wrapping it" >&2 ;; esac
+      continue
+    fi
+    eval "function ${_rex_status_c} { _rex_status_run ${_rex_status_c} \"\$@\"; }"
   done
   unset _rex_status_c
 fi

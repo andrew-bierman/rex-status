@@ -77,11 +77,15 @@ function _rex_status_wants
     return 1
 end
 
+# Wrap only when stdin, stdout and stderr are all terminals and bellwether actually runs
+# (a mise shim with no active version exists on PATH but exits 1). See rex-status.bash.
 function _rex_status_run
     set -l cmd $argv[1]
     set -e argv[1]
-    if test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0; or not isatty stdout
-        or not command -q bellwether; or not _rex_status_wants $cmd $argv
+    if test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
+        or not isatty stdin; or not isatty stdout; or not isatty stderr
+        or not _rex_status_wants $cmd $argv
+        or not command bellwether --version >/dev/null 2>&1
         command $cmd $argv
         return $status
     end
@@ -89,8 +93,18 @@ function _rex_status_run
     return $status
 end
 
+# Names are validated; an existing function or alias of the same name is kept (source this
+# file BEFORE lazy-loaders).
 if test "$REX_STATUS" != 0
     for c in $REX_STATUS_COMMANDS
+        if not string match -qr '^[A-Za-z0-9._+-]+$' -- $c
+            echo "rex-status: ignoring invalid command name '$c'" >&2
+            continue
+        end
+        if functions -q -- $c
+            status is-interactive; and echo "rex-status: '$c' is already a function, not wrapping it" >&2
+            continue
+        end
         function $c --wraps $c --inherit-variable c
             _rex_status_run $c $argv
         end

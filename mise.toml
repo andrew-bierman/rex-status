@@ -4,6 +4,7 @@
 terraform = "1.17.2"                           # real-output capture for the terraform preset
 "pipx:pytest" = "9.2.0"                        # real-output capture for the pytest preset
 "github:fish-shell/fish-shell" = "4.9.3"       # lets us test shell/rex-status.fish here
+"github:romkatv/zsh-bin" = "6.1.1"             # lets us test shell/rex-status.zsh here (static zsh 5.8)
 cmake = "4.4.4"                               # real-output capture for [ NN%] make
 pnpm = "10.23.0"                               # real-output capture for pnpm
 jq = "latest"

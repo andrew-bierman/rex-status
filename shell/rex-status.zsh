@@ -1,6 +1,6 @@
 # rex-status for zsh. Source this from your own rc file (shell/install.sh prints the line).
 # Same behaviour as rex-status.bash; see that file for the full description.
-# UNTESTED: zsh is not installed on the Linux machine this was developed on.
+# Tested with zsh 5.8 (static build from romkatv/zsh-bin via mise) in tests/shell.sh.
 #
 # Opt out for one command:  BELLWETHER=0 make test     (or REX_STATUS=0)
 # Change the allowlist:     REX_STATUS_COMMANDS="make pytest" before sourcing.
@@ -53,20 +53,32 @@ _rex_status_wants() {
   return 1
 }
 
+# Wrap only when stdin, stdout and stderr are all terminals and bellwether actually runs
+# (a mise shim with no active version exists on PATH but exits 1). See rex-status.bash.
 _rex_status_run() {
   local cmd=$1
   shift
-  if [[ ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 1 ]] ||
-    (( ! $+commands[bellwether] )) || ! _rex_status_wants "$cmd" "$@"; then
+  if [[ ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 0 || ! -t 1 || ! -t 2 ]] ||
+    ! _rex_status_wants "$cmd" "$@" || ! command bellwether --version >/dev/null 2>&1; then
     command "$cmd" "$@"
     return
   fi
   command bellwether run --pty -- "$cmd" "$@"
 }
 
+# Names are validated; an existing function of the same name is kept (source this file BEFORE
+# lazy-loaders). Assigning through $functions needs no eval and no alias expansion.
 if [[ ${REX_STATUS-} != 0 ]]; then
   for _rex_status_c in ${=REX_STATUS_COMMANDS}; do
-    eval "${_rex_status_c}() { _rex_status_run ${_rex_status_c} \"\$@\"; }"
+    if [[ -z $_rex_status_c || $_rex_status_c == *[^A-Za-z0-9._+-]* ]]; then
+      print -u2 "rex-status: ignoring invalid command name '$_rex_status_c'"
+      continue
+    fi
+    if (( $+functions[$_rex_status_c] )); then
+      [[ -o interactive ]] && print -u2 "rex-status: '$_rex_status_c' is already a function, not wrapping it"
+      continue
+    fi
+    functions[$_rex_status_c]="_rex_status_run $_rex_status_c \"\$@\""
   done
   unset _rex_status_c
 fi
