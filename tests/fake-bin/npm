@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake `npm`, for the plain-passthrough and exit-code tests.
+echo "fake npm $*"; exit "${FAKE_NPM_RC:-0}"

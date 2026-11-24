@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Behaviour of the wrapper functions, per shell, against the REAL bellwether in a pseudo-terminal
+# (script(1)) so "stdout is a TTY" is genuinely true. OSC 7501 reports are read back out of the
+# pty log. Covers: TTY gating, BELLWETHER=0 opt-out, exit codes, fatal signals, the subcommand
+# allowlist, nesting ids (BELLWETHER_PARENT_ID), and install.sh not touching rc files.
+# bash always; fish when installed (mise provides it); zsh is UNTESTED (not installed here).
+#
+#   tests/shell.sh
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}/shell
+export TMPDIR=${TMPDIR:-$HOME/.cache/rex-status/tmp}
+rm -rf "$RUN"; mkdir -p "$RUN"
+command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)" >&2; exit 2; }
+export PATH="$ROOT/tests/fake-bin:$PATH"
+unset BELLWETHER BELLWETHER_PARENT_ID REX_STATUS
+
+pass=0 fail=0
+ok() { pass=$((pass + 1)); echo "PASS $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; shift; for l in "$@"; do echo "     $l"; done; }
+
+# osc LOG -> one "state[ id=..]" per OSC 7501 report found in the pty log
+osc() { python3 -I -c '
+import re, sys
+data = open(sys.argv[1], "rb").read()
+for m in re.finditer(rb"\x1b\]7501;([^\x1b\x07]*)", data):
+    kv = dict(p.split(b"=", 1) for p in m.group(1).split(b":") if b"=" in p)
+    out = kv.get(b"state", b"?").decode()
+    if b"id" in kv:
+        out += " id=" + kv[b"id"].decode()
+    print(out)' "$1"; }
+
+# run_in KIND "command line" -> sets RC and LOG (command line runs in a fresh shell of KIND, in a pty)
+n=0
+run_in() {
+  local kind=$1 cmd=$2 inner
+  n=$((n + 1)); LOG=$RUN/$n.log
+  case $kind in
+    bash) inner=$(printf 'bash --noprofile --norc -c %q' ". '$ROOT/shell/rex-status.bash'; $cmd") ;;
+    fish) inner=$(printf 'fish --no-config -c %q' "source '$ROOT/shell/rex-status.fish'; $cmd") ;;
+  esac
+  script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
+  RC=$?
+}
+
+check() { # name kind cmd want_rc want_osc(newline-joined, or NONE)
+  local name=$1 kind=$2 cmd=$3 want_rc=$4 want_osc=$5 got
+  run_in "$kind" "$cmd"
+  got=$(osc "$LOG" | uniq)
+  [ "$want_osc" = NONE ] && want_osc=''
+  if [ "$RC" = "$want_rc" ] && [ "$got" = "$want_osc" ]; then ok "$kind: $name"
+  else bad "$kind: $name" "rc=$RC (want $want_rc)" "reports: $(echo "$got" | tr '\n' ',') (want: $(echo "$want_osc" | tr '\n' ','))"; fi
+}
+
+shells=(bash)
+command -v fish >/dev/null && shells+=(fish) || echo "SKIP fish: not installed (mise install)"
+command -v zsh >/dev/null && echo "NOTE zsh is installed but shell/rex-status.zsh has no test here yet"
+echo "NOTE zsh: UNTESTED"
+
+for k in "${shells[@]}"; do
+  S='working
+done'
+  check "tty: wrapped make reports working then done (rc 0)" "$k" 'make ok' 0 "$S"
+  check "tty: failure keeps the exit code and reports error" "$k" 'make fail' 2 "working
+error"
+  check "stdout piped: plain command, no reports" "$k" 'make ok | cat' 0 NONE
+  check "stdout redirected: plain command, no reports" "$k" 'make ok > /dev/null' 0 NONE
+  check "BELLWETHER=0: no reports, same exit code" "$k" 'BELLWETHER=0 make fail' 2 NONE
+  check "REX_STATUS=0: no reports, same exit code" "$k" 'REX_STATUS=0 make fail' 2 NONE
+  check "fatal signal: SIGTERM reaches the shell as 143, tab goes idle" "$k" 'make selfterm' 143 "working
+idle"
+  check "same fatal signal unwrapped gives the same status" "$k" 'BELLWETHER=0 make selfterm' 143 NONE
+  check "non-allowlisted subcommand is untouched (npm config)" "$k" 'npm config get x' 0 NONE
+  check "allowlisted subcommand is wrapped and keeps rc (npm install -> 7)" "$k" 'FAKE_NPM_RC=7 npm install' 7 "working
+error"
+  check "npm run build is wrapped, npm run dev is not" "$k" 'npm run build; npm run dev' 0 "working
+done"
+  check "nesting: BELLWETHER_PARENT_ID puts the record under the parent" "$k" 'BELLWETHER_PARENT_ID=build make ok' 0 "working id=build/make
+done id=build/make"
+done
+
+# the allowlist table itself, no pty needed
+want() { # kind expect(0|1) cmd args...
+  local kind=$1 exp=$2 got
+  shift 2
+  case $kind in
+    bash) bash --noprofile --norc -c ". '$ROOT/shell/rex-status.bash'; _rex_status_wants \"\$@\"" _ "$@"; got=$? ;;
+    fish) fish --no-config -c "source '$ROOT/shell/rex-status.fish'; _rex_status_wants \$argv" "$@" 2>/dev/null; got=$? ;;
+  esac
+  if [ "$got" = "$exp" ]; then ok "$kind allowlist: $* -> $exp"; else bad "$kind allowlist: $*" "got $got want $exp"; fi
+}
+for k in "${shells[@]}"; do
+  for row in \
+    "0 make" "0 make test" "0 pytest -v" "0 npm install" "0 npm i" "0 npm run build" "1 npm run dev" "1 npm config get x" \
+    "0 pnpm add left-pad" "0 bun test" "0 docker build ." "0 docker buildx build ." "1 docker ps" "1 docker buildx ls" \
+    "0 docker -H tcp://x build ." "0 terraform apply" "1 terraform fmt" "0 nix build .#x" "1 nix eval x" \
+    "0 git push" "0 git -C /repo push origin main" "1 git log" "1 git status" "0 cargo test" "1 cargo new x"; do
+    exp=${row%% *}; rest=${row#* }
+    # shellcheck disable=SC2086
+    want "$k" "$exp" $rest
+  done
+done
+
+# install.sh must print, never edit
+fakehome=$RUN/home; mkdir -p "$fakehome/.config/fish"
+for f in .bashrc .zshrc .config/fish/config.fish; do echo "# mine" > "$fakehome/$f"; done
+before=$(cd "$fakehome" && find . -type f -exec sha256sum {} + | sort)
+out=$(HOME=$fakehome XDG_CONFIG_HOME= SHELL=/usr/bin/bash "$ROOT/shell/install.sh"; for s in zsh fish; do HOME=$fakehome XDG_CONFIG_HOME= "$ROOT/shell/install.sh" $s; done)
+after=$(cd "$fakehome" && find . -type f -exec sha256sum {} + | sort)
+if [ "$before" = "$after" ]; then ok "install.sh leaves rc files and config untouched"; else bad "install.sh modified files"; fi
+case $out in *'source "'*"/shell/rex-status.bash"*"rex-status.zsh"*"rex-status.fish"*) ok "install.sh prints a source line for each shell" ;; *) bad "install.sh output missing source lines" "$out" ;; esac
+if HOME=$fakehome "$ROOT/shell/install.sh" tcsh >/dev/null 2>&1; then bad "install.sh accepted an unknown shell"; else ok "install.sh rejects an unknown shell"; fi
+
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fake gh for tests/ci-wait.sh. Behaviour via env: FAKE_GH_CONCLUSION (success|failure|cancelled),
+# FAKE_GH_WATCH_SLEEP (seconds the "watch" lasts), FAKE_GH_LOG (file; every call is appended).
+echo "gh $*" >> "${FAKE_GH_LOG:-/dev/null}"
+conc=${FAKE_GH_CONCLUSION:-success}
+case "$1 $2" in
+  "run list") echo 4242 ;;
+  "run view")
+    case "$*" in
+      *workflowName*) printf 'Build & Test / Linux\tAdd feature\n' ;;
+      *conclusion*) echo "$conc" ;;
+    esac ;;
+  "run watch")
+    echo "Refreshing run status every 3 seconds. Press Ctrl+C to quit."
+    sleep "${FAKE_GH_WATCH_SLEEP:-0.3}" & trap 'kill $!; exit 143' TERM INT; wait $!
+    [ "$conc" = success ] || { echo "Run failed"; exit 1; }
+    exit 0 ;;
+  "pr view") echo 17 ;;
+  "pr checks")
+    case "$*" in
+      *--json*) case "$conc" in success) echo "3 pass" ;; *) echo "1 fail, 2 pass" ;; esac ;;
+      *--watch*) echo "Refreshing checks status every 10 seconds."; sleep "${FAKE_GH_WATCH_SLEEP:-0.3}"; [ "$conc" = success ] || exit 1 ;;
+    esac ;;
+  *) echo "fake gh: unhandled: $*" >&2; exit 99 ;;
+esac
