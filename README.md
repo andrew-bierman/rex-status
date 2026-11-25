@@ -172,3 +172,7 @@ with the wrappers sourced and presets installed:
       tested only with zsh 5.8 on Linux).
 - [ ] `bin/ci-wait` against a real repository: working, then done or error, with the id
       `ci/<workflow>`.
+
+## License
+
+GPL-3.0-only (SPDX: `GPL-3.0-only`). See [LICENSE](LICENSE).
