@@ -18,8 +18,18 @@ XDG_CACHE_HOME = "{{env.HOME}}/.cache/rex-status/xdg-cache"
 description = "Run every test: preset replay, shell wrappers, ci-wait and the Rex golden harness"
 run = "tests/run-all.sh"
 
+[tasks.check]
+description = "Fast static checks, no Rex needed: shell syntax and hygiene guards"
+run = """
+set -e
+for f in shell/*.bash tests/*.sh bin/ci-wait; do bash -n "$f"; done
+sh -n shell/install.sh
+fish --no-execute shell/rex-status.fish
+tests/hygiene.sh
+"""
+
 [tasks."test:golden"]
-description = "Rex golden-file harness (creates throwaway 'spike-rex-status' sessions)"
+description = "Rex golden-file harness (creates throwaway 'rex-status-golden' sessions)"
 run = "tests/golden.sh"
 
 [tasks."test:golden:update"]

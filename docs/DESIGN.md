@@ -5,8 +5,7 @@ rex-status is configuration, shell glue and tests on top of
 runner and no OSC 7501 encoder of its own.
 
 Protocol citations below use the Rex docs page *Program Status Protocol (OSC 7501)*, rev 0.4:
-<https://www.superlogical.com/rex/docs/build/program-status> (cached copy:
-`~/.cache/rex-docs/llms-full.txt`, lines 2625-2945). Section names are that page's headings.
+<https://www.superlogical.com/rex/docs/build/program-status>. Section names are that page's headings.
 
 ## What each piece is
 
@@ -137,7 +136,7 @@ its exit status is the watch's.
 
 For each scenario in `tests/scenarios/` the harness:
 
-1. creates a session labelled `spike-rex-status` with `--keep-open`, running an interactive
+1. creates a session labelled `rex-status-golden` with `--keep-open`, running an interactive
    bash that has the wrapper loaded and a PATH that starts with `tests/fake-bin` (fake `make`,
    `pytest`, `terraform`, `emitter`, `npm`);
 2. starts `rex events -s SESSION --json` (the global `rex events` does not carry block events);
@@ -156,7 +155,7 @@ pacing. The real tools are covered by the preset replay. The cost is that a regr
 real tool's output format is not caught here.
 
 Safety: it only kills session ids it created (trap on exit); `--cleanup` kills leftovers
-labelled exactly `spike-rex-status`. It never focuses, moves or opens anything, never touches
+labelled exactly `rex-status-golden`. It never focuses, moves or opens anything, never touches
 `~/.config/rex/init.lua` or the user's `~/.config/bellwether`, and keeps scratch in
 `~/.cache/rex-status`.
 
@@ -192,10 +191,10 @@ are deliberately **not** in the allowlist (they report for themselves).
 | **bscott/bellwether** (Rust library + CLI, rev 0.4 aware, 0.1.2 used) | Apache-2.0 | **The foundation.** Binary only: `run --pty`, `emit`, `decode`, presets, nested ids, exit-code and signal handling. Installed by mise (`github:bscott/bellwether`). | The library crate is not needed: nothing here is Rust. It is the intended dependency if the structured parsers in `docs/ROADMAP.md` are built. |
 | **buildkite/osc7501** (Go library: emit, parse, scan, strip) | Apache-2.0 | Considered as the Go option for structured parsers. | Not used: it duplicates bellwether's encoder and scanner, and would add a second implementation to keep in agreement with the spec. |
 | **nlopes/osc7501-rs** (Rust parsing and reporting) | MIT | Considered as a Rust alternative. | Not used for the same reason, and bellwether is the one the research found documenting nested-run and PTY behaviour that this project depends on. |
-| **MichaelAquilina/zsh-auto-notify** | GPL-3.0 | Hook *pattern* only (preexec/precmd timing) is noted for the roadmap. | No code copied: GPL-3.0 would put the whole of rex-status under it, and the user has not chosen a licence. |
+| **MichaelAquilina/zsh-auto-notify** | GPL-3.0 | Hook *pattern* only (preexec/precmd timing) is noted for the roadmap. | No code copied. |
 | **franciscolourenco/done** (fish) | MIT | Same: pattern only, for the roadmap. | No code copied; permissive, but there is nothing to take that a wrapper function does not already do. |
 | **benjuntilla/areweosc7501yet** (support tracker) | MIT | Used as the reference for which terminals and programs read OSC 7501 (Rex and the Herdr Mac app read it; others ignore it, so reporting is safe: Rex docs *Feature detection*, bellwether README). | Not a dependency; data only. |
 | **watchexec, noti, undistract-me, zsh-notify** | various | Not adopted. | They notify when a command ends. OSC 7501 keeps a *current* state (Rex docs *Relationship to other sequences*: "A notification is a one-time event"), which is what the Rex tab shows. |
 
 Licences are from the GitHub API on 2026-11-24 (`gh api repos/OWNER/REPO --jq .license.spdx_id`).
-rex-status itself has no LICENSE file yet: the author has not chosen one.
+rex-status itself is GPL-3.0-only.

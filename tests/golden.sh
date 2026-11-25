@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Golden-file harness: for each scenario in tests/scenarios/, create a throwaway Rex session
-# (label "spike-rex-status", --keep-open) running an interactive bash that has the rex-status
+# (label "rex-status-golden", --keep-open) running an interactive bash that has the rex-status
 # wrapper loaded, type the wrapped command into it, record `rex events -s SESSION --json`
 # and `rex block call program_status`, and diff the normalized ordered list against
 # tests/golden/NAME.txt.
@@ -8,7 +8,7 @@
 #   tests/golden.sh                 run all scenarios
 #   tests/golden.sh success cancel  run some
 #   tests/golden.sh --update ...    rewrite golden files (review the git diff!)
-#   tests/golden.sh --cleanup       kill leftover sessions labelled exactly "spike-rex-status"
+#   tests/golden.sh --cleanup       kill leftover sessions labelled exactly "rex-status-golden"
 #
 # Safe to re-run: every session it creates is killed on exit (trap), it only ever touches
 # sessions it created itself, scratch lives in ~/.cache/rex-status/golden-run, and it never
@@ -18,7 +18,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}
 export TMPDIR=${TMPDIR:-$HOME/.cache/rex-status/tmp}
 mkdir -p "$RUN" "$TMPDIR"
-LABEL=${REX_STATUS_GOLDEN_LABEL:-spike-rex-status}
+LABEL=${REX_STATUS_GOLDEN_LABEL:-rex-status-golden}
 UPDATE=0
 names=()
 CREATED=()

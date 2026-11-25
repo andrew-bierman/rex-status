@@ -1,0 +1,13 @@
+# local state and caches
+.cache/
+tmp/
+*.log
+*.tmp
+.DS_Store
+# editor and tool leftovers
+*.swp
+.idea/
+.vscode/
+# mise local overrides
+mise.local.toml
+.mise.local.toml
