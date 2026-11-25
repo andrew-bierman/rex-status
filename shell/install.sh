@@ -17,8 +17,10 @@ esac
 printf 'rex-status: nothing was changed. To enable the wrappers, add this line to %s yourself:\n\n' "$rc"
 printf '    source "%s/rex-status.%s"\n\n' "$here" "$sh_name"
 
-if command -v bellwether >/dev/null 2>&1; then
-  printf 'bellwether found: %s\n\n' "$(command -v bellwether)"
+# Check from outside the repo: mise shims resolve per directory, so a tool pinned by this
+# repo's mise.toml works here but not in a new shell started elsewhere.
+if (cd "${HOME:-/}" && command -v bellwether >/dev/null 2>&1 && bellwether --version >/dev/null 2>&1); then
+  printf 'bellwether found: %s\n\n' "$(cd "${HOME:-/}" && command -v bellwether)"
 else
   printf 'bellwether is not on PATH. Install it first, for example:\n    mise use -g "github:bscott/bellwether@0.1.2"\n    (or: brew install bscott/tap/bellwether)\n\n'
 fi

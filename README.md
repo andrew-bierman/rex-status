@@ -13,10 +13,9 @@ Nothing is reimplemented here. bellwether does the PTY, the OSC 7501 encoding, e
 Needs: [mise](https://mise.jdx.dev), bash, zsh or fish, and a Rex build that reads OSC 7501.
 
 ```sh
+mise use -g "github:bscott/bellwether@0.1.2"     # bellwether, on PATH in every directory
 git clone https://github.com/andrew-bierman/rex-status ~/.local/share/rex-status
-cd ~/.local/share/rex-status
-mise trust && mise install        # installs bellwether 0.1.2 and the test tools
-shell/install.sh                  # prints two lines for you to copy; edits nothing
+~/.local/share/rex-status/shell/install.sh       # prints two lines for you to copy; edits nothing
 ```
 
 `install.sh` picks your shell from `$SHELL` and prints:
@@ -24,26 +23,28 @@ shell/install.sh                  # prints two lines for you to copy; edits noth
 1. a `source ".../shell/rex-status.<shell>"` line for your rc file;
 2. the `cp` command that installs `presets/presets.toml` as `~/.config/bellwether/presets.toml`.
 
-Run both yourself, open a new shell, then check:
+Copy the printed lines as they are and run them yourself. Open a new shell, then check from any directory (for example your home):
 
 ```sh
 bellwether --version
 type make          # should say "make is a function"
 ```
 
-Without mise: `brew install bscott/tap/bellwether` or `cargo install bellwether-cli`.
+If `bellwether --version` fails in a new shell, the wrappers stay silent and run every command unwrapped. Without mise: `brew install bscott/tap/bellwether` or `cargo install bellwether-cli`.
 
 Presets are optional. Without them you still get `working`, `done` and `error`, plus bellwether's built-in git, cargo, sudo and ssh prompts. bellwether reads one user file only, so if you already have `~/.config/bellwether/presets.toml`, merge by hand. Names must not collide.
 
 ## Quick start
 
-In a Rex tab, in a shell that sourced the snippet:
+In a Rex tab, in a shell that sourced the snippet. This makes a throwaway Makefile, so it works in any directory:
 
 ```sh
-make test          # tab: working, [ 37%] ... done
+mkdir -p ~/.cache/rex-status-demo && cd ~/.cache/rex-status-demo
+printf 'test:\n\t@for i in 1 2 3; do echo "[ $$((i*30))%%] step $$i"; sleep 1; done\n' > Makefile
+make test          # tab: working, 30%, 60%, 90%, done
 ```
 
-The tab shows the spinner while it runs and a done or error marker after. Nothing else changes: same output, same exit code.
+The tab shows the spinner while it runs and a done or error marker after. Nothing else changes: same output, same exit code. To watch the records, run `rex events -s SESSION --json` in another tab. It streams until Ctrl-C.
 
 What Rex receives for a wrapped `make` (recorded from a real Rex server with a fake `make` that prints `[ 25%]` steps, see `tests/golden/success.txt`):
 
@@ -89,7 +90,11 @@ Design notes, prior art and the golden harness: [docs/DESIGN.md](docs/DESIGN.md)
 
 ## Tests
 
+Only needed to work on rex-status. `mise install` fetches the full test toolchain (terraform, cmake, pnpm, fish, a static zsh, pytest, jq, bellwether), which is large. bun is not pinned: only `tests/capture-fixtures.sh` needs it, and the committed fixtures cover the normal test run.
+
 ```sh
+cd ~/.local/share/rex-status
+mise trust && mise install
 mise run check                           # syntax and hygiene guards, no Rex needed
 mise run test                            # everything
 REX_STATUS_SKIP_GOLDEN=1 mise run test   # everything except the Rex golden harness
