@@ -88,6 +88,21 @@ A wrapper such as `make() { _rex_status_run make "$@"; }` runs `command bellweth
 
 Design notes, prior art and the golden harness: [docs/DESIGN.md](docs/DESIGN.md). Structured parsers (cargo JSON, nextest, buildx rawjson, terraform `-json`) are designed in [docs/ROADMAP.md](docs/ROADMAP.md) and are not built.
 
+## Omnigent conversation status
+
+Run `bin/rex-omni status --server http://127.0.0.1:6767 <conversation-id>`
+with Python 3 on Linux or macOS. Supply the local Omnigent server's port and a
+full conversation ID. The command checks the server's OpenAPI document for the
+snapshot flags, then reads cached or persisted session status and runner reachability
+with a bounded GET. It makes direct loopback requests and rejects redirects.
+
+Success prints one JSON object with `id`, `harness`, `status`, `runner_online`,
+`updated_at`, `checked_at`, and `source`. `runner_online` is `true`, `false`, or
+`null` (unknown). `updated_at` is the server's Unix timestamp in seconds or
+`null`. `checked_at` is the local check time in UTC and `source` is `omnigent`.
+Exit codes are 0 for success, 1 for a missing conversation, 2 for invalid
+arguments, and 3 for an unavailable or incompatible server. Errors use stderr.
+
 ## Tests
 
 Only needed to work on rex-status. `mise install` fetches the full test toolchain (terraform, cmake, pnpm, fish, a static zsh, pytest, jq, bellwether), which is large. bun is not pinned: only `tests/capture-fixtures.sh` needs it, and the committed fixtures cover the normal test run.
@@ -98,6 +113,7 @@ mise trust && mise install
 mise run check                           # syntax and hygiene guards, no Rex needed
 mise run test                            # everything
 REX_STATUS_SKIP_GOLDEN=1 mise run test   # everything except the Rex golden harness
+mise run test:rex-omni                   # loopback HTTP fixture tests
 mise run test:golden                     # golden harness: needs a running Rex server
 ```
 

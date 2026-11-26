@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Exercise rex-omni over real loopback HTTP with a controlled server."""
+
+import json
+import os
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+import threading
+import time
+import unittest
+
+COMMAND = Path(__file__).resolve().parents[1] / "bin/rex-omni"
+ID = "conv_exact-123"
+PRIVATE = "private-fixture-value"
+QUERY = (
+    "include_items=false&include_usage=false&include_live_status=false"
+    "&include_liveness=true&refresh_state=false"
+)
+SNAPSHOT = f"/v1/sessions/{ID}?{QUERY}"
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.server.requests.append(self.path)
+        code, payload, headers = self.server.replies[self.path]
+        if code == "slow":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            try:
+                for _ in range(20):
+                    self.wfile.write(b" ")
+                    time.sleep(0.4)
+            except OSError:
+                pass
+            return
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+
+class StatusTests(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.parameters = [
+            {"name": entry.split("=")[0], "in": "query", "schema": {"type": "boolean"}}
+            for entry in QUERY.split("&")
+        ]
+        self.snapshot = {
+            "id": ID, "harness": "codex-native", "status": "waiting",
+            "runner_online": True, "updated_at": 1700000000,
+            "title": PRIVATE, "items": [{"message": PRIVATE}],
+            "workspace": f"/path/{PRIVATE}", "host_online": True,
+            "root_conversation_id": PRIVATE, "usage": {"secret": PRIVATE},
+        }
+        self.server.requests = []
+        self.server.replies = {
+            "/openapi.json": (200, {"paths": {
+                "/v1/sessions/{session_id}": {"get": {"parameters": self.parameters}},
+            }}, {}),
+            SNAPSHOT: (200, self.snapshot, {}),
+        }
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def run_status(self, *args):
+        env = dict(os.environ, http_proxy=f"{self.url}/proxy", HTTP_PROXY=f"{self.url}/proxy",
+                   ALL_PROXY=f"{self.url}/proxy", no_proxy="", NO_PROXY="")
+        result = subprocess.run(
+            [COMMAND, "status", *args], env=env, capture_output=True, text=True, timeout=6,
+        )
+        self.assertNotIn(PRIVATE, result.stdout + result.stderr)
+        return result
+
+    def call(self):
+        return self.run_status("--server", self.url, ID)
+
+    def assert_error(self, result, code):
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_exact_requests_and_public_fields(self):
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, ["/openapi.json", SNAPSHOT])
+        self.assertEqual(result.stderr, "")
+        output = json.loads(result.stdout)
+        checked = datetime.fromisoformat(output.pop("checked_at"))
+        self.assertLess(abs(time.time() - checked.timestamp()), 5)
+        self.assertEqual(output, {
+            "id": ID, "harness": "codex-native", "status": "waiting",
+            "runner_online": True, "updated_at": 1700000000, "source": "omnigent",
+        })
+
+    def test_reachability(self):
+        for value in (False, None, "absent"):
+            with self.subTest(value=value):
+                if value == "absent":
+                    del self.snapshot["runner_online"]
+                else:
+                    self.snapshot["runner_online"] = value
+                result = self.call()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIs(json.loads(result.stdout)["runner_online"], False if value is False else None)
+
+    def test_wrong_id(self):
+        self.snapshot["id"] = PRIVATE
+        self.assert_error(self.call(), 3)
+
+    def test_malformed(self):
+        for body in (b'{"private-fixture-value"', [], {"id": ID, "status": PRIVATE},
+                     dict(self.snapshot, harness={"secret": PRIVATE}),
+                     dict(self.snapshot, runner_online=1),
+                     dict(self.snapshot, updated_at=PRIVATE),
+                     b"x" * (8 * 1024 * 1024 + 1)):
+            with self.subTest(body_type=type(body)):
+                self.server.replies[SNAPSHOT] = (200, body, {})
+                self.assert_error(self.call(), 3)
+
+    def test_openapi_gate(self):
+        self.parameters[-1]["in"] = "header"
+        self.assert_error(self.call(), 3)
+        self.assertEqual(self.server.requests, ["/openapi.json"])
+        self.server.replies["/openapi.json"] = (404, {"detail": PRIVATE}, {})
+        self.assert_error(self.call(), 3)
+
+    def test_redirects(self):
+        for path in (SNAPSHOT, "/openapi.json"):
+            with self.subTest(path=path):
+                self.server.replies[path] = (302, {}, {"Location": f"{self.url}/redirect"})
+                self.assert_error(self.call(), 3)
+                self.assertNotIn("/redirect", self.server.requests)
+
+    def test_total_timeout_with_trickling_response(self):
+        self.server.replies[SNAPSHOT] = ("slow", None, {})
+        self.assert_error(self.call(), 3)
+
+    def test_missing(self):
+        self.server.replies[SNAPSHOT] = (404, {"detail": PRIVATE}, {})
+        self.assert_error(self.call(), 1)
+
+    def test_invalid_inputs(self):
+        for server in ("http://localhost:8080", "http://127.0.0.2:8080", f"{self.url}/",
+                       f"{self.url}@example.com", f"{self.url}?q=x", "http://127.0.0.1:65536"):
+            with self.subTest(server=server):
+                self.assert_error(self.run_status("--server", server, ID), 2)
+        for identifier in ("", "../id", "id%2Fchild", "id?secret", " id"):
+            with self.subTest(identifier=identifier):
+                self.assert_error(self.run_status("--server", self.url, identifier), 2)
+        self.assert_error(self.run_status(ID), 2)
+        self.assertEqual(self.server.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
