@@ -1,7 +1,7 @@
 # scenario: nested-pty
 # columns: id, state, progress, kind, app, msg   ('-' = absent)
 ## events (rex events -s SESSION --json, program_status_* only)
-build	working	-	-	outer	bash -c '. <ROOT>/shell/rex-status.bash; make ok'
+build	working	-	-	outer	bash -c '. ./shell/rex-status.bash; make ok'
 build/make	working	-	-	make	make ok
 build/make	working	25	-	make	make ok
 build/make	working	50	-	make	make ok

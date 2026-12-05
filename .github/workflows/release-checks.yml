@@ -1,0 +1,32 @@
+name: Release checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Unpack verified Bellwether v0.1.2 into runner scratch space
+        run: |
+          asset=bellwether-cli-x86_64-unknown-linux-gnu
+          curl --fail --silent --show-error --location "https://github.com/bscott/bellwether/releases/download/v0.1.2/$asset.tar.gz" -o "$RUNNER_TEMP/$asset.tar.gz"
+          echo "e19785ea58e3c895f1fc44a65c5b74919dcc854cf3717353be0c8d2e7d8ac735  $RUNNER_TEMP/$asset.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$asset" >> "$GITHUB_PATH"
+      - name: Hygiene, fake GitHub and loopback fixtures
+        run: |
+          test_home=$(mktemp -d "$RUNNER_TEMP/rex-status.XXXXXXXX")
+          env -i HOME="$test_home" TMPDIR="$test_home" PATH="$PATH" LC_ALL=C bash -es <<'BASH'
+            for fixture in tests/*.sh bin/ci-wait shell/rex-status.bash; do bash -n "$fixture"; done
+            sh -n shell/install.sh
+            bash tests/hygiene.sh
+            bash tests/ci-wait.sh
+            python3 -I tests/rex-omni.py
+          BASH
