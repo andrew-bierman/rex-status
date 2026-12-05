@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Start the test's private server before any Rex command in the fixture runs.
+if [[ ${1:-} != --fixture ]]; then
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  exec python3 -I "$here/isolated-rex.py" bash "$here/golden.sh" --fixture "$@"
+fi
 if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
       $(command -v rex) != "$HOME/bin/rex" ]]; then
-  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-  exec python3 -I "$here/isolated-rex.py" bash "$here/golden.sh" "$@"
+  echo "Missing isolated Rex fixture" >&2
+  exit 2
 fi
+shift
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}
