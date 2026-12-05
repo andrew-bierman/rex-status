@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
-# Golden-file harness: for each scenario in tests/scenarios/, create a throwaway Rex session
-# (label "rex-status-golden", --keep-open) running an interactive bash that has the rex-status
-# wrapper loaded, type the wrapped command into it, record `rex events -s SESSION --json`
-# and `rex block call program_status`, and diff the normalized ordered list against
-# tests/golden/NAME.txt.
-#
-#   tests/golden.sh                 run all scenarios
-#   tests/golden.sh success cancel  run some
-#   tests/golden.sh --update ...    rewrite golden files (review the git diff!)
-#   tests/golden.sh --cleanup       kill leftover sessions labelled exactly "rex-status-golden"
-#
-# Safe to re-run: every session it creates is killed on exit (trap), it only ever touches
-# sessions it created itself, scratch lives in ~/.cache/rex-status/golden-run, and it never
-# focuses, moves or opens anything. Needs: rex (with a reachable server), bellwether, python3.
+if [[ ${1:-} != --fixture ]]; then
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  exec python3 -I "$here/isolated-rex.py" bash "$here/golden.sh" --fixture "$@"
+fi
+if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
+      $(command -v rex) != "$HOME/bin/rex" ]]; then
+  echo "Missing isolated Rex fixture" >&2
+  exit 2
+fi
+shift
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}
@@ -26,14 +22,13 @@ CREATED=()
 for a in "$@"; do
   case $a in
     --update) UPDATE=1 ;;
-    --cleanup)
-      rex session ls --json | python3 -I -c '
-import json, sys
-for s in json.load(sys.stdin)["sessions"]:
-    if s.get("label") == "'"$LABEL"'":
-        print(s.get("session_id") or s.get("id"))' | while read -r id; do echo "killing leftover $id"; rex session kill "$id"; done
-      exit 0 ;;
-    *) names+=("$a") ;;
+    *)
+      if [[ ! $a =~ ^[a-z][a-z0-9-]*$ || ! -f "$ROOT/tests/scenarios/$a.sh" ]]; then
+        echo "Unknown golden scenario: $a" >&2
+        exit 2
+      fi
+      names+=("$a")
+      ;;
   esac
 done
 if [ ${#names[@]} -eq 0 ]; then

@@ -114,10 +114,12 @@ mise run check                           # syntax and hygiene guards, no Rex nee
 mise run test                            # everything
 REX_STATUS_SKIP_GOLDEN=1 mise run test   # everything except the Rex golden harness
 mise run test:rex-omni                   # loopback HTTP fixture tests
-mise run test:golden                     # golden harness: needs a running Rex server
+mise run test:golden                     # golden harness: starts a disposable Rex server
 ```
 
-The golden harness creates throwaway sessions labelled `rex-status-golden`, runs wrapped fake tools in them, records `rex events -s SESSION --json`, and diffs against `tests/golden/*.txt`. It only kills sessions it created. After a crash: `tests/golden.sh --cleanup`. Never touches `~/.config/rex/init.lua`, your rc files or `/tmp`.
+Run `bash tests/golden.sh` with Rex, Python 3.9+ and Bellwether 0.1.2 on PATH. It starts its own Rex server in a temporary directory with a private Unix socket, empty configuration and restore disabled. The harness records the fake tools’ status events, snapshots and exit codes for comparison with `tests/golden/*.txt`. It verifies the session list is empty at exit and stops the server. The happy path, failure and cancellation cases were verified on Rex preview.25 (API 24).
+
+Release checks run the fake GitHub and loopback HTTP suites on pull requests and pushes to main. The live Rex golden check is a separate local gate.
 
 ## What was verified
 
