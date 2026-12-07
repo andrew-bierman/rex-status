@@ -129,6 +129,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 | docker `#N [M/K]`, nix `[N/M built]`, docker login, npm OTP, nix flake prompts | Hand-written fixtures (`*.synthetic.raw`). Docker was not available and nix is not installed. They prove only that the regexes match the documented formats |
 | Wrapper behaviour | `tests/shell.sh`: real bellwether in a pty, bash, fish 4.9.3, zsh 5.8 (static build). Covers TTY gating on all three fds, a broken bellwether shim, alias, function and bad-name handling |
 | Rex receives the reports | `tests/golden.sh` against a local Linux Rex server. Uses fake make, pytest and terraform, so it proves the protocol path, not that real tool output is unchanged. The preset replays cover that |
+| ci-wait against GitHub Actions | [Public run comparison](docs/history/ci-wait-public-run.md) records the GitHub snapshots, Rex status events, and wrapper exit code for one completed run |
 | git push replay | Shape check only (working first, done last, percentages never go backwards, reaches 100), because which intermediate values survive bellwether's throttle varies |
 | Replay timing | Replays invent a 0.3 s pause between output segments and sit near bellwether's 200 ms progress throttle. An overloaded machine can drop records and fail a run. Re-run before blaming a preset |
 
@@ -137,7 +138,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 - **Mac and iOS clients: untested.** Only the Linux server was used. The tests show the records are right, not how a client draws them. A checklist is in [docs/MAC-CHECKLIST.md](docs/MAC-CHECKLIST.md).
 - **zsh on macOS (5.9) is untested.** The zsh snippet was tested with zsh 5.8 on Linux only.
 - **nix presets are unchecked against real nix.** docker presets were never run against a real docker.
-- **ci-wait was only run against a fake `gh`.** Never against GitHub. It has no per-job progress.
+- **ci-wait reports workflow-level status.** It has no per-job progress.
 - **Nested emitters were tested with a stand-in.** Real `claude` and `codex` were not run. With `--pty`, a program that reports OSC 7501 itself is demoted correctly; without `--pty` bellwether overwrites it. Wrappers always use `--pty`. `claude` and `codex` are not in the allowlist because they report for themselves.
 - **Only shells that sourced the snippet are covered.** `make` inside a script, a Makefile, an editor task or an agent's non-interactive shell is not wrapped.
 - **A killed bellwether can leave a stale `working` record.** `kill -9`, an OOM kill or a crash sends no final report, so the spinner stays until something else reports on that id. SIGHUP and SIGTERM do send `idle`. Not recovered, not tested.

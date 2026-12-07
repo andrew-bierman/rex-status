@@ -1,20 +1,57 @@
 #!/usr/bin/env bash
-# Fake gh for tests/ci-wait.sh. Behaviour via env: FAKE_GH_CONCLUSION (success|failure|cancelled),
-# FAKE_GH_WATCH_SLEEP (seconds the "watch" lasts), FAKE_GH_LOG (file; every call is appended).
+# Fake gh for tests/ci-wait.sh.
+# FAKE_GH_CONCLUSION sets the conclusion. A nonzero FAKE_GH_CONCLUSION_EXIT
+# fails that lookup without output. FAKE_GH_WATCH_EXIT controls the watch result.
+# FAKE_GH_WATCH_SLEEP sets the ungated delay. FAKE_GH_LOG records calls.
+# FAKE_GH_WATCH_GATE is a fresh case directory for ready and release files.
+# FAKE_GH_WATCH_TIMEOUT bounds the gate (seconds, default 15).
 echo "gh $*" >> "${FAKE_GH_LOG:-/dev/null}"
 conc=${FAKE_GH_CONCLUSION:-success}
+
+wait_for_release() {
+  local gate=$1 watch_timeout=${FAKE_GH_WATCH_TIMEOUT:-15}
+  if ! [[ $watch_timeout =~ ^[1-9][0-9]*$ ]]; then
+    echo "fake gh: watch timeout must be a positive integer" >&2
+    exit 2
+  fi
+  local deadline=$((SECONDS + watch_timeout))
+  trap 'rm -f -- "$FAKE_GH_WATCH_GATE/ready"' EXIT
+  trap 'exit 143' TERM INT
+  printf '%s\n' "$$" >"$gate/ready" || exit 2
+  while [ ! -f "$gate/release" ]; do
+    if (( SECONDS >= deadline )); then
+      echo "fake gh: watch gate timed out" >&2
+      exit 124
+    fi
+    sleep 0.05
+  done
+}
+
 case "$1 $2" in
   "run list") echo 4242 ;;
   "run view")
     case "$*" in
       *workflowName*) printf 'Build & Test / Linux\tAdd feature\n' ;;
-      *conclusion*) echo "$conc" ;;
+      *conclusion*)
+        if [ "${FAKE_GH_CONCLUSION_EXIT:-0}" != 0 ]; then
+          exit "$FAKE_GH_CONCLUSION_EXIT"
+        fi
+        echo "$conc" ;;
     esac ;;
   "run watch")
     echo "Refreshing run status every 3 seconds. Press Ctrl+C to quit."
-    sleep "${FAKE_GH_WATCH_SLEEP:-0.3}" & trap 'kill $!; exit 143' TERM INT; wait $!
-    [ "$conc" = success ] || { echo "Run failed"; exit 1; }
-    exit 0 ;;
+    if [ -n "${FAKE_GH_WATCH_GATE:-}" ]; then
+      wait_for_release "$FAKE_GH_WATCH_GATE"
+    else
+      sleep "${FAKE_GH_WATCH_SLEEP:-0.3}" &
+      trap 'kill "$!"; exit 143' TERM INT
+      wait "$!"
+    fi
+    if [ "$conc" = success ]; then
+      exit "${FAKE_GH_WATCH_EXIT:-0}"
+    fi
+    echo "Run failed"
+    exit "${FAKE_GH_WATCH_EXIT:-1}" ;;
   "pr view") echo 17 ;;
   "pr checks")
     case "$*" in
