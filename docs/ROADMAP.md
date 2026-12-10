@@ -1,11 +1,32 @@
 # Roadmap
 
-v1 is what the README describes: presets, shell wrappers, `ci-wait`, tests. Nothing below is
-built. The structured parsers are **design only**, and every external format named here must be
-re-checked against the tool's current docs before any code is written (they are from memory of
-those tools' documentation and were not run here).
+## Next release
 
-## Structured parsers (v1 stretch, design only)
+[v0.1.0](https://github.com/andrew-bierman/rex-status/releases/tag/v0.1.0) is the published baseline at `853b804`. The [main CI run for that revision](https://github.com/andrew-bierman/rex-status/actions/runs/47907291341) passed hygiene, fake GitHub, and Omnigent loopback checks. The [Linux Rex golden suite](../tests/golden.sh) covers protocol events, and the [public `ci-wait` comparison](history/ci-wait-public-run.md) covers a successful workflow.
+
+The next GitHub release should support the documented clone-and-source install with Bellwether 0.1.2, Linux Bash, zsh and fish, macOS desktop Rex with system zsh, and GitHub Actions workflow status through `ci-wait`. iOS, stock macOS Bash, real Docker and Nix preset validation, and structured parsers remain outside this release's verification scope.
+
+On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bierman/rex-status/issues) or [milestones](https://github.com/andrew-bierman/rex-status/milestones). In the rig, `rxs-s47` overlaps the shipped public-run comparison, `rxs-2nfq` tracks the deferred Cargo parser, and `rxs-08a` tracks a separate city supervisor test. The failed live run below covers an outcome missing from the public comparison.
+
+### Native macOS shell
+
+`rxs-macos-shells` records the macOS and system zsh versions. In a clean shell with Bellwether installed, check wrapped success and failure exit codes, Ctrl-C, and unwrapped redirection. The fixture must run in a PTY on macOS.
+
+### macOS Rex desktop
+
+`rxs-macos-client` records the client and server builds and the required observations from the [Mac client checklist](MAC-CHECKLIST.md). Observe working and done on an unfocused tab, increasing progress, blocked and clear, cancellation to idle, and nested parent and child status. Record any optional settings or checks that were skipped.
+
+### Failed live GitHub Actions run
+
+`rxs-ci-wait-live-failure` uses an already-failed public run. Record the run ID and attempt, observe `working` followed by `error` for `ci/<workflow>`, and compare the nonzero exit code with `gh run watch --exit-status`. Run the existing fake GitHub tests for regression coverage.
+
+### Clean install and release rehearsal
+
+`rxs-release-install` follows the three checks above. On Linux and macOS, use a fresh home and the same candidate revision to verify the documented setup, installer output with and without existing presets, and a wrapped command outside the checkout. The release checklist should link the green candidate CI, isolated Linux Rex golden result, Mac observations, and live run evidence. Document how to publish the GitHub release and reinstall the previous tag.
+
+## Structured parsers (deferred design)
+
+The parser designs below are unimplemented. Verify the named external formats against current tool documentation before implementing them.
 
 ### Why
 
