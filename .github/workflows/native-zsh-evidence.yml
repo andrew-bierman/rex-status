@@ -9,7 +9,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 12
     env:
-      CANDIDATE: 890675d19ae65bc7654932bb2c5545f6ce1b8995
+      CANDIDATE: df9da7ffb88ab4f558169c530cae326f8c1362ec
     steps:
       - name: Install and verify with system zsh
         shell: bash
