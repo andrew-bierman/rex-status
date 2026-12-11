@@ -18,7 +18,7 @@ On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bier
 
 ### Failed live GitHub Actions run
 
-`rxs-ci-wait-live-failure` uses an already-failed public run. Record the run ID and attempt, observe `working` followed by `error` for `ci/<workflow>`, and compare the nonzero exit code with `gh run watch --exit-status`. Run the existing fake GitHub tests for regression coverage.
+`rxs-ci-wait-live-failure` uses an already-failed public run. Record the run ID and attempt, observe `working` followed by `error` for `ci/<workflow>`, and compare the nonzero exit code with `gh run watch --exit-status`. Run the existing fake GitHub tests for regression coverage. See the [failed public run evidence](history/ci-wait-public-run.md#failed-public-run).
 
 ### Clean install and release rehearsal
 
