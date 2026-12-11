@@ -94,23 +94,23 @@ def descendants(pid):
 
 
 def stop_shell(pid, master):
-    # Snapshot descendants while the shell still owns them. Closing the PTY
-    # can hang up their parent and reparent processes in the inner session.
-    owned = []
+    # Signal the shell's descendants before closing the PTY can reparent them.
     cleanup_error = None
     try:
-        owned = descendants(pid)
-    except (OSError, subprocess.SubprocessError) as exc:
-        cleanup_error = f"could not inspect shell descendants: {exc}"
+        try:
+            owned = descendants(pid)
+        except (OSError, subprocess.SubprocessError) as exc:
+            owned = []
+            cleanup_error = f"could not inspect shell descendants: {exc}"
+        for owned_pid in [*owned, pid]:
+            try:
+                os.kill(owned_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                cleanup_error = f"could not stop PTY process {owned_pid}: {exc}"
     finally:
         os.close(master)
-        for child in owned:
-            with suppress(ProcessLookupError):
-                os.kill(child, signal.SIGKILL)
-        with suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGKILL)
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGKILL)
     return reap(pid, time.monotonic() + 2), cleanup_error
 
 
