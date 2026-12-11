@@ -6,7 +6,7 @@
 
 The next GitHub release should support the documented clone-and-source install with Bellwether 0.1.2, Linux Bash, zsh and fish, macOS desktop Rex with system zsh, and GitHub Actions workflow status through `ci-wait`. iOS, stock macOS Bash, real Docker and Nix preset validation, and structured parsers remain outside this release's verification scope.
 
-On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bierman/rex-status/issues) or [milestones](https://github.com/andrew-bierman/rex-status/milestones). In the rig, `rxs-s47` overlaps the shipped public-run comparison, `rxs-2nfq` tracks the deferred Cargo parser, and `rxs-08a` tracks a separate city supervisor test. The failed live run below covers an outcome missing from the public comparison.
+On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bierman/rex-status/issues) or [milestones](https://github.com/andrew-bierman/rex-status/milestones). In the rig, `rxs-s47` overlaps the shipped public-run comparison, `rxs-2nfq` tracks the deferred Cargo parser, and `rxs-08a` tracks a separate city supervisor test.
 
 ### Native macOS shell
 
@@ -18,7 +18,7 @@ On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bier
 
 ### Failed live GitHub Actions run
 
-`rxs-ci-wait-live-failure` uses an already-failed public run. Record the run ID and attempt, observe `working` followed by `error` for `ci/<workflow>`, and compare the nonzero exit code with `gh run watch --exit-status`. Run the existing fake GitHub tests for regression coverage.
+`rxs-ci-wait-live-failure` uses an already-failed public run. Record the run ID and attempt, observe `working` followed by `error` for `ci/<workflow>`, and compare the nonzero exit code with `gh run watch --exit-status`. Run the existing fake GitHub tests for regression coverage. See the [failed public run evidence](history/ci-wait-public-run.md#failed-public-run).
 
 ### Clean install and release rehearsal
 
