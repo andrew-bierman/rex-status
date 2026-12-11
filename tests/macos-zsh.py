@@ -104,9 +104,8 @@ def stop_shell(pid, master):
             cleanup_error = f"could not inspect shell descendants: {exc}"
         for owned_pid in [*owned, pid]:
             try:
-                os.kill(owned_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                with suppress(ProcessLookupError):
+                    os.kill(owned_pid, signal.SIGKILL)
             except OSError as exc:
                 cleanup_error = f"could not stop PTY process {owned_pid}: {exc}"
     finally:
