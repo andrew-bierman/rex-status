@@ -10,7 +10,7 @@ On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bier
 
 ### Native macOS shell
 
-`rxs-macos-shells` records the macOS and system zsh versions. In a clean shell with Bellwether installed, check wrapped success and failure exit codes, Ctrl-C, and unwrapped redirection. The fixture must run in a PTY on macOS.
+`rxs-macos-shells` tracks the [native system zsh verification](history/macos-system-zsh.md). The record covers the clean install, wrapped success and failure, Ctrl-C, and unwrapped redirection on macOS. The release gate requires a merged delivery PR with green Release checks.
 
 ### macOS Rex desktop
 
