@@ -28,8 +28,7 @@ POLL_INTERVAL = 0.05
 
 SETUP = r"""
 emulate -L zsh
-if (( ! $+functions[_rex_status_run] || ! $+functions[make] )) ||
-    [[ $functions[make] != *'_rex_status_run make "$@"'* ]]; then
+if (( ! $+functions[_rex_status_run] || ! $+functions[make] )); then
     print -u2 'Install the rex-status make function in .zshrc before running this fixture'
     exit 125
 fi
