@@ -6,7 +6,7 @@
 
 The next GitHub release should support the documented clone-and-source install with Bellwether 0.1.2, Linux Bash, zsh and fish, macOS desktop Rex with system zsh, and GitHub Actions workflow status through `ci-wait`. iOS, stock macOS Bash, real Docker and Nix preset validation, and structured parsers remain outside this release's verification scope.
 
-On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bierman/rex-status/issues) or [milestones](https://github.com/andrew-bierman/rex-status/milestones). In the rig, `rxs-s47` overlaps the shipped public-run comparison, `rxs-2nfq` tracks the deferred Cargo parser, and `rxs-08a` tracks a separate city supervisor test. The failed live run below covers an outcome missing from the public comparison.
+On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bierman/rex-status/issues) or [milestones](https://github.com/andrew-bierman/rex-status/milestones). In the rig, `rxs-s47` overlaps the shipped public-run comparison, `rxs-2nfq` tracks the deferred Cargo parser, and `rxs-08a` tracks a separate city supervisor test.
 
 ### Native macOS shell
 
