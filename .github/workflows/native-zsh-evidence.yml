@@ -1,0 +1,108 @@
+name: Native macOS zsh evidence
+on:
+  push:
+    branches: [evidence/rxs-n0oxk-native-zsh-cleanup]
+permissions:
+  contents: read
+jobs:
+  native-zsh:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      CANDIDATE: 890675d19ae65bc7654932bb2c5545f6ce1b8995
+    steps:
+      - name: Install and verify with system zsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/rex-status-native"
+          evidence="$scratch/evidence"
+          mkdir -p "$scratch/home" "$scratch/tmp" "$evidence"
+          export TMPDIR="$scratch/tmp"
+          if ! command -v mise >/dev/null; then
+            nice -n 10 brew install mise
+          fi
+          mise_bin=$(command -v mise)
+          env -i \
+            HOME="$scratch/home" \
+            TMPDIR="$TMPDIR" \
+            PATH="$(dirname "$mise_bin"):/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            SHELL=/bin/zsh \
+            LC_ALL=C \
+            MISE_BIN="$mise_bin" \
+            CANDIDATE="$CANDIDATE" \
+            EVIDENCE="$evidence" \
+            /bin/zsh -f <<'ZSH' 2>&1 | tee "$evidence/session.txt"
+          set -eu
+          set -o pipefail
+          cd "$HOME"
+          sw_vers
+          uname -m
+          /bin/zsh --version
+          "$MISE_BIN" --version
+          python3 --version
+          nice -n 10 "$MISE_BIN" use -g "github:bscott/bellwether@0.1.2"
+          printf 'eval "$("%s" activate zsh)"\n' "$MISE_BIN" > "$HOME/.zshrc"
+
+          export CANDIDATE_CHECKOUT="$HOME/.local/share/rex-status"
+          git clone https://github.com/andrew-bierman/rex-status "$CANDIDATE_CHECKOUT"
+          git -C "$CANDIDATE_CHECKOUT" checkout --detach "$CANDIDATE"
+          git -C "$CANDIDATE_CHECKOUT" rev-parse HEAD | tee "$EVIDENCE/candidate.txt"
+          test "$(cat "$EVIDENCE/candidate.txt")" = "$CANDIDATE"
+          /bin/zsh -ic 'SHELL=/bin/zsh "$CANDIDATE_CHECKOUT/shell/install.sh"' | tee "$EVIDENCE/installer.txt"
+          sed -n 's/^    \(source ".*\/rex-status\.zsh"\)$/\1/p' "$EVIDENCE/installer.txt" > "$EVIDENCE/source-line.txt"
+          test "$(wc -l < "$EVIDENCE/source-line.txt" | tr -d ' ')" = 1
+          cat "$EVIDENCE/source-line.txt" >> "$HOME/.zshrc"
+          printf 'Optional presets omitted\n'
+
+          /bin/zsh -ic '
+            set -e
+            version=$(bellwether --version)
+            print -r -- "$version"
+            [[ "$version" == "bellwether 0.1.2" ]]
+            type make
+            (( $+functions[make] ))
+          ' | tee "$EVIDENCE/fresh-shell.txt"
+
+          cd "$CANDIDATE_CHECKOUT"
+          fixture_status=0
+          nice -n 10 python3 -I tests/macos-zsh.py --run-dir "$EVIDENCE/cases" || fixture_status=$?
+          printf 'Full PTY fixture exit %s\n' "$fixture_status"
+          timeout_status=0
+          nice -n 10 python3 -I - "$EVIDENCE/timeout" <<'PYTHON' || timeout_status=$?
+          import json
+          from pathlib import Path
+          import runpy
+          import sys
+          import time
+
+          fixture_path = Path("tests/macos-zsh.py").resolve()
+          fixture = runpy.run_path(str(fixture_path))
+          case_dir = Path(sys.argv[1])
+          started = time.monotonic()
+          try:
+              fixture["run_pty"](case_dir, fixture_path.parent / "fake-bin", "make slow", 3.0)
+          except fixture["CaseError"] as exc:
+              assert str(exc) == "PTY did not reach EOF", str(exc)
+          else:
+              raise AssertionError("slow case did not exercise timeout cleanup")
+          elapsed = time.monotonic() - started
+          result = json.loads((case_dir / "result.json").read_text())
+          assert elapsed < 8, elapsed
+          assert result["wait_status"] is not None, result
+          assert not result["sent_ctrl_c"], result
+          assert result["make_states"][0:1] == ["working"], result
+          assert fixture["FIRST_PROGRESS"].search((case_dir / "pty.raw").read_bytes()), result
+          print(f"PASS timeout cleanup: shell reaped after {elapsed:.2f}s, wait status {result['wait_status']}, raw progress retained")
+          PYTHON
+          printf 'Timeout cleanup probe exit %s\n' "$timeout_status"
+          test "$fixture_status" = 0 && test "$timeout_status" = 0
+          ZSH
+      - name: Preserve native verification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-system-zsh-evidence
+          path: ${{ runner.temp }}/rex-status-native/evidence
+          if-no-files-found: error
+          retention-days: 90
