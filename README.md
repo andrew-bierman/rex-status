@@ -128,6 +128,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 | pytest, make (CMake `[ NN%]`), terraform prompt, git push, pnpm, bun, npm/npx prompt | Real captured output of pytest 9.2.0, cmake 4.4.4 + make, terraform 1.17.2, git, pnpm 10.23.0, bun 1.4.4, npm 11 (`tests/fixtures/*.raw`), replayed through bellwether |
 | docker `#N [M/K]`, nix `[N/M built]`, docker login, npm OTP, nix flake prompts | Hand-written fixtures (`*.synthetic.raw`). Docker was not available and nix is not installed. They prove only that the regexes match the documented formats |
 | Wrapper behaviour | `tests/shell.sh`: real bellwether in a pty, bash, fish 4.9.3, zsh 5.8 (static build). Covers TTY gating on all three fds, a broken bellwether shim, alias, function and bad-name handling |
+| Native macOS system zsh | [Clean install and PTY results](docs/history/macos-system-zsh.md) on macOS 15 arm64 with system zsh 5.9. Covers wrapped success, failure, Ctrl-C, and redirection of stdin, stdout and stderr |
 | Rex receives the reports | `tests/golden.sh` against a local Linux Rex server. Uses fake make, pytest and terraform, so it proves the protocol path, not that real tool output is unchanged. The preset replays cover that |
 | ci-wait against GitHub Actions | [Public run comparison](docs/history/ci-wait-public-run.md) records the GitHub snapshots, Rex status events, and wrapper exit code for one completed run |
 | git push replay | Shape check only (working first, done last, percentages never go backwards, reaches 100), because which intermediate values survive bellwether's throttle varies |
@@ -136,7 +137,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 ## Limitations and what is untested
 
 - **Mac and iOS clients: untested.** Only the Linux server was used. The tests show the records are right, not how a client draws them. A checklist is in [docs/MAC-CHECKLIST.md](docs/MAC-CHECKLIST.md).
-- **zsh on macOS (5.9) is untested.** The zsh snippet was tested with zsh 5.8 on Linux only.
+- **Native macOS shell coverage is limited to system zsh 5.9 on macOS 15 arm64.** See the [native verification record](docs/history/macos-system-zsh.md) for the install and `make` cases exercised.
 - **nix presets are unchecked against real nix.** docker presets were never run against a real docker.
 - **ci-wait reports workflow-level status.** It has no per-job progress.
 - **Nested emitters were tested with a stand-in.** Real `claude` and `codex` were not run. With `--pty`, a program that reports OSC 7501 itself is demoted correctly; without `--pty` bellwether overwrites it. Wrappers always use `--pty`. `claude` and `codex` are not in the allowlist because they report for themselves.
