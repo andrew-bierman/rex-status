@@ -76,16 +76,42 @@ awk '
 chmod +x "$run_dir/bin/make" "$run_dir/bin/terraform"
 export PATH="$run_dir/bin:$PATH"
 . ./shell/rex-status.zsh
+printf '%s\n' "$run_dir"
 printf '%s\n' "$XDG_CONFIG_HOME/bellwether/presets.toml"
 type make terraform
 whence -p make terraform
 ```
 
-Start a fresh job tab for each case or record its initial state before reuse.
-In each new tab, use the same checkout, shell, config, and fixture paths.
-Confirm that `type` reports two wrapper functions and `whence -p` resolves
-both executables inside `$run_dir/bin` before running a workload. Record any
-client and server build identifiers and the topology for the actual run.
+Record the absolute run directory printed during setup. Start a fresh job tab
+for each case, or record its initial state before reuse. In each fresh tab,
+start the same system zsh under Bellwether.
+
+```sh
+mise exec 'github:bscott/bellwether@0.1.2' -- /bin/zsh -f
+```
+
+In the new zsh, set `run_dir` to the absolute path recorded during setup and
+load the existing fixtures.
+
+```sh
+run_dir='/absolute/path/from/setup'
+cd "$run_dir/checkout"
+export XDG_CONFIG_HOME="$run_dir/config"
+export PATH="$run_dir/bin:$PATH"
+. ./shell/rex-status.zsh
+```
+
+Immediately before running each workload, run these checks in the job tab.
+
+```sh
+type make terraform
+whence -p make terraform
+```
+
+Confirm that `type` reports both wrapper functions and `whence -p` reports
+`$run_dir/bin/make` and `$run_dir/bin/terraform`. Keep stdin, stdout, and
+stderr attached to the Rex terminal. Record the client and server build
+identifiers and topology for the actual run.
 
 ## Core case dispositions
 
@@ -102,6 +128,29 @@ response or sending Ctrl-C.
 | REQ-005 | Run `make slow`, wait for the spinner, and send Ctrl-C in the job tab. Record exit `130` if captured. | The prompt returns, the tab goes idle, and the spinner clears. | No cancellation or exit observation. | **Blocked** |
 | REQ-006 | Run the nested workload below and inspect both records in the same session. | `build/make` reaches done while `build` stays working. `build` completes on its own exit. | No client observation or scoped status query. | **Blocked** |
 
+If the desktop client does not expose separate records, prepare the fallback
+before starting the nested workload. In an observer shell connected to the
+verified Mac-hosted Rex server, list the sessions and copy the disposable
+session's full ID into `session`. Then list that session's blocks and copy the
+job tab terminal's full block ID into `block`.
+
+```sh
+rex session ls --json
+session='<disposable session ID>'
+rex block ls -s "$session" --json
+block='<job tab terminal block ID>'
+```
+
+Start the event stream in a second tab or a separate observer shell using the
+same `session` value. Leave the stream running while the job tab runs the
+workload.
+
+```sh
+rex events -s "$session" --json
+```
+
+Run the nested workload in the job tab.
+
 ```sh
 bellwether run --app outer --id build -- /bin/zsh -fc '
   . ./shell/rex-status.zsh
@@ -109,11 +158,15 @@ bellwether run --app outer --id build -- /bin/zsh -fc '
 '
 ```
 
-Record the parent and child identifiers and the order of their transitions. If
-the client does not expose separate records, start `rex events -s "$session" --json`
-before the workload. During the child's progress and again after it finishes,
-run `rex block call -s "$session" -b "$block" program_status` against the same
-Mac session and block.
+From the observer shell with both IDs set, query the job block during child
+progress and again after the child finishes while the parent is still running.
+
+```sh
+rex block call -s "$session" -b "$block" program_status
+```
+
+Capture the parent and child identifiers and the order of their transitions.
+Stop the event stream after recording the parent's completion.
 
 ## Optional checks
 
