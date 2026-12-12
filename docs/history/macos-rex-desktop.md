@@ -141,11 +141,13 @@ rex block ls -s "$session" --json
 block='<job tab terminal block ID>'
 ```
 
-Start the event stream in a second tab or a separate observer shell using the
-same `session` value. Leave the stream running while the job tab runs the
-workload.
+Start the event stream in a second shell connected to the same verified Mac
+Rex server. Use the disposable session ID from the observer shell. Leave the
+stream running during the workload and keep the observer shell available for
+both `program_status` queries.
 
 ```sh
+session='<same disposable session ID>'
 rex events -s "$session" --json
 ```
 
