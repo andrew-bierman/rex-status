@@ -1,25 +1,34 @@
-# Mac client checklist (untested)
+# Mac client checklist
 
-These checks need the Rex Mac or iOS app and were not run. The Linux server only shows that the protocol records are right. In a Rex tab on the Mac, with the wrappers sourced and presets installed:
+The desktop release gate is open. The December 12, 2026 UTC attempt was blocked
+before Mac session setup. The run record includes the pinned candidate, setup
+commands, access results, and case dispositions. [macOS Rex desktop run](history/macos-rex-desktop.md)
 
-- [ ] `make ok`-style job (any CMake project): the tab header, when the tab is **unfocused**,
-      shows an in-progress spinner; it changes to a done marker when finished.
+## Core checks
+
+Run these in Rex on macOS with system zsh, the wrappers sourced, and the presets
+installed.
+
+- [ ] An indeterminate job in an **unfocused** tab shows an in-progress spinner
+      and then a done marker when it finishes.
 - [ ] A progress **pie / percent** appears for a preset with `progress` (pytest `-v`, CMake make)
       and the value moves forward.
-- [ ] `terraform apply` (or any program ending in `Enter a value:`): a **blocked** symbol shows,
-      and clears after you answer.
-- [ ] Ctrl-C in a wrapped command: the tab returns to rest (idle), no stuck spinner.
+- [ ] The **blocked** symbol appears at the fixture's `Enter a value:` prompt
+      during `terraform apply` and clears after the response.
+- [ ] Ctrl-C in a wrapped command returns the tab to idle and clears the spinner.
+- [ ] The nested workload shows independent `build` and `build/make` records.
+      The parent stays working after the child finishes and completes on its own exit.
+
+## Optional checks
+
 - [ ] Session picker shows the completed/blocked indicator for a session whose job finished or
       is waiting.
 - [ ] **Dock badge**, **sound** or notification, if enabled in your Rex settings, fire on done
       and on blocked, and are not repeated on every progress update.
-- [ ] Nested: `bellwether run --id build -- bash -c '. shell/rex-status.bash; make ok'` shows
-      one parent and one child without the parent flipping to the child's state.
 - [ ] `bellwether run --pty -- claude` (needs an account): Claude Code's own status stays on the
       root and bellwether's appears on the child record `bellwether`.
 - [ ] `bellwether probe` in a Rex tab reports supported; in a plain terminal it reports
       unsupported and typing still works afterwards.
-- [ ] zsh on macOS: source `shell/rex-status.zsh` and repeat the `make` check (the snippet is
-      tested only with zsh 5.8 on Linux).
+- [ ] Repeat the `make` check in a fresh macOS system zsh tab.
 - [ ] `bin/ci-wait` against a real repository: working, then done or error, with the id
       `ci/<workflow>`.
