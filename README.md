@@ -136,7 +136,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 
 ## Limitations and what is untested
 
-- **Mac and iOS clients: untested.** Only the Linux server was used. The tests show the records are right, not how a client draws them. A checklist is in [docs/MAC-CHECKLIST.md](docs/MAC-CHECKLIST.md).
+- **macOS Rex desktop indicators remain unverified.** The Mac-hosted Rex endpoint rejected the runner's identity before the desktop cases could start. iOS client behavior remains untested. [Mac desktop run record](docs/history/macos-rex-desktop.md)
 - **Native macOS shell coverage is limited to system zsh 5.9 on macOS 15 arm64.** See the [native verification record](docs/history/macos-system-zsh.md) for the install and `make` cases exercised.
 - **nix presets are unchecked against real nix.** docker presets were never run against a real docker.
 - **ci-wait reports workflow-level status.** It has no per-job progress.

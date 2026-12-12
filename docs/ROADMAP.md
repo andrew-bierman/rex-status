@@ -14,7 +14,7 @@ On December 10, 2026, GitHub had no open [issues](https://github.com/andrew-bier
 
 ### macOS Rex desktop
 
-`rxs-macos-client` records the client and server builds and the required observations from the [Mac client checklist](MAC-CHECKLIST.md). Observe working and done on an unfocused tab, increasing progress, blocked and clear, cancellation to idle, and nested parent and child status. Record any optional settings or checks that were skipped.
+`rxs-macos-client` tracks the required desktop observations. The December 12, 2026 UTC attempt was blocked before setup because the Mac-hosted Rex endpoint rejected the runner's identity. The release gate remains open until an authorized Mac run passes all five core checks. [Run record](history/macos-rex-desktop.md) · [Mac client checklist](MAC-CHECKLIST.md#core-checks)
 
 ### Failed live GitHub Actions run
 
