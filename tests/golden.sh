@@ -55,6 +55,11 @@ trap 'exit 130' INT TERM
 SID= BLK= EV= EVPID=
 send_line() { rex block send -s "$SID" -b "$BLK" "$1" >/dev/null && rex block send-key -s "$SID" -b "$BLK" enter >/dev/null; }
 send_key() { rex block send-key -s "$SID" -b "$BLK" "$@" >/dev/null; }
+capture_live_snapshot() {
+  local path=$dir/$1.json
+  rex block call -s "$SID" -b "$BLK" program_status >"$path" || return 1
+  live_snapshots+=(--live-snapshot "$path")
+}
 # wait_report REGEX [SECONDS]: wait until a normalized line (id,state,progress,kind,app,msg; tab separated) matches
 wait_report() {
   local re=$1 t=${2:-30} i
@@ -67,12 +72,13 @@ wait_report() {
 
 run_scenario() {
   local name=$1 rc dir
+  local -a live_snapshots=()
   dir=$RUN/$name
   rm -rf "$dir"; mkdir -p "$dir"
   unset -f scenario_drive
   SCENARIO_CMD='' SCENARIO_END='^\(root\)\t(done|error|idle)\t'
   # shellcheck disable=SC1090
-  . "$ROOT/tests/scenarios/$name.sh"
+  . "$ROOT/tests/scenarios/$name.sh" || return 1
   EV=$dir/events.jsonl
 
   local json
@@ -104,7 +110,8 @@ run_scenario() {
   rex session kill "$SID" >/dev/null 2>&1
   CREATED=("${CREATED[@]/$SID}")
 
-  REX_STATUS_ROOT="$ROOT" python3 -I "$ROOT/tests/normalize.py" "$EV" --snapshot "$dir/snapshot.json" --rc "$rc" --name "$name" >"$dir/actual.txt"
+  REX_STATUS_ROOT="$ROOT" python3 -I "$ROOT/tests/normalize.py" "$EV" \
+    ${live_snapshots[@]+"${live_snapshots[@]}"} --snapshot "$dir/snapshot.json" --rc "$rc" --name "$name" >"$dir/actual.txt" || return 1
   [ "$bad" = 1 ] && { echo "FAIL $name: incomplete run; golden file not compared or updated"; return 1; }
   local golden=$ROOT/tests/golden/$name.txt
   if [ "$UPDATE" = 1 ]; then

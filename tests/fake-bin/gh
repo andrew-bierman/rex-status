@@ -6,12 +6,18 @@
 # FAKE_GH_WATCH_GATE is a fresh case directory for ready and release files.
 # FAKE_GH_WATCH_TIMEOUT bounds the gate (seconds, default 15).
 # FAKE_GH_JOBS_DIR supplies sequential N.json, N.fail, or N.hold responses.
+# A current.json snapshot in that directory can be replaced between polls.
 echo "gh $*" >> "${FAKE_GH_LOG:-/dev/null}"
 conc=${FAKE_GH_CONCLUSION:-success}
 
 jobs_response() {
   local dir=${FAKE_GH_JOBS_DIR:-} next=1 job_sleep
   if [ -n "$dir" ]; then
+    if [ -f "$dir/current.json" ]; then
+      if [ ! -e "$dir/reporter.pid" ]; then printf '%s\n' "$PPID" >"$dir/reporter.pid"; fi
+      cat "$dir/current.json"
+      return
+    fi
     if [ -f "$dir/count" ]; then
       read -r next <"$dir/count"
       next=$((next + 1))
