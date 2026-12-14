@@ -296,5 +296,71 @@ done id=$long_id"
 done
 unset EXTRA_PATH
 
+# Wrappers should delegate a selected managed link once, including a symlinked bin path.
+mkdir -p "$RUN/wrapper targets"
+printf '#!/bin/sh\nexit 38\n' >"$RUN/wrapper targets/ordinary-make"
+ln -s ordinary-make "$RUN/wrapper targets/make"
+cat >"$RUN/wrapper targets/npm" <<'NPM'
+#!/bin/sh
+[ -z "${_REX_STATUS_SHIM_POLICY+x}" ] || exit 39
+exec make ok
+NPM
+chmod +x "$RUN/wrapper targets/ordinary-make" "$RUN/wrapper targets/npm"
+
+ordinary_error=$'working\nerror'
+shim_error=$'working id=shim-make\nerror id=shim-make'
+for k in "${shells[@]}"; do
+  case $k in
+    fish)
+      set_local='set -gu'
+      path_change='set -gx PATH "$SHIMS" $PATH'
++      ;;
+    bash)
+      set_local='export -n'
+      path_change='PATH="$SHIMS:$PATH"'
+      alias_make='shopt -s expand_aliases; alias make="make fail"; eval "make"'
+      ;;
+    zsh)
+      set_local='typeset +x'
+      path_change='PATH="$SHIMS:$PATH"'
+      alias_make='alias make="make fail"; eval "make"'
+      ;;
+  esac
+  EXTRA_PATH=$RUN/alias check "wrapper delegates through a symlinked managed bin" "$k" 'make fail' 2 "$shim_error"
+  EXTRA_PATH=$RUN/alias check "wrapper delegates with inherited parent" "$k" 'BELLWETHER_PARENT_ID=build make ok' 0 \
+    $'working id=build/shim-make\ndone id=build/shim-make'
+  for flag in BELLWETHER REX_STATUS; do
+    case $k in
+      fish) opt_out="$set_local $flag 0" ;;
+      *) opt_out="$flag=0; $set_local $flag" ;;
+    esac
+    EXTRA_PATH=$SHIMS check "unexported $flag is visible to the shim handoff" "$k" "$opt_out; make fail" 2 NONE
+  done
+  EXTRA_PATH=$SHIMS check "redirected wrapper call keeps the shim's plain execution path" "$k" 'make fail 2>/dev/null' 2 NONE
+  EXTRA_PATH="$SHIMS:$RUN/wrapper targets" check "skipped npm leaves a nested shim eligible" "$k" \
+    'npm config get x' 38 "$shim_error"
+  EXTRA_PATH="$RUN/wrapper targets" check "PATH reassignment after lookup selects the managed bin" "$k" \
+    "command make; $path_change; make" 38 "$shim_error"
+  if [ "$k" != fish ]; then
+    EXTRA_PATH=$SHIMS check "alias still supplies arguments to a managed command" "$k" "$alias_make" 2 "$shim_error"
+  else
+    EXTRA_PATH=$SHIMS check "existing fish alias survives sourcing with managed PATH" "$k" \
+      "functions -e make; alias make 'make fail'; source '$ROOT/shell/rex-status.fish'; make" 2 "$shim_error"
+  fi
+done
+
+EXTRA_PATH="$RUN/wrapper targets" check "cached managed link wins over a plain PATH entry" bash \
+  'hash -p "$SHIMS/make" make; make' 38 "$shim_error"
+EXTRA_PATH="$SHIMS:$RUN/wrapper targets" check "cached ordinary link wins over the managed PATH entry" bash \
+  'hash -p "$TEST_RUN/wrapper targets/make" make; make' 38 "$ordinary_error"
+EXTRA_PATH=$SHIMS check "checkhash retries a stale entry and delegates to the managed link" bash \
+  'hash -p "$TEST_RUN/missing" make; shopt -s checkhash; make ok' 0 "$shim_make"
+if command -v zsh >/dev/null; then
+  EXTRA_PATH="$RUN/wrapper targets" check "cached managed link wins over a plain PATH entry" zsh \
+    'hash make="$SHIMS/make"; make' 38 "$shim_error"
+  EXTRA_PATH="$SHIMS:$RUN/wrapper targets" check "cached ordinary link wins over the managed PATH entry" zsh \
+    'hash make="$TEST_RUN/wrapper targets/make"; make' 38 "$ordinary_error"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

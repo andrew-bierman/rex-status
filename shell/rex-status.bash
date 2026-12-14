@@ -23,19 +23,59 @@ esac
 unset _rex_status_dir
 : "${REX_STATUS_COMMANDS:=$_rex_status_default_commands}"
 
+# type -P bypasses functions and honors Bash's command hash. With checkhash or POSIX
+# mode Bash retries invalid cached entries, but type -P still prints them.
+_rex_status_command_path() {
+  local cached
+  if shopt -q checkhash || shopt -qo posix; then
+    if cached=$(builtin hash -t -- "$1" 2>/dev/null && printf '.'); then
+      cached=${cached%$'\n.'}
+      if [[ ! -f $cached || ! -x $cached ]]; then
+        builtin hash -d -- "$1"
+      fi
+    fi
+  fi
+  builtin type -P -- "$1"
+}
+
 # Wrap only when stdin, stdout AND stderr are all terminals: `bellwether run --pty` gives the
 # child a fresh pty for all three, so `make 2>err.log` or `tool </dev/null` would otherwise
 # change behaviour. bellwether must also actually work here: a mise shim for a tool with no
 # active version is found by `command -v` but exits 1 without running anything, so probe it.
 _rex_status_run() {
-  local cmd=$1
+  local cmd=$1 target bin_dir policy fresh
   shift
+  # The subshell lets checkhash ignore stale entries without changing the caller's cache.
+  target=$(_rex_status_command_path "$cmd" && printf '.') || target=
+  target=${target%$'\n.'}
+  if [[ -n $target && $target != */* ]]; then target=./$target; fi
+  bin_dir=${target%/*}
+  if [[ -L $target && -x $target && $bin_dir -ef $bin_dir/../bin &&
+        $target -ef $bin_dir/../libexec/rex-status-shim.bash ]]; then
+    if [[ $'\n'$(builtin type -at -- "$cmd")$'\n' == *$'\nbuiltin\n'* ]]; then
+      command "$cmd" "$@"
+      return
+    fi
+    policy=skip
+    if [[ ${REX_STATUS-} != 0 && ${BELLWETHER-} != 0 ]] && _rex_status_wants "$cmd" "$@"; then
+      policy=allow
+    fi
+    _REX_STATUS_SHIM_POLICY=$policy command "$target" "$@"
+    return
+  fi
   if [ "${BELLWETHER-}" = 0 ] || [ "${REX_STATUS-}" = 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
     ! _rex_status_wants "$cmd" "$@" || ! command bellwether --version >/dev/null 2>&1; then
     command "$cmd" "$@"
     return
   fi
-  # bellwether looks up $cmd on PATH itself, so this cannot recurse into the function.
+  # Keep Bellwether's usual command name unless Bash selected a different cached path.
+  if [[ -n $target ]] && builtin hash -t -- "$cmd" >/dev/null 2>&1; then
+    fresh=$(builtin hash -d -- "$cmd"; builtin type -P -- "$cmd" && printf '.') || fresh=
+    if [[ $target != "${fresh%$'\n.'}" ]]; then
+      command bellwether run --pty --msg="$cmd" -- "$target" "$@"
+      return
+    fi
+  fi
   command bellwether run --pty -- "$cmd" "$@"
 }
 

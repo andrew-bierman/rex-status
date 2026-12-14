@@ -82,6 +82,20 @@ end
 function _rex_status_run
     set -l cmd $argv[1]
     set -e argv[1]
+    set -l target (command -s -- "$cmd" | builtin string collect)
+    if test -L "$target"; and test -x "$target"
+        set -l bin_dir (builtin path dirname -- "$target" | builtin string collect)
+        if test "$bin_dir" -ef "$bin_dir/../bin"
+            and test "$target" -ef "$bin_dir/../libexec/rex-status-shim.bash"
+            set -l policy skip
+            if test "$REX_STATUS" != 0; and test "$BELLWETHER" != 0
+                and _rex_status_wants $cmd $argv
+                set policy allow
+            end
+            _REX_STATUS_SHIM_POLICY=$policy command "$target" $argv
+            return $status
+        end
+    end
     if test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
         or not isatty stdin; or not isatty stdout; or not isatty stderr
         or not _rex_status_wants $cmd $argv

@@ -83,6 +83,10 @@ _rex_status_resolve_file "$0" || exit 126
 dispatcher=$resolved
 . "${dispatcher%/*}/rex-status-policy.bash" || exit 126
 name=${0##*/}
+# Sourced wrappers have already applied their policy and can see unexported opt-outs.
+# Consume the handoff here so the target's own shim invocations decide independently.
+wrapper_policy=${_REX_STATUS_SHIM_POLICY-}
+unset _REX_STATUS_SHIM_POLICY
 if ! _rex_status_find "$name"; then
   if [ -n "$denied" ]; then
     printf 'rex-status: %s: Permission denied\n' "$denied" >&2
@@ -101,7 +105,8 @@ if [ -n "$allowed" ] && [[ " $allowed " != *" $name "* ]]; then
   exec -- "$target" "$@"
 fi
 if [ "$name" = bellwether ] || [ "${REX_STATUS-}" = 0 ] || [ "${BELLWETHER-}" = 0 ] ||
-  [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] || ! _rex_status_wants "$name" "$@" ||
+  [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] || [ "$wrapper_policy" = skip ] ||
+  { [ "$wrapper_policy" != allow ] && ! _rex_status_wants "$name" "$@"; } ||
   ! _rex_status_valid_parent "${BELLWETHER_PARENT_ID-}" || ! _rex_status_find bellwether ||
   ! "$found" --version >/dev/null 2>&1 || ! child=$(_rex_status_child_id "$name"); then
   exec -- "$target" "$@"
