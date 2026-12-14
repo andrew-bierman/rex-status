@@ -26,14 +26,36 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def scratch_directory():
+    override = os.environ.get("REX_STATUS_SCRATCH_BASE")
+    base = Path(override).expanduser() if override else Path.home() / ".cache" / "rsx"
+    try:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(prefix="r-", dir=base.resolve())
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot prepare Rex scratch base {base}: {exc}. "
+            "Set REX_STATUS_SCRATCH_BASE to a short, writable SSD directory."
+        ) from exc
+
+
 def run(root, binary, fixture):
-    endpoint = f"unix://{root}/rex.sock"
+    socket_path = root / "rex.sock"
+    # sockaddr_un.sun_path also needs room for the terminating NUL.
+    socket_limit = 107 if sys.platform.startswith("linux") else 103
+    socket_length = len(os.fsencode(socket_path))
+    if socket_length > socket_limit:
+        raise SystemExit(
+            f"Rex socket path is {socket_length} bytes (limit {socket_limit}): {socket_path}. "
+            "Set REX_STATUS_SCRATCH_BASE to a shorter writable SSD directory."
+        )
+    endpoint = f"unix://{socket_path}"
     config = root / "init.lua"
     config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
     env = {
         "HOME": str(root),
-        "REX_TEST_SOCKET": str(root / "rex.sock"),
+        "REX_TEST_SOCKET": str(socket_path),
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
@@ -46,7 +68,7 @@ def run(root, binary, fixture):
 
     cli = [binary, "--server", endpoint, "--autostart=false", "--timeout=5s"]
     shim = root / "bin/rex"
-    guard = shlex.quote(str(root / "rex.sock"))
+    guard = shlex.quote(str(socket_path))
     shim.write_text(f'#!/bin/sh\n[ -S {guard} ] || exit 4\nexec {shlex.join(cli)} "$@"\n')
     shim.chmod(0o700)
 
@@ -73,7 +95,7 @@ def run(root, binary, fixture):
         )
         try:
             deadline = time.monotonic() + 5
-            while not (root / "rex.sock").is_socket():
+            while not socket_path.is_socket():
                 if server.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Disposable Rex server did not start")
                 time.sleep(0.05)
@@ -111,6 +133,5 @@ if __name__ == "__main__":
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
-    # A short path leaves space under Unix socket pathname limits on macOS and Linux.
-    with tempfile.TemporaryDirectory(prefix="rex-test-", dir="/tmp") as tmp:
+    with scratch_directory() as tmp:
         raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))

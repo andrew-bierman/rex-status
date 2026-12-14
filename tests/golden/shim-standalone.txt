@@ -1,0 +1,15 @@
+# scenario: shim-standalone
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	idle	-	-	fixture	Root ready
+shim-make	working	-	-	make	make
+shim-make	working	25	-	make	make
+shim-make	working	50	-	make	make
+shim-make	working	75	-	make	make
+shim-make	working	100	-	make	make
+shim-make	done	-	-	make	Finished in <T>
+## snapshot (rex block call program_status, after the run)
+(root)	idle	-	-	fixture	Root ready
+shim-make	done	-	-	make	Finished in <T>
+## exit status of the wrapped command
+rc=0
