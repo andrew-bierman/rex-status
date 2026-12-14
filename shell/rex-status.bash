@@ -38,20 +38,39 @@ _rex_status_command_path() {
   builtin type -P -- "$1"
 }
 
+_rex_status_is_managed_shim() {
+  local path=$1 directory link hops=0
+  while [[ -L $path ]]; do
+    [[ $hops -lt 40 ]] || return 1
+    # Resolve the directory before following a relative link within it.
+    directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+    directory=${directory%.}
+    link=$(command -p readlink "${directory%/}/${path##*/}" && printf '.') || return 1
+    link=${link%$'\n.'}
+    case $link in
+      /*) path=$link ;;
+      *) path=${directory%/}/$link ;;
+    esac
+    hops=$((hops + 1))
+  done
+  directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+  directory=${directory%.}
+  [[ ${directory%/}/${path##*/} == */libexec/rex-status-shim.bash &&
+     -f $directory/rex-status-policy.bash && -d $directory/../bin ]]
+}
+
 # Wrap only when stdin, stdout AND stderr are all terminals: `bellwether run --pty` gives the
 # child a fresh pty for all three, so `make 2>err.log` or `tool </dev/null` would otherwise
 # change behaviour. bellwether must also actually work here: a mise shim for a tool with no
 # active version is found by `command -v` but exits 1 without running anything, so probe it.
 _rex_status_run() {
-  local cmd=$1 target bin_dir policy fresh
+  local cmd=$1 target policy fresh
   shift
   # The subshell lets checkhash ignore stale entries without changing the caller's cache.
   target=$(_rex_status_command_path "$cmd" && printf '.') || target=
   target=${target%$'\n.'}
   if [[ -n $target && $target != */* ]]; then target=./$target; fi
-  bin_dir=${target%/*}
-  if [[ -L $target && -x $target && $bin_dir -ef $bin_dir/../bin &&
-        $target -ef $bin_dir/../libexec/rex-status-shim.bash ]]; then
+  if [[ -L $target && -x $target ]] && _rex_status_is_managed_shim "$target" 2>/dev/null; then
     if [[ $'\n'$(builtin type -at -- "$cmd")$'\n' == *$'\nbuiltin\n'* ]]; then
       command "$cmd" "$@"
       return

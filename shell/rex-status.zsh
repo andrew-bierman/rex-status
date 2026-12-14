@@ -56,14 +56,14 @@ _rex_status_wants() {
 # Wrap only when stdin, stdout and stderr are all terminals and bellwether actually runs
 # (a mise shim with no active version exists on PATH but exits 1). See rex-status.bash.
 _rex_status_run() {
-  local cmd=$1 target bin_dir policy fresh
+  local cmd=$1 target resolved policy fresh
   shift
   target=$(builtin whence -p -- "$cmd" && printf '.') || target=
   target=${target%$'\n.'}
   if [[ -n $target && $target != */* ]]; then target=./$target; fi
-  bin_dir=${target%/*}
-  if [[ -L $target && -x $target && $bin_dir -ef $bin_dir/../bin &&
-        $target -ef $bin_dir/../libexec/rex-status-shim.bash ]]; then
+  if [[ -L $target && -x $target ]]; then resolved=${target:A}; fi
+  if [[ $resolved == */libexec/rex-status-shim.bash &&
+        -f ${resolved:h}/rex-status-policy.bash && -d ${resolved:h}/../bin ]]; then
     if [[ -o posixbuiltins ]] && (( $+builtins[$cmd] )); then
       command "$cmd" "$@"
       return

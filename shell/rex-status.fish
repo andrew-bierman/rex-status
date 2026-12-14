@@ -84,9 +84,11 @@ function _rex_status_run
     set -e argv[1]
     set -l target (command -s -- "$cmd" | builtin string collect)
     if test -L "$target"; and test -x "$target"
-        set -l bin_dir (builtin path dirname -- "$target" | builtin string collect)
-        if test "$bin_dir" -ef "$bin_dir/../bin"
-            and test "$target" -ef "$bin_dir/../libexec/rex-status-shim.bash"
+        set -l resolved (builtin path resolve -- "$target" | builtin string collect)
+        set -l directory (builtin path dirname -- "$resolved" | builtin string collect)
+        if builtin string match -q -- '*/libexec/rex-status-shim.bash' "$resolved"
+            and test -f "$directory/rex-status-policy.bash"
+            and test -d "$directory/../bin"
             set -l policy skip
             if test "$REX_STATUS" != 0; and test "$BELLWETHER" != 0
                 and _rex_status_wants $cmd $argv

@@ -248,8 +248,14 @@ check "dispatcher ignores BASH_ENV when resolving a shimmed readlink" shim \
 check "shimmed bash uses the system dispatcher and then the requested bash" shim \
   'PATH="$OTHER:$PATH" BASH_ENV="$TEST_RUN/startup-hook" bash -p -c "exit 17"' 17 $'working id=shim-bash\nerror id=shim-bash'
 check "shimmed bellwether runs directly" shim 'bellwether --version' 0 NONE
+: >"$PROBE_LOG"
 check "broken reporting dependency is skipped without re-entry" shim \
-  "PATH=\"\$SHIMS:\$OTHER:$STUB:\$PATH\" make fail" 2 NONE
+  "PATH=\"\$SHIMS:\$OTHER:$STUB:\$TEST_RUN/version manager:\$PATH\" PROBE_RC=37 shim-probe fallback" 37 NONE
+if [ "$(grep -c '^arg=<fallback>$' "$PROBE_LOG")" -eq 1 ]; then
+  ok "shims: broken reporting dependency runs the target once"
+else
+  bad "shims: broken reporting dependency changed the invocation count" "$(cat "$PROBE_LOG")"
+fi
 
 : >"$PROBE_LOG"
 check "repeat, symlinked and other shim directories precede the relative version manager" shim \
@@ -296,7 +302,98 @@ done id=$long_id"
 done
 unset EXTRA_PATH
 
-# Wrappers should delegate a selected managed link once, including a symlinked bin path.
+# Interrupt after the target starts writing to the terminal in both modes.
+for mode in 0 1; do
+  LOG=$RUN/interrupt-$mode.log
+  SHELL=/bin/sh PATH="$SHIMS:$PATH" python3 -I - "$mode" "$LOG" <<'PY'
+import os
+import select
+import subprocess
+import sys
+import time
+
+command = '/bin/bash -p -c "exec make slow"'
+env = dict(os.environ, REX_STATUS=sys.argv[1])
+with subprocess.Popen(
+    ["script", "-qefc", command, sys.argv[2]], env=env,
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+) as terminal:
+    deadline = time.monotonic() + 10
+    output = bytearray()
+    try:
+        while b"[ 25%] Building" not in output:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([terminal.stdout], [], [], remaining)[0]:
+                raise TimeoutError("target did not start in the PTY")
+            chunk = os.read(terminal.stdout.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("PTY exited before the target started")
+            output.extend(chunk)
+        os.write(terminal.stdin.fileno(), b"\x03")
+        terminal.communicate(timeout=10)
+        sys.exit(terminal.returncode)
+    finally:
+        if terminal.poll() is None:
+            terminal.terminate()
+            try:
+                terminal.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                terminal.kill()
+                terminal.wait()
+PY
+  RC=$?
+  expected=''
+  if [ "$mode" = 1 ]; then expected=$'working id=shim-make\nidle id=shim-make'; fi
+  got=$(osc "$LOG" | uniq)
+  if [ "$RC" -eq 130 ] && [ "$got" = "$expected" ]; then
+    ok "shims: terminal Ctrl-C returns 130 with REX_STATUS=$mode"
+  else
+    bad "shims: terminal Ctrl-C with REX_STATUS=$mode" "rc=$RC" "$got"
+  fi
+done
+
+# Both targets must reach the barrier before either can finish.
+mkdir -p "$RUN/counting targets" "$RUN/individual"
+export CALL_LOG=$RUN/calls.log
+cat >"$RUN/counting targets/make" <<'MAKE'
+#!/bin/sh
+printf '%s\n' "$1" >>"$CALL_LOG"
+case $1 in
+  fail) exit 2 ;;
+  left | right)
+    : >"$TEST_RUN/$1.started"
+    attempts=0
+    until [ -f "$TEST_RUN/left.started" ] && [ -f "$TEST_RUN/right.started" ]; do
+      [ "$attempts" -lt 200 ] || exit 98
+      attempts=$((attempts + 1))
+      sleep 0.05
+    done
+    ;;
+esac
+MAKE
+chmod +x "$RUN/counting targets/make"
+ln -s ../alias/make "$RUN/individual/make"
+
+: >"$CALL_LOG"
+EXTRA_PATH="$SHIMS:$RUN/counting targets" run_in shim '
+  export BELLWETHER_PARENT_ID=build
+  exec 3<&0
+  make left <&3 & left=$!
+  make right <&3 & right=$!
+  wait "$left"; left_rc=$?
+  wait "$right"; right_rc=$?
+  (( left_rc == 0 && right_rc == 0 ))
+'
+events=$(osc "$LOG")
+if [ "$RC" -eq 0 ] && [ "$(sort "$CALL_LOG")" = $'left\nright' ] &&
+  [ "$(printf '%s\n' "$events" | sort -u)" = $'done id=build/shim-make\nworking id=build/shim-make' ] &&
+  [ "$(printf '%s\n' "$events" | grep -cx 'done id=build/shim-make')" -eq 2 ]; then
+  ok "shims: overlapping siblings under one parent share one child slot"
+else
+  bad "shims: overlapping siblings under one parent" "rc=$RC" "$events"
+fi
+
+# Wrappers should delegate a managed link selected through a directory or individual alias.
 mkdir -p "$RUN/wrapper targets"
 printf '#!/bin/sh\nexit 38\n' >"$RUN/wrapper targets/ordinary-make"
 ln -s ordinary-make "$RUN/wrapper targets/make"
@@ -314,7 +411,7 @@ for k in "${shells[@]}"; do
     fish)
       set_local='set -gu'
       path_change='set -gx PATH "$SHIMS" $PATH'
-+      ;;
+      ;;
     bash)
       set_local='export -n'
       path_change='PATH="$SHIMS:$PATH"'
@@ -327,6 +424,11 @@ for k in "${shells[@]}"; do
       ;;
   esac
   EXTRA_PATH=$RUN/alias check "wrapper delegates through a symlinked managed bin" "$k" 'make fail' 2 "$shim_error"
+  : >"$CALL_LOG"
+  EXTRA_PATH="$RUN/individual:$RUN/counting targets" \
+    check "wrapper delegates through an individual managed link" "$k" 'make fail' 2 "$shim_error"
+  if [ "$(cat "$CALL_LOG")" = fail ]; then ok "$k: individual managed link invokes the target once"
+  else bad "$k: individual managed link changed the invocation count" "$(cat "$CALL_LOG")"; fi
   EXTRA_PATH=$RUN/alias check "wrapper delegates with inherited parent" "$k" 'BELLWETHER_PARENT_ID=build make ok' 0 \
     $'working id=build/shim-make\ndone id=build/shim-make'
   for flag in BELLWETHER REX_STATUS; do
