@@ -63,13 +63,42 @@ done     -         make  Finished in <T>
 | What | Effect |
 |---|---|
 | `make pytest npm pnpm bun docker terraform nix git cargo` | Wrapped, but only long-running subcommands (`git push` yes, `git log` no, `docker build` yes, `docker ps` no, `npm run build` yes, `npm run dev` no) |
-| `bin/ci-wait` | Newest workflow run of this branch, reported as `ci/<workflow>` while `gh` watches it |
+| `bin/ci-wait` | Newest workflow run of this branch, with completed-job progress on `ci/<workflow>` and individual job records in Rex |
+| `bin/ci-wait run <run-id> -R OWNER/REPO` | Watch a specific workflow run with the same job reporting |
 | `bin/ci-wait pr` | Checks of this branch's PR, reported as `ci/pr-<N>` |
 | `BELLWETHER=0 make` | Run one command unwrapped (bellwether's own switch). `REX_STATUS=0` does the same |
 | `make \| tee log`, `make 2>err.log` | Not wrapped. Wrapping only happens when stdin, stdout and stderr are all terminals |
 | `REX_STATUS_COMMANDS="make pytest"` | Set before sourcing to change the allowlist. Names must match `[A-Za-z0-9._+-]+` |
 
 Presets add progress or prompt detection for pytest, make (`[ NN%]`), npm/npx, pnpm, bun, terraform/tofu, docker and nix.
+
+## Watch a GitHub Actions run in Rex
+
+In a Rex tab, run the following from the rex-status checkout. Replace the run
+ID and repository with your own values.
+
+```sh
+bin/ci-wait run 4242 -R OWNER/REPO
+```
+
+From another tab, run `rex events -s SESSION --json` with the name of the Rex
+session that contains the watch.
+
+- The workflow record `ci/<workflow>` shows the completed/total job count and
+  its percentage rounded down. Failed and cancelled jobs count once they reach
+  `completed`.
+- Job records use `ci/<workflow>/<job-id>`, where the numeric GitHub job ID
+  stays stable across snapshot reordering. The message shows the job name and
+  status or conclusion. A watch reports up to 48 jobs in numeric ID order and
+  counts every job in the snapshot for the parent. Rex shares its record
+  limit with other emitters and can evict records when the store is full.
+- When job data is missing or unusable, the workflow starts with indeterminate
+  progress or keeps the last usable snapshot if one was already reported. The job
+  records belong to the active watch. They are cleared as the watch exits or is
+  interrupted, and the workflow record reports the watch outcome.
+- Python 3 enables job reporting. Workflow watching and aggregate status still
+  work without it. The GitHub CLI provides the watch output and exit code.
+  `bin/ci-wait pr` continues to report a single aggregate record, `ci/pr-<N>`.
 
 ## Configuration
 
@@ -139,7 +168,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 - **macOS Rex desktop indicators remain unverified.** The Mac-hosted Rex endpoint rejected the runner's identity before the desktop cases could start. iOS client behavior remains untested. [Mac desktop run record](docs/history/macos-rex-desktop.md)
 - **Native macOS shell coverage is limited to system zsh 5.9 on macOS 15 arm64.** See the [native verification record](docs/history/macos-system-zsh.md) for the install and `make` cases exercised.
 - **nix presets are unchecked against real nix.** docker presets were never run against a real docker.
-- **ci-wait reports workflow-level status.** It has no per-job progress.
+- **ci-wait job detail applies to workflow runs.** PR checks use a single aggregate record. Large runs show up to 48 job records, subject to Rex's shared record limit.
 - **Nested emitters were tested with a stand-in.** Real `claude` and `codex` were not run. With `--pty`, a program that reports OSC 7501 itself is demoted correctly; without `--pty` bellwether overwrites it. Wrappers always use `--pty`. `claude` and `codex` are not in the allowlist because they report for themselves.
 - **Only shells that sourced the snippet are covered.** `make` inside a script, a Makefile, an editor task or an agent's non-interactive shell is not wrapped.
 - **A killed bellwether can leave a stale `working` record.** `kill -9`, an OOM kill or a crash sends no final report, so the spinner stays until something else reports on that id. SIGHUP and SIGTERM do send `idle`. Not recovered, not tested.
