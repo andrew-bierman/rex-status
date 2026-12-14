@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Behaviour of the wrapper functions, per shell, against the REAL bellwether in a pseudo-terminal
+# Behaviour of wrappers and PATH shims against the real Bellwether in a pseudo-terminal
 # (script(1)) so "stdout is a TTY" is genuinely true. OSC 7501 reports are read back out of the
 # pty log. Covers: TTY gating, BELLWETHER=0 opt-out, exit codes, fatal signals, the subcommand
 # allowlist, nesting ids (BELLWETHER_PARENT_ID), and install.sh not touching rc files.
@@ -13,7 +13,7 @@ export TMPDIR=${TMPDIR:-$HOME/.cache/rex-status/tmp}
 rm -rf "$RUN"; mkdir -p "$RUN"
 command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)" >&2; exit 2; }
 export PATH="$ROOT/tests/fake-bin:$PATH"
-unset BELLWETHER BELLWETHER_PARENT_ID REX_STATUS
+unset BELLWETHER BELLWETHER_PARENT_ID REX_STATUS REX_STATUS_COMMANDS BASH_ENV ENV
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
@@ -37,10 +37,11 @@ run_in() {
   n=$((n + 1)); LOG=$RUN/$n.log
   case $kind in
     bash) inner=$(printf 'bash --noprofile --norc -c %q' ". '$ROOT/shell/rex-status.bash'; $cmd") ;;
+    shim) inner=$(printf '/bin/bash -p -c %q' "$cmd") ;;
     fish) inner=$(printf 'fish --no-config -c %q' "source '$ROOT/shell/rex-status.fish'; $cmd") ;;
     zsh) inner=$(printf 'zsh -f -c %q' "source '$ROOT/shell/rex-status.zsh'; $cmd") ;;
   esac
-  PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
+  SHELL=/bin/sh PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
   RC=$?
 }
 
@@ -137,6 +138,163 @@ after=$(cd "$fakehome" && find . -type f -exec sha256sum {} + | sort)
 if [ "$before" = "$after" ]; then ok "install.sh leaves rc files and config untouched"; else bad "install.sh modified files"; fi
 case $out in *'source "'*"/shell/rex-status.bash"*"rex-status.zsh"*"rex-status.fish"*) ok "install.sh prints a source line for each shell" ;; *) bad "install.sh output missing source lines" "$out" ;; esac
 if HOME=$fakehome "$ROOT/shell/install.sh" tcsh >/dev/null 2>&1; then bad "install.sh accepted an unknown shell"; else ok "install.sh rejects an unknown shell"; fi
+
+# Install outside the repo and exercise the PATH entry from a startup-free
+# non-interactive Bash. The target and version manager are synthetic.
+INSTALL=$ROOT/shell/install-shims.sh
+export SHIMS=$RUN/'first install'/bin
+export OTHER=$RUN/other/bin
+export PROBE_LOG=$RUN/probe.log
+export TEST_RUN=$RUN
+long_command='Very.Long+Shim.Name_With_More_Than_Thirty_Two_Bytes'
+selected="make make npm readlink bellwether shim-probe absent denied $long_command"
+mkdir -p "$RUN/version manager" "$RUN/fallback" "$RUN/no-exec"
+cat > "$RUN/version manager/driver" <<'PROBE'
+#!/bin/sh
+printf 'path=<%s>\ncwd=<%s>\nargc=<%s>\n' "$0" "$PWD" "$#" >>"$PROBE_LOG"
+for arg do printf 'arg=<%s>\n' "$arg" >>"$PROBE_LOG"; done
+printf 'probe stdout\n'
+printf 'probe stderr\n' >&2
+exit "${PROBE_RC:-0}"
+PROBE
+printf '#!/bin/sh\nexit 93\n' >"$RUN/fallback/shim-probe"
+printf 'no execute permission\n' >"$RUN/no-exec/denied"
+chmod +x "$RUN/version manager/driver" "$RUN/fallback/shim-probe"
+ln -s driver "$RUN/version manager/shim-probe"
+ln -s driver "$RUN/version manager/$long_command"
+ln -s 'first install/bin' "$RUN/alias"
+
+if [ "$(HOME=$fakehome XDG_DATA_HOME="$RUN/data" "$INSTALL")" = "$RUN/data/rex-status-shims/bin" ] &&
+  [ -L "$RUN/data/rex-status-shims/bin/git" ] &&
+  [ "$(cd "$RUN" && REX_STATUS_COMMANDS=$selected "$INSTALL" 'first install//')" = "$SHIMS" ] &&
+  [ "$(REX_STATUS_COMMANDS="$selected bash" "$INSTALL" "$RUN/other")" = "$OTHER" ] &&
+  [ -L "$SHIMS/shim-probe" ] && [ ! -e "$SHIMS/git" ] &&
+  [ "$(find "$SHIMS" -type l | wc -l)" -eq 8 ]; then
+  ok "shims: explicit opt-in, default location, custom and deduplicated links"
+else
+  bad "shims: installation layout"
+fi
+
+for invalid in '.' '..' 'make tool/path' 'make *'; do
+  if REX_STATUS_COMMANDS=$invalid "$INSTALL" "$RUN/rejected" >"$RUN/reject.log" 2>&1 ||
+    [ -e "$RUN/rejected" ]; then
+    bad "shims: invalid allowlist '$invalid' claimed the destination"
+  else
+    ok "shims: invalid allowlist '$invalid' rejected before claiming"
+  fi
+done
+
+# A filename longer than the filesystem permits fails after staging make.
+printf -v overlong '%0256d' 0
+if REX_STATUS_COMMANDS="make $overlong" "$INSTALL" "$RUN/incomplete" >"$RUN/incomplete.log" 2>&1 ||
+  [ -e "$RUN/incomplete" ]; then
+  bad "shims: an incomplete installation survived"
+else
+  ok "shims: a staging failure removed the claimed destination"
+fi
+
+mkdir "$RUN/existing"
+printf 'keep me\n' >"$RUN/existing/keep"
+ln -s existing "$RUN/existing-link"
+if REX_STATUS_COMMANDS=make "$INSTALL" "$RUN/existing" >"$RUN/existing.log" 2>&1 ||
+  REX_STATUS_COMMANDS=make "$INSTALL" "$RUN/existing-link" >"$RUN/link.log" 2>&1 ||
+  [ "$(cat "$RUN/existing/keep")" != 'keep me' ] || [ -e "$RUN/existing/bin" ]; then
+  bad "shims: data in an occupied destination was changed"
+else
+  ok "shims: directory and symlink destinations kept intact"
+fi
+
+REX_STATUS_COMMANDS='make npm' "$INSTALL" "$RUN/race" >"$RUN/race-a.log" 2>&1 &
+first=$!
+REX_STATUS_COMMANDS='make npm' "$INSTALL" "$RUN/race" >"$RUN/race-b.log" 2>&1 &
+second=$!
+wait "$first"; first_rc=$?
+wait "$second"; second_rc=$?
+if [ "$(( (first_rc == 0) + (second_rc == 0) ))" -eq 1 ] &&
+  [ -x "$RUN/race/bin/make" ] && [ -x "$RUN/race/bin/npm" ] &&
+  [ ! -e "$RUN/race/.bin-staging" ]; then
+  ok "shims: one concurrent installer published a complete bin"
+else
+  bad "shims: concurrent installers" "exit codes $first_rc and $second_rc"
+fi
+
+check "default PATH invokes plain make" shim 'make ok' 0 NONE
+EXTRA_PATH=$SHIMS
+shim_make=$'working id=shim-make\ndone id=shim-make'
+check "startup-free terminal reports using an opt-in PATH" shim 'make ok' 0 "$shim_make"
+check "skipped npm subcommand" shim 'npm config get x' 0 NONE
+check "explicit empty runtime list leaves the installed commands enabled" shim 'REX_STATUS_COMMANDS= make ok' 0 "$shim_make"
+check "nonempty runtime list further filters and treats glob characters literally" shim 'REX_STATUS_COMMANDS="ma* npm" make ok' 0 NONE
+check "runtime list accepts a literal installed name" shim 'REX_STATUS_COMMANDS="npm make" make ok' 0 "$shim_make"
+check "BELLWETHER opt-out keeps the exit code" shim 'BELLWETHER=0 make fail' 2 NONE
+check "REX_STATUS opt-out keeps the exit code" shim 'REX_STATUS=0 make fail' 2 NONE
+check "redirected stdin bypasses reporting" shim 'make ok </dev/null' 0 NONE
+check "redirected stderr bypasses reporting" shim 'make ok 2>/dev/null' 0 NONE
+check "piped stdout bypasses reporting" shim 'make ok | cat' 0 NONE
+check "nonzero exit reports on the child" shim 'make fail' 2 $'working id=shim-make\nerror id=shim-make'
+check "fatal signal reaches the caller" shim 'make selfterm' 143 $'working id=shim-make\nidle id=shim-make'
+check "fatal signal also reaches the caller through plain exec" shim 'REX_STATUS=0 make selfterm' 143 NONE
+check "valid deepest parent keeps all seven segments" shim 'BELLWETHER_PARENT_ID=a.b/c+d/e/f/g/h/i make ok' 0 \
+  $'working id=a.b/c+d/e/f/g/h/i/shim-make\ndone id=a.b/c+d/e/f/g/h/i/shim-make'
+for parent in 'a//b' 'invalid parent' 'a/b/c/d/e/f/g/h' '123456789012345678901234567890123' 'a/'; do
+  check "invalid or full-depth parent '$parent' bypasses reporting" shim "BELLWETHER_PARENT_ID='$parent' make ok" 0 NONE
+done
+check "missing target returns 127" shim 'PATH="$SHIMS:$OTHER" absent' 127 NONE
+check "unusable target returns 126" shim 'PATH="$SHIMS:$TEST_RUN/no-exec" denied' 126 NONE
+
+printf 'exit 91\n' >"$RUN/startup-hook"
+check "dispatcher ignores BASH_ENV when resolving a shimmed readlink" shim \
+  'BASH_ENV="$TEST_RUN/startup-hook" readlink "$SHIMS/make"' 0 $'working id=shim-readlink\ndone id=shim-readlink'
+check "shimmed bash uses the system dispatcher and then the requested bash" shim \
+  'PATH="$OTHER:$PATH" BASH_ENV="$TEST_RUN/startup-hook" bash -p -c "exit 17"' 17 $'working id=shim-bash\nerror id=shim-bash'
+check "shimmed bellwether runs directly" shim 'bellwether --version' 0 NONE
+check "broken reporting dependency is skipped without re-entry" shim \
+  "PATH=\"\$SHIMS:\$OTHER:$STUB:\$PATH\" make fail" 2 NONE
+
+: >"$PROBE_LOG"
+check "repeat, symlinked and other shim directories precede the relative version manager" shim \
+  'cd "$TEST_RUN" && PATH="alias:first install/bin:first install/bin:other/bin:version manager:fallback:$PATH" shim-probe "" "two words" "*"' \
+  0 $'working id=shim-shim-probe\ndone id=shim-shim-probe'
+expected=$(printf 'path=<version manager/shim-probe>\ncwd=<%s>\nargc=<3>\narg=<>\narg=<two words>\narg=<*>\n' "$RUN")
+if [ "$(cat "$PROBE_LOG")" = "$expected" ]; then
+  ok "shims: selected pathname, cwd, and argument boundaries preserved in one invocation"
+else
+  bad "shims: version manager pathname, cwd, or arguments differed" "$(cat "$PROBE_LOG")"
+fi
+
+: >"$PROBE_LOG"
+check "trailing empty PATH entry searches cwd with reporting dependency absent" shim \
+  'cd "$TEST_RUN/version manager" && PATH="$SHIMS:$OTHER:" PROBE_RC=37 shim-probe ""' 37 NONE
+check "leading empty PATH entry searches cwd first" shim \
+  'cd "$TEST_RUN/version manager" && PATH=":$SHIMS:$TEST_RUN/fallback" "$SHIMS/shim-probe" ""' 0 NONE
+expected=$(printf 'path=<./shim-probe>\ncwd=<%s/version manager>\nargc=<1>\narg=<>\n' "$RUN")
+# Bash versions may prefix a dot-relative exec path with the working directory.
+logged=$(sed "s|^path=<$RUN/version manager/|path=<./|" "$PROBE_LOG")
+if [ "$logged" = "$expected"$'\n'"$expected" ]; then
+  ok "shims: each missing-dependency invocation reached the cwd target once"
+else
+  bad "shims: empty PATH entry behavior" "$(cat "$PROBE_LOG")"
+fi
+
+: >"$PROBE_LOG"
+check "redirected descriptors preserve output, error, and status" shim \
+  'PATH="$SHIMS:$TEST_RUN/version manager:$PATH" PROBE_RC=29 shim-probe "" >"$TEST_RUN/stdout" 2>"$TEST_RUN/stderr"' 29 NONE
+if [ "$(cat "$RUN/stdout")" = 'probe stdout' ] && [ "$(cat "$RUN/stderr")" = 'probe stderr' ] &&
+  [ "$(grep -c '^argc=' "$PROBE_LOG")" -eq 1 ]; then
+  ok "shims: separate streams and one target invocation"
+else
+  bad "shims: redirected streams or invocation count"
+fi
+
+checksum=$(printf '%s' "$long_command" | cksum)
+long_id="shim-Very-Long-Shim-N-${checksum%% *}"
+for attempt in 1 2; do
+  check "normalized child ID is stable on invocation $attempt" shim \
+    "PATH=\"\$SHIMS:\$TEST_RUN/version manager:\$PATH\" $long_command" 0 \
+    "working id=$long_id
+done id=$long_id"
+done
+unset EXTRA_PATH
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

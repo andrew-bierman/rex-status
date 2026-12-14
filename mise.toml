@@ -22,7 +22,7 @@ run = "tests/run-all.sh"
 description = "Fast static checks, no Rex needed: syntax and hygiene guards"
 run = """
 set -e
-for f in shell/*.bash tests/*.sh bin/ci-wait; do bash -n "$f"; done
+for f in shell/*.bash shell/install-shims.sh tests/*.sh bin/ci-wait; do bash -n "$f"; done
 sh -n shell/install.sh
 fish --no-execute shell/rex-status.fish
 python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(path).read_bytes(), path, "exec") for path in sys.argv[1:]]' bin/rex-omni tests/rex-omni.py
@@ -42,7 +42,7 @@ description = "Replay captured tool output through bellwether with presets/prese
 run = "tests/presets.sh"
 
 [tasks."test:shell"]
-description = "Wrapper function behaviour (exit codes, signals, TTY gating, opt-out) per shell"
+description = "Wrapper and PATH shim behaviour (lookup, exit codes, signals, TTY gating, opt-out)"
 run = "tests/shell.sh"
 
 [tasks."test:ci-wait"]

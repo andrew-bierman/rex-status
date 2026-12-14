@@ -17,6 +17,8 @@ esac
 printf 'rex-status: nothing was changed. To enable the wrappers, add this line to %s yourself:\n\n' "$rc"
 printf '    source "%s/rex-status.%s"\n\n' "$here" "$sh_name"
 
+printf 'For PATH shims in non-interactive commands, run "%s/install-shims.sh" and prepend the printed directory to PATH.\n\n' "$here"
+
 # Check from outside the repo: mise shims resolve per directory, so a tool pinned by this
 # repo's mise.toml works here but not in a new shell started elsewhere.
 if (cd "${HOME:-/}" && command -v bellwether >/dev/null 2>&1 && bellwether --version >/dev/null 2>&1); then
