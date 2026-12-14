@@ -1,0 +1,10 @@
+# scenario: slow-command-failure
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	working	37	-	fixture	Seeded root
+shell/last	error	-	-	shell	sh finished in <T> (exit 7)
+## snapshot (rex block call program_status, after the run)
+(root)	working	37	-	fixture	Seeded root
+shell/last	error	-	-	shell	sh finished in <T> (exit 7)
+## exit status of the foreground command
+rc=7

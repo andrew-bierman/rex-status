@@ -1,0 +1,4 @@
+SCENARIO_SHELL=zsh
+SCENARIO_CMD="sh -c 'sleep 6; exit 7'"
+SCENARIO_SLOW_STATE=error
+SCENARIO_RC=7

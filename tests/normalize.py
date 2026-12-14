@@ -37,8 +37,7 @@ def row(rid, rec):
     ])
 
 
-def event_lines(path):
-    out = []
+def status_events(path):
     with open(path, encoding="utf-8", errors="replace") as fh:
         for raw in fh:
             try:
@@ -47,39 +46,70 @@ def event_lines(path):
                 continue
             if ev.get("type") != "block_event":
                 continue
-            p = ev["payload"]
-            if p.get("name") == "program_status_changed":
-                body = p["payload"]
-                out.append(row(body.get("id", ""), body["record"]))
-            elif p.get("name") == "program_status_removed":
-                ids = ",".join(i or "(root)" for i in p["payload"].get("ids", []))
-                out.append("\t".join(["(removed)", ids, "-", "-", "-", p["payload"].get("reason", "-")]))
-    return out
+            payload = ev["payload"]
+            if payload.get("name") in ("program_status_changed", "program_status_removed"):
+                yield payload["name"], payload["payload"]
 
 
-def snapshot_lines(path):
-    data = json.load(open(path))
-    recs = sorted(data.get("records", []), key=lambda r: r.get("id", ""))
-    return [row(r.get("id", ""), r) for r in recs]
+def event_lines(events):
+    for name, body in events:
+        if name == "program_status_changed":
+            yield row(body.get("id", ""), body["record"])
+        else:
+            ids = ",".join(i or "(root)" for i in body.get("ids", []))
+            yield "\t".join(["(removed)", ids, "-", "-", "-", body.get("reason", "-")])
+
+
+def snapshot_records(path):
+    with open(path, encoding="utf-8") as fh:
+        return sorted(json.load(fh).get("records", []), key=lambda r: r.get("id", ""))
+
+
+def verify_slow(events, records, expected_state):
+    changed = "program_status_changed"
+    updates = [(name, body.get("id") or "") for name, body in events]
+    if updates != [(changed, ""), (changed, "shell/last")]:
+        observed = "; ".join(event_lines(events))
+        raise SystemExit(f"Expected a root seed and one shell/last update, saw {observed}")
+    root, completion = (body["record"] for _, body in events)
+    if root.get("title") != "Fixture root":
+        raise SystemExit(f"Unexpected title on root seed: {root.get('title')!r}")
+    if (completion.get("state"), completion.get("app")) != (expected_state, "shell"):
+        raise SystemExit(f"Unexpected shell/last completion: {completion}")
+
+    if [record.get("id") or "" for record in records] != ["", "shell/last"]:
+        raise SystemExit(f"Expected root and shell/last in final snapshot, saw {records}")
+    fields = ("state", "progress", "kind", "app", "msg", "title")
+    for original, final in zip((root, completion), records):
+        for field in fields:
+            if original.get(field) != final.get(field):
+                record_id = final.get("id") or "(root)"
+                raise SystemExit(f"{record_id} changed field {field}: {original.get(field)!r} -> {final.get(field)!r}")
 
 
 def main(argv):
     path = argv[0]
     opts = dict(zip(argv[1::2], argv[2::2]))
+    events = list(status_events(path))
     if "--grep" in opts:
         rx = re.compile(opts["--grep"], re.M)
-        return 0 if rx.search("\n".join(event_lines(path))) else 1
+        return 0 if rx.search("\n".join(event_lines(events))) else 1
+    records = snapshot_records(opts["--snapshot"]) if "--snapshot" in opts else []
+    slow_state = opts.get("--slow-state")
+    if slow_state:
+        verify_slow(events, records, slow_state)
     print(f"# scenario: {opts.get('--name', '?')}")
     print("# columns: id, state, progress, kind, app, msg   ('-' = absent)")
     print("## events (rex events -s SESSION --json, program_status_* only)")
-    for line in event_lines(path):
+    for line in event_lines(events):
         print(line)
     if "--snapshot" in opts:
         print("## snapshot (rex block call program_status, after the run)")
-        for line in snapshot_lines(opts["--snapshot"]):
-            print(line)
+        for record in records:
+            print(row(record.get("id", ""), record))
     if "--rc" in opts:
-        print("## exit status of the wrapped command")
+        command_kind = "foreground" if slow_state else "wrapped"
+        print(f"## exit status of the {command_kind} command")
         print(opts["--rc"])
     return 0
 

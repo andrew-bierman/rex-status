@@ -27,13 +27,18 @@ def interrupted(signum, _frame):
 
 
 def run(root, binary, fixture):
-    endpoint = f"unix://{root}/rex.sock"
+    socket = root / "rex.sock"
+    # sun_path has room for 108 bytes on Linux and 104 on macOS, including the NUL.
+    limit = 108 if sys.platform.startswith("linux") else 104
+    if len(os.fsencode(socket)) >= limit:
+        raise SystemExit(f"Rex fixture socket exceeds {limit - 1} bytes: {socket}")
+    endpoint = f"unix://{socket}"
     config = root / "init.lua"
     config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
     env = {
         "HOME": str(root),
-        "REX_TEST_SOCKET": str(root / "rex.sock"),
+        "REX_TEST_SOCKET": str(socket),
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
@@ -46,7 +51,7 @@ def run(root, binary, fixture):
 
     cli = [binary, "--server", endpoint, "--autostart=false", "--timeout=5s"]
     shim = root / "bin/rex"
-    guard = shlex.quote(str(root / "rex.sock"))
+    guard = shlex.quote(str(socket))
     shim.write_text(f'#!/bin/sh\n[ -S {guard} ] || exit 4\nexec {shlex.join(cli)} "$@"\n')
     shim.chmod(0o700)
 
@@ -73,7 +78,7 @@ def run(root, binary, fixture):
         )
         try:
             deadline = time.monotonic() + 5
-            while not (root / "rex.sock").is_socket():
+            while not socket.is_socket():
                 if server.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Disposable Rex server did not start")
                 time.sleep(0.05)
@@ -81,7 +86,11 @@ def run(root, binary, fixture):
             if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
                     identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
                 raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
-            print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
+            print(
+                f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']}) "
+                f"at {endpoint} (fresh local server, autostart and Tailscale disabled)",
+                flush=True,
+            )
             process = subprocess.Popen(
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
             )
@@ -111,6 +120,7 @@ if __name__ == "__main__":
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
-    # A short path leaves space under Unix socket pathname limits on macOS and Linux.
-    with tempfile.TemporaryDirectory(prefix="rex-test-", dir="/tmp") as tmp:
+    cache = (Path.home() / ".cache" / "rex-status").resolve()
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="g-", dir=cache) as tmp:
         raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))
