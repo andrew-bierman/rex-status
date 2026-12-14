@@ -241,8 +241,8 @@ if [[ -o interactive ]] && _rex_status_slow_enabled &&
   typeset -g _rex_status_slow_started _rex_status_slow_wrapped _rex_status_slow_name
   typeset -gA _rex_status_slow_previous_jobs
   typeset -ga preexec_functions precmd_functions
-  (( ${preexec_functions[(Ie)_rex_status_slow_preexec]} )) || preexec_functions+=(_rex_status_slow_preexec)
-  (( ${precmd_functions[(Ie)_rex_status_slow_precmd]} )) || precmd_functions+=(_rex_status_slow_precmd)
+  [[ -n ${preexec_functions[(re)_rex_status_slow_preexec]} ]] || preexec_functions+=(_rex_status_slow_preexec)
+  [[ -n ${precmd_functions[(re)_rex_status_slow_precmd]} ]] || precmd_functions+=(_rex_status_slow_precmd)
 fi
 
 # Names are validated; an existing function of the same name is kept (source this file BEFORE
