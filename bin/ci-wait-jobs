@@ -160,7 +160,7 @@ class JobReporter:
         parent = (completed, total, message)
         if parent != self.parent:
             result = self.emit(
-                "working", self.record_id, "--msg", message,
+                "working", self.record_id, f"--msg={message}",
                 "--progress", str(100 * completed // total),
             )
             if result is not None and result.returncode == 0:
@@ -182,7 +182,7 @@ class JobReporter:
                 continue
             if job_id not in self.children and len(self.children) >= VISIBLE_JOBS:
                 continue
-            result = self.emit(report[0], self.child_id(job_id), "--msg", report[1])
+            result = self.emit(report[0], self.child_id(job_id), f"--msg={report[1]}")
             if result is None:
                 # An interrupted emitter may have delivered the record before exiting.
                 self.children[job_id] = None

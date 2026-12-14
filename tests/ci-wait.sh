@@ -199,33 +199,34 @@ owned_processes_stopped() {
   done
 }
 
-# Reordering and name collisions must not create duplicate updates or change IDs.
+# Failed polls preserve visible records. Reordering and name collisions preserve IDs.
 gate=$RUN/job-updates
 mkdir -p "$gate/jobs" || exit 2
 cat >"$gate/jobs/1.json" <<'JSON'
-{"jobs":[{"databaseId":11,"name":"Build Test","status":"completed","conclusion":"skipped"},{"databaseId":22,"name":"Build Test","status":"in_progress"},{"databaseId":33,"name":"Build-Test","status":"queued"}]}
+{"jobs":[{"databaseId":11,"name":"Build Test","status":"completed","conclusion":"skipped"},{"databaseId":22,"name":"Build Test","status":"in_progress"},{"databaseId":33,"name":"Build-Test","status":"queued"},{"databaseId":55,"name":"-lint","status":"in_progress"}]}
 JSON
-cat >"$gate/jobs/2.json" <<'JSON'
-{"jobs":[{"databaseId":44,"name":"Packaging","status":"requested"},{"databaseId":22,"name":"Build tests","status":"completed","conclusion":"failure"},{"databaseId":33,"name":"Build-Test","status":"completed","conclusion":"neutral"}]}
-JSON
+: >"$gate/jobs/2.fail"
 cat >"$gate/jobs/3.json" <<'JSON'
-{"jobs":[{"databaseId":33,"name":"Build-Test","status":"completed","conclusion":"neutral"},{"databaseId":44,"name":"Packaging","status":"requested"},{"databaseId":22,"name":"Build tests","status":"completed","conclusion":"failure"}]}
+{"jobs":[{"databaseId":44,"name":"Packaging","status":"requested"},{"databaseId":22,"name":"Build tests","status":"completed","conclusion":"failure"},{"databaseId":33,"name":"Build-Test","status":"completed","conclusion":"neutral"},{"databaseId":55,"name":"-lint","status":"completed","conclusion":"success"}]}
 JSON
-: >"$gate/jobs/4.hold"
+cat >"$gate/jobs/4.json" <<'JSON'
+{"jobs":[{"databaseId":33,"name":"Build-Test","status":"completed","conclusion":"neutral"},{"databaseId":44,"name":"Packaging","status":"requested"},{"databaseId":22,"name":"Build tests","status":"completed","conclusion":"failure"},{"databaseId":55,"name":"-lint","status":"completed","conclusion":"success"}]}
+JSON
+: >"$gate/jobs/5.hold"
 FAKE_GH_LOG="$gate/gh.log" FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" \
-  FAKE_GH_WATCH_STDERR='synthetic watch stderr' FAKE_GH_WATCH_EXIT=23 \
+  FAKE_GH_WATCH_STDERR='synthetic watch stderr' FAKE_GH_WATCH_EXIT=23 FAKE_GH_WATCH_TIMEOUT=30 \
   "$CW" "${target[@]}" >"$gate/out" 2>"$gate/err" &
 wrapper_pid=$!
-if wait_ready "$gate" && wait_for_file "$gate/jobs/4.ready" 145; then
+if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 250; then
   read -r gh_pid <"$gate/ready"
-  read -r query_pid query_child <"$gate/jobs/4.ready"
+  read -r query_pid query_child <"$gate/jobs/5.ready"
   : >"$gate/release"
   wait "$wrapper_pid"; rc=$?
   wrapper_pid=
   bellwether decode <"$gate/out" >"$gate/records"
   if [ "$rc" = 23 ] && owned_processes_stopped "$gh_pid" "$query_pid" "$query_child" &&
     [ "$(cat "$gate/err")" = 'synthetic watch stderr' ] &&
-    [ "$(grep -Fc 'gh run view 4242 -R owner/repo --json jobs' "$gate/gh.log")" = 4 ] &&
+    [ "$(grep -Fc 'gh run view 4242 -R owner/repo --json jobs' "$gate/gh.log")" = 5 ] &&
     grep -Fx 'gh run watch 4242 -R owner/repo --exit-status' "$gate/gh.log" >/dev/null &&
     python3 -I - "$gate/records" "$gate/out" <<'PY'
 import json
@@ -239,28 +240,32 @@ assert stdout == b"Refreshing run status every 3 seconds. Press Ctrl+C to quit.\
 parent = "ci/Build-Test-Linux"
 with open(sys.argv[1], encoding="utf-8") as source:
     records = [json.loads(line) for line in source]
-assert [(r["state"], r.get("progress")) for r in records if r["id"] == parent] == [
-    ("working", None), ("working", 33), ("working", 66), ("done", None),
+assert [(r["id"], r["progress"]) for r in records if "progress" in r] == [
+    (parent, 25), (parent, 75),
 ], records
-assert [r["msg"].split(" (")[-1] for r in records if "progress" in r] == [
-    "1/3 jobs completed)", "2/3 jobs completed)",
+# The failed poll and the reordered duplicate must contribute no events.
+assert [(r["id"], r["state"], r.get("msg")) for r in records] == [
+    (parent, "working", "Build & Test / Linux: Add feature"),
+    (parent, "working", "Build & Test / Linux: Add feature (1/4 jobs completed)"),
+    (f"{parent}/11", "done", "Build Test: skipped"),
+    (f"{parent}/22", "working", "Build Test: in_progress"),
+    (f"{parent}/33", "idle", "Build-Test: queued"),
+    (f"{parent}/55", "working", "-lint: in_progress"),
+    (parent, "working", "Build & Test / Linux: Add feature (3/4 jobs completed)"),
+    (f"{parent}/11", "clear", None),
+    (f"{parent}/22", "error", "Build tests: failure"),
+    (f"{parent}/33", "done", "Build-Test: neutral"),
+    (f"{parent}/44", "idle", "Packaging: requested"),
+    (f"{parent}/55", "done", "-lint: success"),
+    (f"{parent}/22", "clear", None),
+    (f"{parent}/33", "clear", None),
+    (f"{parent}/44", "clear", None),
+    (f"{parent}/55", "clear", None),
+    (parent, "done", "Build & Test / Linux: success"),
 ], records
-assert [(r["id"].split("/")[-1], r["state"], r.get("msg")) for r in records if r["id"] != parent] == [
-    ("11", "done", "Build Test: skipped"),
-    ("22", "working", "Build Test: in_progress"),
-    ("33", "idle", "Build-Test: queued"),
-    ("11", "clear", None),
-    ("22", "error", "Build tests: failure"),
-    ("33", "done", "Build-Test: neutral"),
-    ("44", "idle", "Packaging: requested"),
-    ("22", "clear", None),
-    ("33", "clear", None),
-    ("44", "clear", None),
-], records
-assert records[-1]["state"] == "done" and records[-1]["id"] == parent, records
 PY
   then
-    ok "job updates, exact watch/query arguments, deduplication and normal teardown during an active query"
+    ok "job updates across a failed poll, hyphen-prefixed names, deduplication and normal teardown"
   else
     bad "job updates and normal teardown" "rc=$rc" "$(cat "$gate/records" "$gate/err" "$gate/gh.log")"
   fi
@@ -367,7 +372,7 @@ if wait_ready "$gate" && wait_for_file "$gate/jobs/2.ready" 55; then
   wrapper_pid=
   got=$(reports <"$gate/out")
   if [ "$rc" = 143 ] && owned_processes_stopped "$gh_pid" "$query_pid" "$query_child" &&
-    [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 3 ] &&
+    [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 4 ] &&
     [ "$(tail -n 1 <<<"$got")" = 'idle id=ci/Build-Test-Linux app=ci msg=Cancelled while waiting for CI' ]; then
     ok "SIGTERM clears job children and reaps the active query and its child before the final report"
   else
@@ -400,7 +405,7 @@ with (case / "out").open("wb") as output, (case / "err").open("wb") as error:
         while time.monotonic() < deadline and wrapper.poll() is None:
             with (case / "out").open("rb") as data:
                 decoded = subprocess.check_output(["bellwether", "decode"], stdin=data)
-            if b'"id":"ci/Build-Test-Linux/33"' in decoded and (case / "ready").exists():
+            if b'"id":"ci/Build-Test-Linux/55"' in decoded and (case / "ready").exists():
                 break
             time.sleep(0.1)
         else:
@@ -422,7 +427,7 @@ with (case / "out").open("wb") as output, (case / "err").open("wb") as error:
 PY
 then
   got=$(reports <"$gate/out")
-  if [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 3 ] &&
+  if [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 4 ] &&
     [ "$(tail -n 1 <<<"$got")" = 'idle id=ci/Build-Test-Linux app=ci msg=Cancelled while waiting for CI' ]; then
     ok "SIGINT stops interval polling, clears children first and exits 130"
   else
