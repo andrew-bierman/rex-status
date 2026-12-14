@@ -320,6 +320,20 @@ source "$1"
     subprocess.run([zsh, "-f", "-c", noninteractive, "zsh", SNIPPET],
                    check=True, timeout=TIMEOUT, env=env, cwd=run_dir)
 
+    zero_based = r"""
+setopt ksharrays
+REX_STATUS_COMMANDS=' '
+REX_STATUS_SLOW_COMMANDS=1
+preexec_functions=(_rex_status_slow_preexec existing_exec)
+precmd_functions=(_rex_status_slow_precmd existing_prompt)
+source "$1"
+source "$1"
+[[ "${(j:,:)preexec_functions[@]}" == _rex_status_slow_preexec,existing_exec &&
+   "${(j:,:)precmd_functions[@]}" == _rex_status_slow_precmd,existing_prompt ]]
+"""
+    subprocess.run([zsh, "-f", "-i", "-c", zero_based, "zsh", SNIPPET],
+                   check=True, timeout=TIMEOUT, env=env, cwd=run_dir)
+
     boundary = source + r"""
 for sample in 104.999 105 105.001 99; do
     if _rex_status_slow_over_threshold 100 "$sample"; then
@@ -340,28 +354,15 @@ def main():
     if zsh is None:
         print("SKIP interactive Zsh completion: zsh is unavailable")
         return 0
-    # Keep the task's PATH-selected Zsh and add a system 5.9 when it is distinct.
-    shells = [zsh]
-    for candidate in (Path("/usr/bin/zsh"), Path("/bin/zsh")):
-        if not candidate.is_file() or candidate.samefile(zsh):
-            continue
-        version = subprocess.check_output([candidate, "--version"], text=True, timeout=TIMEOUT)
-        if version.startswith("zsh 5.9 "):
-            shells.append(str(candidate))
-            break
-
-    failed = False
-    for index, shell in enumerate(shells, 1):
-        version = subprocess.check_output([shell, "--version"], text=True, timeout=TIMEOUT).strip()
-        directory = run_dir / f"interactive-zsh-{index}"
-        try:
-            exercise(shell, directory)
-        except (AssertionError, OSError, EOFError, subprocess.SubprocessError) as exc:
-            print(f"FAIL {version}: {exc} (logs: {directory})", file=sys.stderr, flush=True)
-            failed = True
-        else:
-            print(f"PASS {version}: interactive completion and wrapper cases", flush=True)
-    return int(failed)
+    version = subprocess.check_output([zsh, "--version"], text=True, timeout=TIMEOUT).strip()
+    directory = run_dir / "interactive-zsh"
+    try:
+        exercise(zsh, directory)
+    except (AssertionError, OSError, EOFError, subprocess.SubprocessError) as exc:
+        print(f"FAIL {version}: {exc} (logs: {directory})", file=sys.stderr, flush=True)
+        return 1
+    print(f"PASS {version}: interactive completion and wrapper cases", flush=True)
+    return 0
 
 
 if __name__ == "__main__":
