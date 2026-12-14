@@ -24,7 +24,8 @@ trap 'exit 143' TERM
 command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)" >&2; exit 2; }
 export PATH="$ROOT/tests/fake-bin:$PATH" REX_STATUS_EMIT_ARGS=--stdout FAKE_GH_LOG=$RUN/gh.log
 unset BELLWETHER REX_STATUS_BELLWETHER FAKE_GH_CONCLUSION FAKE_GH_CONCLUSION_EXIT \
-  FAKE_GH_WATCH_EXIT FAKE_GH_WATCH_GATE FAKE_GH_WATCH_SLEEP FAKE_GH_WATCH_TIMEOUT
+  FAKE_GH_WATCH_EXIT FAKE_GH_WATCH_GATE FAKE_GH_WATCH_SLEEP FAKE_GH_WATCH_TIMEOUT \
+  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
@@ -117,11 +118,18 @@ t "run cancelled by GitHub: error" 1 \
 error id=ci/Build-Test-Linux app=ci msg=Build & Test / Linux: cancelled" -- FAKE_GH_CONCLUSION=cancelled "$CW"
 t "pr success: ci/pr-N, done with a summary" 0 \
 "working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
-done id=ci/pr-17 app=ci msg=PR 17: 3 pass" -- FAKE_GH_CONCLUSION=success "$CW" pr
+done id=ci/pr-17 app=ci msg=PR 17: 3 pass" -- FAKE_GH_LOG="$RUN/no-jobs.log" FAKE_GH_CONCLUSION=success "$CW" pr
 t "pr failure: error, exit 1" 1 \
 "working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
-error id=ci/pr-17 app=ci msg=PR 17: 1 fail, 2 pass (exit 1)" -- FAKE_GH_CONCLUSION=failure "$CW" pr
-t "BELLWETHER=0: no reports, same exit status" 1 "" -- BELLWETHER=0 FAKE_GH_CONCLUSION=failure "$CW" run
+error id=ci/pr-17 app=ci msg=PR 17: 1 fail, 2 pass (exit 1)" -- FAKE_GH_LOG="$RUN/no-jobs.log" FAKE_GH_CONCLUSION=failure "$CW" pr
+t "BELLWETHER=0: no reports, same exit status" 1 "" -- \
+  FAKE_GH_LOG="$RUN/no-jobs.log" BELLWETHER=0 FAKE_GH_CONCLUSION=failure "$CW" run
+t "missing Bellwether: no reports, same exit status" 1 "" -- \
+  FAKE_GH_LOG="$RUN/no-jobs.log" REX_STATUS_BELLWETHER=ci-wait-bellwether-not-installed \
+  FAKE_GH_CONCLUSION=failure "$CW" run
+cp "$CW" "$RUN/ci-wait" || exit 2
+t "missing helper: aggregate reports and watch exit preserved" 0 "$working
+$done_report" -- FAKE_GH_LOG="$RUN/no-jobs.log" "$RUN/ci-wait" run
 
 # SIGTERM while watching must emit idle and stop this case's fake watch.
 gate=$RUN/cancel
@@ -163,6 +171,273 @@ fi
 
 # Emitted IDs obey the protocol grammar (segments [A-Za-z0-9_.+-]{1,32}).
 if grep -q 'ci/Build-Test-Linux' <<<"$(FAKE_GH_CONCLUSION=success "$CW" run 2>/dev/null)"; then ok "slugged id is accepted by bellwether (report not discarded)"; else bad "slugged id was rejected"; fi
+
+wait_for_file() {
+  local path=$1 attempts=$2 i
+  for ((i = 0; i < attempts; i++)); do
+    [ -s "$path" ] && return 0
+    kill -0 "$wrapper_pid" 2>/dev/null || return 1
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_for_record() {
+  local file=$1 pattern=$2 attempts=$3 i
+  for ((i = 0; i < attempts; i++)); do
+    if bellwether decode <"$file" | grep -F "$pattern" >/dev/null; then return 0; fi
+    kill -0 "$wrapper_pid" 2>/dev/null || return 1
+    sleep 0.2
+  done
+  return 1
+}
+
+owned_processes_stopped() {
+  local pid
+  for pid in "$@"; do
+    if [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; then return 1; fi
+  done
+}
+
+# Reordering and name collisions must not create duplicate updates or change IDs.
+gate=$RUN/job-updates
+mkdir -p "$gate/jobs" || exit 2
+cat >"$gate/jobs/1.json" <<'JSON'
+{"jobs":[{"databaseId":11,"name":"Build Test","status":"completed","conclusion":"skipped"},{"databaseId":22,"name":"Build Test","status":"in_progress"},{"databaseId":33,"name":"Build-Test","status":"queued"}]}
+JSON
+cat >"$gate/jobs/2.json" <<'JSON'
+{"jobs":[{"databaseId":44,"name":"Packaging","status":"requested"},{"databaseId":22,"name":"Build tests","status":"completed","conclusion":"failure"},{"databaseId":33,"name":"Build-Test","status":"completed","conclusion":"neutral"}]}
+JSON
+cat >"$gate/jobs/3.json" <<'JSON'
+{"jobs":[{"databaseId":33,"name":"Build-Test","status":"completed","conclusion":"neutral"},{"databaseId":44,"name":"Packaging","status":"requested"},{"databaseId":22,"name":"Build tests","status":"completed","conclusion":"failure"}]}
+JSON
+: >"$gate/jobs/4.hold"
+FAKE_GH_LOG="$gate/gh.log" FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" \
+  FAKE_GH_WATCH_STDERR='synthetic watch stderr' FAKE_GH_WATCH_EXIT=23 \
+  "$CW" "${target[@]}" >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate" && wait_for_file "$gate/jobs/4.ready" 145; then
+  read -r gh_pid <"$gate/ready"
+  read -r query_pid query_child <"$gate/jobs/4.ready"
+  : >"$gate/release"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  bellwether decode <"$gate/out" >"$gate/records"
+  if [ "$rc" = 23 ] && owned_processes_stopped "$gh_pid" "$query_pid" "$query_child" &&
+    [ "$(cat "$gate/err")" = 'synthetic watch stderr' ] &&
+    [ "$(grep -Fc 'gh run view 4242 -R owner/repo --json jobs' "$gate/gh.log")" = 4 ] &&
+    grep -Fx 'gh run watch 4242 -R owner/repo --exit-status' "$gate/gh.log" >/dev/null &&
+    python3 -I - "$gate/records" "$gate/out" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+stdout = Path(sys.argv[2]).read_bytes()
+stdout = re.sub(rb"\x1b\]7501;[^\x07\x1b]*(?:\x07|\x1b\\)", b"", stdout)
+assert stdout == b"Refreshing run status every 3 seconds. Press Ctrl+C to quit.\n", stdout
+parent = "ci/Build-Test-Linux"
+with open(sys.argv[1], encoding="utf-8") as source:
+    records = [json.loads(line) for line in source]
+assert [(r["state"], r.get("progress")) for r in records if r["id"] == parent] == [
+    ("working", None), ("working", 33), ("working", 66), ("done", None),
+], records
+assert [r["msg"].split(" (")[-1] for r in records if "progress" in r] == [
+    "1/3 jobs completed)", "2/3 jobs completed)",
+], records
+assert [(r["id"].split("/")[-1], r["state"], r.get("msg")) for r in records if r["id"] != parent] == [
+    ("11", "done", "Build Test: skipped"),
+    ("22", "working", "Build Test: in_progress"),
+    ("33", "idle", "Build-Test: queued"),
+    ("11", "clear", None),
+    ("22", "error", "Build tests: failure"),
+    ("33", "done", "Build-Test: neutral"),
+    ("44", "idle", "Packaging: requested"),
+    ("22", "clear", None),
+    ("33", "clear", None),
+    ("44", "clear", None),
+], records
+assert records[-1]["state"] == "done" and records[-1]["id"] == parent, records
+PY
+  then
+    ok "job updates, exact watch/query arguments, deduplication and normal teardown during an active query"
+  else
+    bad "job updates and normal teardown" "rc=$rc" "$(cat "$gate/records" "$gate/err" "$gate/gh.log")"
+  fi
+else
+  bad "job update fixture did not reach its active-query gate"
+  stop_wrapper
+fi
+
+# A branch-selected run recovers from failed, malformed, duplicate-ID, empty
+# and timed-out responses. An oversized snapshot has 60 jobs but 48 children.
+gate=$RUN/job-limit
+mkdir -p "$gate/jobs" || exit 2
+git init -q "$gate/repo" && git -C "$gate/repo" symbolic-ref HEAD refs/heads/ci-wait-fixture || exit 2
+printf '{"jobs":[]}\n' >"$gate/jobs/1.json"
+printf '{"jobs":[' >"$gate/jobs/2.json"
+printf '{"jobs":[{"databaseId":3,"status":"queued"},{"databaseId":3,"status":"completed"}]}\n' >"$gate/jobs/3.json"
+: >"$gate/jobs/4.fail"
+: >"$gate/jobs/5.hold"
+python3 -I - "$gate/jobs/6.json" "$gate/title" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "w", encoding="utf-8") as output:
+    json.dump({"jobs": [
+        {"databaseId": n, "name": "長" * 900 + "\x00\x85" if n == 1 else f"Job {n}",
+         "status": "completed" if n > 30 else "waiting", "conclusion": "cancelled"}
+        for n in range(60, 0, -1)
+    ]}, output)
+with open(sys.argv[2], "w", encoding="utf-8") as output:
+    output.write("Control:\x01\x1b\x85" + "界" * 900)
+PY
+(
+  cd "$gate/repo" || exit 2
+  FAKE_GH_LOG="$gate/gh.log" FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" \
+    FAKE_GH_WATCH_TIMEOUT=45 FAKE_GH_TITLE="$(cat "$gate/title")" \
+    exec "$CW" run --repo other/repo
+) >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 170; then
+  read -r query_pid query_child <"$gate/jobs/5.ready"
+  ready_reports=$(bellwether decode <"$gate/out")
+  if ! grep -F '"progress"' <<<"$ready_reports" >/dev/null &&
+    wait_for_record "$gate/out" '"id":"ci/Build-Test-Linux/48"' 65; then
+    : >"$gate/release"
+    wait "$wrapper_pid"; rc=$?
+    wrapper_pid=
+    bellwether decode <"$gate/out" >"$gate/records"
+    if [ "$rc" = 0 ] && owned_processes_stopped "$query_pid" "$query_child" &&
+      [ ! -s "$gate/err" ] &&
+      grep -Fx "gh run list -R other/repo --branch ci-wait-fixture --limit 1 --json databaseId --jq .[0].databaseId" "$gate/gh.log" >/dev/null &&
+      grep -Fx 'gh run watch 4242 -R other/repo --exit-status' "$gate/gh.log" >/dev/null &&
+      [ "$(grep -Fc 'gh run view 4242 -R other/repo --json jobs' "$gate/gh.log")" = 6 ] &&
+      python3 -I - "$gate/records" <<'PY'
+import json
+import sys
+import unicodedata
+
+parent = "ci/Build-Test-Linux"
+with open(sys.argv[1], encoding="utf-8") as source:
+    records = [json.loads(line) for line in source]
+updates = [r for r in records if "progress" in r]
+assert len(updates) == 1 and updates[0]["id"] == parent, updates
+measured = updates[0]
+assert measured["progress"] == 50, measured
+assert measured["msg"].endswith("(30/60 jobs completed; showing up to 48 of 60 jobs)"), measured
+children = [r for r in records if r["id"] != parent and r["state"] != "clear"]
+assert [r["id"] for r in children] == [f"{parent}/{n}" for n in range(1, 49)], children
+assert all(r["state"] == "idle" for r in children), children
+assert children[0]["msg"].endswith(": waiting") and "長" in children[0]["msg"], children[0]
+assert children[-1]["msg"].endswith(": cancelled"), children[-1]
+for record in [measured, *children]:
+    message = record["msg"]
+    assert len(message.encode("utf-8")) <= 2048, record
+    assert not any(unicodedata.category(char) in {"Cc", "Cs"} for char in message), record
+assert [r["id"] for r in records if r["state"] == "clear"] == [r["id"] for r in children], records
+assert records[-1]["state"] == "done" and records[-1]["id"] == parent, records[-1]
+PY
+    then
+      ok "branch selection, unavailable job data, query deadline, UTF-8 and 48-child limit"
+    else
+      bad "branch recovery and oversized snapshot" "rc=$rc" "$(cat "$gate/err" "$gate/gh.log")"
+    fi
+  else
+    bad "invalid data reported progress or a valid snapshot could not recover after timeout"
+    stop_wrapper
+  fi
+else
+  bad "unavailable job snapshots did not reach the timeout fixture"
+  stop_wrapper
+fi
+
+# Exercise TERM during a query and INT during the interval after visible job updates.
+gate=$RUN/job-term
+mkdir -p "$gate/jobs" || exit 2
+cp "$RUN/job-updates/jobs/1.json" "$gate/jobs/1.json"
+: >"$gate/jobs/2.hold"
+FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" "$CW" run >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate" && wait_for_file "$gate/jobs/2.ready" 55; then
+  read -r gh_pid <"$gate/ready"
+  read -r query_pid query_child <"$gate/jobs/2.ready"
+  kill -TERM "$wrapper_pid"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  got=$(reports <"$gate/out")
+  if [ "$rc" = 143 ] && owned_processes_stopped "$gh_pid" "$query_pid" "$query_child" &&
+    [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 3 ] &&
+    [ "$(tail -n 1 <<<"$got")" = 'idle id=ci/Build-Test-Linux app=ci msg=Cancelled while waiting for CI' ]; then
+    ok "SIGTERM clears job children and reaps the active query and its child before the final report"
+  else
+    bad "SIGTERM during the job query" "rc=$rc" "$got" "$(cat "$gate/err")"
+  fi
+else
+  bad "SIGTERM fixture did not start an active query"
+  stop_wrapper
+fi
+
+gate=$RUN/job-int
+mkdir -p "$gate/jobs" || exit 2
+cp "$RUN/job-updates/jobs/1.json" "$gate/jobs/1.json"
+if python3 -I - "$CW" "$gate" <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+script, gate = sys.argv[1:]
+case = Path(gate)
+env = dict(os.environ, FAKE_GH_WATCH_GATE=gate, FAKE_GH_JOBS_DIR=str(case / "jobs"))
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+with (case / "out").open("wb") as output, (case / "err").open("wb") as error:
+    wrapper = subprocess.Popen([script, "run"], stdout=output, stderr=error, env=env)
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and wrapper.poll() is None:
+            with (case / "out").open("rb") as data:
+                decoded = subprocess.check_output(["bellwether", "decode"], stdin=data)
+            if b'"id":"ci/Build-Test-Linux/33"' in decoded and (case / "ready").exists():
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit("SIGINT fixture did not report jobs")
+        watch_pid = int((case / "ready").read_text())
+        wrapper.send_signal(signal.SIGINT)
+        assert wrapper.wait(timeout=5) == 130
+        assert (case / "jobs" / "count").read_text().strip() == "1"
+        try:
+            os.kill(watch_pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            sys.exit("SIGINT left its watch running")
+    finally:
+        if wrapper.poll() is None:
+            wrapper.terminate()
+            wrapper.wait(timeout=5)
+PY
+then
+  got=$(reports <"$gate/out")
+  if [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 3 ] &&
+    [ "$(tail -n 1 <<<"$got")" = 'idle id=ci/Build-Test-Linux app=ci msg=Cancelled while waiting for CI' ]; then
+    ok "SIGINT stops interval polling, clears children first and exits 130"
+  else
+    bad "SIGINT during the interval" "$got"
+  fi
+else
+  bad "SIGINT fixture" "$(cat "$gate/err")"
+fi
+
+if ! grep -E 'gh (run view .*--json jobs|pr .*--json jobs)' "$RUN/no-jobs.log" >/dev/null &&
+  [ -s "$RUN/no-jobs.log" ]; then
+  ok "PR mode, reporting opt-out and missing reporting dependencies never query jobs"
+else
+  bad "unexpected PR or opt-out jobs queries" "$(cat "$RUN/no-jobs.log")"
+fi
 
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

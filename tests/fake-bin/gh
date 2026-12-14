@@ -5,8 +5,37 @@
 # FAKE_GH_WATCH_SLEEP sets the ungated delay. FAKE_GH_LOG records calls.
 # FAKE_GH_WATCH_GATE is a fresh case directory for ready and release files.
 # FAKE_GH_WATCH_TIMEOUT bounds the gate (seconds, default 15).
+# FAKE_GH_JOBS_DIR supplies sequential N.json, N.fail, or N.hold responses.
 echo "gh $*" >> "${FAKE_GH_LOG:-/dev/null}"
 conc=${FAKE_GH_CONCLUSION:-success}
+
+jobs_response() {
+  local dir=${FAKE_GH_JOBS_DIR:-} next=1 job_sleep
+  if [ -n "$dir" ]; then
+    if [ -f "$dir/count" ]; then
+      read -r next <"$dir/count"
+      next=$((next + 1))
+    fi
+    printf '%s\n' "$next" >"$dir/count"
+    if [ -f "$dir/$next.hold" ]; then
+      sleep 60 &
+      job_sleep=$!
+      trap 'wait "$job_sleep" 2>/dev/null; exit 143' TERM INT
+      printf '%s %s\n' "$$" "$job_sleep" >"$dir/$next.ready"
+      wait "$job_sleep"
+      return
+    fi
+    if [ -f "$dir/$next.fail" ]; then
+      echo 'fake gh: jobs unavailable' >&2
+      return 1
+    fi
+    if [ -f "$dir/$next.json" ]; then
+      cat "$dir/$next.json"
+      return
+    fi
+  fi
+  printf '{"jobs":[]}\n'
+}
 
 wait_for_release() {
   local gate=$1 watch_timeout=${FAKE_GH_WATCH_TIMEOUT:-15}
@@ -31,15 +60,17 @@ case "$1 $2" in
   "run list") echo 4242 ;;
   "run view")
     case "$*" in
-      *workflowName*) printf 'Build & Test / Linux\tAdd feature\n' ;;
+      *workflowName*) printf 'Build & Test / Linux\t%s\n' "${FAKE_GH_TITLE:-Add feature}" ;;
       *conclusion*)
         if [ "${FAKE_GH_CONCLUSION_EXIT:-0}" != 0 ]; then
           exit "$FAKE_GH_CONCLUSION_EXIT"
         fi
         echo "$conc" ;;
+      *"--json jobs") jobs_response ;;
     esac ;;
   "run watch")
     echo "Refreshing run status every 3 seconds. Press Ctrl+C to quit."
+    if [ -n "${FAKE_GH_WATCH_STDERR:-}" ]; then printf '%s\n' "$FAKE_GH_WATCH_STDERR" >&2; fi
     if [ -n "${FAKE_GH_WATCH_GATE:-}" ]; then
       wait_for_release "$FAKE_GH_WATCH_GATE"
     else

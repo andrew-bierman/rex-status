@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Private job reporter for a single ci-wait run."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import unicodedata
+
+
+VISIBLE_JOBS = 48
+MESSAGE_BYTES = 2048
+POLL_INTERVAL = 3.0
+QUERY_TIMEOUT = 5.0
+EMIT_TIMEOUT = 1.0
+CLEANUP_TIMEOUT = 3.0
+CHECK_INTERVAL = 0.05
+stop_requested = False
+
+
+def request_stop(_signum, _frame):
+    global stop_requested
+    stop_requested = True
+
+
+def terminate_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    else:
+        # Keep the leader's PID reserved until the whole group has been signalled.
+        time.sleep(CHECK_INTERVAL)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
+def run_command(args, timeout, *, query=False, cleaning=False):
+    """Return a completed command or None if it was interrupted after launch."""
+    if stop_requested and not cleaning:
+        return subprocess.CompletedProcess(args, 1)
+    deadline = time.monotonic() + timeout
+    try:
+        # Queries do not need a TTY. Emitters get their own process group for
+        # cleanup but stay in the terminal session so /dev/tty still works.
+        group = {"start_new_session": True} if query else {"preexec_fn": os.setpgrp}
+        process = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if query else None,
+            stderr=subprocess.PIPE if query else subprocess.DEVNULL,
+            **group,
+        )
+    except OSError:
+        return subprocess.CompletedProcess(args, 127)
+
+    with process:
+        while cleaning or not stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                output, _ = process.communicate(timeout=min(remaining, CHECK_INTERVAL))
+                return subprocess.CompletedProcess(args, process.returncode, output)
+            except subprocess.TimeoutExpired:
+                continue
+        terminate_group(process)
+    return None
+
+
+def job_snapshot(output):
+    try:
+        document = json.loads(output)
+    except (ValueError, RecursionError):
+        return {}
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    if not isinstance(jobs, list) or not jobs:
+        return {}
+
+    snapshot = {}
+    for job in jobs:
+        if not isinstance(job, dict):
+            return {}
+        job_id = job.get("databaseId")
+        status = job.get("status")
+        if (
+            type(job_id) is not int
+            or not 0 < job_id < 2**63
+            or job_id in snapshot
+            or not isinstance(status, str)
+            or not status.strip()
+        ):
+            return {}
+        snapshot[job_id] = job
+    return snapshot
+
+
+def clean_text(text):
+    if not isinstance(text, str):
+        return ""
+    return "".join(" " if unicodedata.category(char) in {"Cc", "Cs"} else char for char in text)
+
+
+def truncate(text, limit):
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+def message_with_suffix(text, suffix):
+    return truncate(clean_text(text), MESSAGE_BYTES - len(suffix.encode("utf-8"))) + suffix
+
+
+def job_report(job_id, job):
+    status = job["status"]
+    conclusion = job.get("conclusion")
+    state = "idle"
+    if status == "in_progress":
+        state = "working"
+    elif status == "completed" and isinstance(conclusion, str):
+        if conclusion in {"success", "neutral", "skipped"}:
+            state = "done"
+        elif conclusion in {"failure", "timed_out", "startup_failure"}:
+            state = "error"
+
+    detail = clean_text(conclusion) if status == "completed" else ""
+    detail = truncate(detail.strip() or clean_text(status), MESSAGE_BYTES // 2)
+    name = clean_text(job.get("name")).strip() or f"Job {job_id}"
+    return state, message_with_suffix(name, f": {detail}")
+
+
+class JobReporter:
+    def __init__(self, record_id, message, bellwether, emit_args):
+        self.record_id = record_id
+        self.message = message
+        self.bellwether = bellwether
+        self.emit_args = emit_args
+        self.parent = None
+        self.children = {}
+
+    def emit(self, state, record_id, *fields, timeout=EMIT_TIMEOUT, cleaning=False):
+        args = [self.bellwether, "emit", state, "--app", "ci", "--id", record_id]
+        return run_command(
+            [*args, *fields, *self.emit_args], timeout, cleaning=cleaning
+        )
+
+    def child_id(self, job_id):
+        return f"{self.record_id}/{job_id}"
+
+    def update(self, jobs):
+        total = len(jobs)
+        completed = sum(job["status"] == "completed" for job in jobs.values())
+        suffix = f" ({completed}/{total} jobs completed"
+        if total > VISIBLE_JOBS:
+            suffix += f"; showing up to {VISIBLE_JOBS} of {total} jobs"
+        message = message_with_suffix(self.message, suffix + ")")
+        parent = (completed, total, message)
+        if parent != self.parent:
+            result = self.emit(
+                "working", self.record_id, "--msg", message,
+                "--progress", str(100 * completed // total),
+            )
+            if result is not None and result.returncode == 0:
+                self.parent = parent
+
+        visible = sorted(jobs)[:VISIBLE_JOBS]
+        for job_id in sorted(self.children.keys() - set(visible)):
+            if stop_requested:
+                return
+            result = self.emit("clear", self.child_id(job_id))
+            if result is not None and result.returncode == 0:
+                del self.children[job_id]
+
+        for job_id in visible:
+            if stop_requested:
+                return
+            report = job_report(job_id, jobs[job_id])
+            if self.children.get(job_id) == report:
+                continue
+            if job_id not in self.children and len(self.children) >= VISIBLE_JOBS:
+                continue
+            result = self.emit(report[0], self.child_id(job_id), "--msg", report[1])
+            if result is None:
+                # An interrupted emitter may have delivered the record before exiting.
+                self.children[job_id] = None
+            elif result.returncode == 0:
+                self.children[job_id] = report
+
+    def clear_children(self):
+        deadline = time.monotonic() + CLEANUP_TIMEOUT
+        for job_id in sorted(self.children):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.emit("clear", self.child_id(job_id), timeout=min(remaining, 0.2), cleaning=True)
+
+
+def main():
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    record_id, message, run_id, repository, bellwether, *emit_args = sys.argv[1:]
+    query = ["gh", "run", "view", run_id]
+    if repository:
+        query.extend(["-R", repository])
+    query.extend(["--json", "jobs"])
+    reporter = JobReporter(record_id, message, bellwether, emit_args)
+    try:
+        while not stop_requested:
+            result = run_command(query, QUERY_TIMEOUT, query=True)
+            if result is not None and result.returncode == 0 and not stop_requested:
+                jobs = job_snapshot(result.stdout)
+                if jobs:
+                    reporter.update(jobs)
+
+            next_poll = time.monotonic() + POLL_INTERVAL
+            while not stop_requested:
+                remaining = next_poll - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(remaining, CHECK_INTERVAL))
+    finally:
+        reporter.clear_children()
+
+
+if __name__ == "__main__":
+    main()
