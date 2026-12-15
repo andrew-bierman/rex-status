@@ -72,6 +72,10 @@ _rex_status_run() {
     policy=skip
     if [[ ${REX_STATUS-} != 0 && ${BELLWETHER-} != 0 ]] && _rex_status_wants "$cmd" "$@"; then
       policy=allow
+      # A delegated terminal command already reports under the shim's child ID.
+      if [[ -n ${_rex_status_slow_started-} && -t 0 && -t 1 && -t 2 ]]; then
+        _rex_status_slow_wrapped=1
+      fi
     fi
     _REX_STATUS_SHIM_POLICY=$policy command "$target" "$@"
     return
