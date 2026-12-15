@@ -7,6 +7,9 @@ permissions:
   contents: read
 jobs:
   fixtures:
+    outputs:
+      unit: ${{ steps.unit.outcome }}
+      e2e: ${{ steps.e2e.outcome }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -21,6 +24,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$asset" >> "$GITHUB_PATH"
       - name: Hygiene, fake GitHub and loopback fixtures
+        id: unit
         run: |
           test_home=$(mktemp -d "$RUNNER_TEMP/rex-status.XXXXXXXX")
           env -i HOME="$test_home" TMPDIR="$test_home" PATH="$PATH" LC_ALL=C bash -es <<'BASH'
@@ -41,5 +45,20 @@ jobs:
       - name: Install Zsh
         run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Exercise isolated Rex commands
+        id: e2e
         timeout-minutes: 8
         run: scripts/e2e
+
+  factory-proof:
+    if: always()
+    needs: fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require passing unit and E2E steps
+        env:
+          RESULT: ${{ needs.fixtures.result }}
+          UNIT: ${{ needs.fixtures.outputs.unit }}
+          E2E: ${{ needs.fixtures.outputs.e2e }}
+        run: test "$RESULT/$UNIT/$E2E" = success/success/success
