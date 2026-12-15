@@ -27,13 +27,21 @@ def interrupted(signum, _frame):
 
 
 def run(root, binary, fixture):
-    endpoint = f"unix://{root}/rex.sock"
+    socket_path = root / "rex.sock"
+    # Leave space for the terminating NUL in sun_path (108 bytes on Linux,
+    # 104 on macOS). Filesystem paths can contain multibyte characters.
+    socket_limit = 107 if sys.platform == "linux" else 103
+    if len(os.fsencode(socket_path)) > socket_limit:
+        raise SystemExit(
+            f"Rex fixture socket path exceeds {socket_limit} bytes: {socket_path}"
+        )
+    endpoint = f"unix://{socket_path}"
     config = root / "init.lua"
     config.write_text("-- Empty smoke configuration.\n")
     (root / "bin").mkdir()
     env = {
         "HOME": str(root),
-        "REX_TEST_SOCKET": str(root / "rex.sock"),
+        "REX_TEST_SOCKET": str(socket_path),
         "PATH": f"{root}/bin:{os.environ.get('PATH', os.defpath)}",
         "SHELL": "/bin/sh",
         "TMPDIR": str(root),
@@ -46,7 +54,7 @@ def run(root, binary, fixture):
 
     cli = [binary, "--server", endpoint, "--autostart=false", "--timeout=5s"]
     shim = root / "bin/rex"
-    guard = shlex.quote(str(root / "rex.sock"))
+    guard = shlex.quote(str(socket_path))
     shim.write_text(f'#!/bin/sh\n[ -S {guard} ] || exit 4\nexec {shlex.join(cli)} "$@"\n')
     shim.chmod(0o700)
 
@@ -73,7 +81,7 @@ def run(root, binary, fixture):
         )
         try:
             deadline = time.monotonic() + 5
-            while not (root / "rex.sock").is_socket():
+            while not socket_path.is_socket():
                 if server.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Disposable Rex server did not start")
                 time.sleep(0.05)
@@ -81,6 +89,8 @@ def run(root, binary, fixture):
             if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
                     identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
                 raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
+            if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
+                raise RuntimeError("The smoke fixture started with existing sessions")
             print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
             process = subprocess.Popen(
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
@@ -101,7 +111,7 @@ def run(root, binary, fixture):
     shim_result = subprocess.run([str(shim), "whoami"], env=env, capture_output=True)
     if shim_result.returncode != 4:
         raise RuntimeError("The fixture Rex shim did not refuse the stopped server")
-    print("Verified empty fixture session list and stopped socket", flush=True)
+    print(f"Verified empty fixture session lists and shutdown of {endpoint}", flush=True)
     return status
 
 
@@ -111,6 +121,9 @@ if __name__ == "__main__":
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
-    # A short path leaves space under Unix socket pathname limits on macOS and Linux.
-    with tempfile.TemporaryDirectory(prefix="rex-test-", dir="/tmp") as tmp:
-        raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))
+    cache = (Path.home() / ".cache").resolve()
+    if cache.is_relative_to(Path("/tmp").resolve()):
+        raise SystemExit(f"Rex fixture cache must be outside /tmp: {cache}")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rex-", dir=cache) as scratch:
+        raise SystemExit(run(Path(scratch).resolve(), os.path.abspath(rex), sys.argv[1:]))

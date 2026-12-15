@@ -6,6 +6,7 @@ Only block events named by the Rex Program Status Protocol docs are read
 Everything else (clients connecting, titles, process changes) is noise for this purpose.
 
   normalize.py EVENTS.jsonl [--snapshot SNAP.json] [--rc N] [--name NAME]   print the golden text
+      [--live-snapshot SNAP.json] can be repeated to include snapshots from during a scenario.
   normalize.py EVENTS.jsonl --grep REGEX                                    exit 0 if a line matches
 
 Columns: id, state, progress, kind, app, msg ('-' means absent, '(root)' is the root record).
@@ -65,7 +66,8 @@ def snapshot_lines(path):
 
 def main(argv):
     path = argv[0]
-    opts = dict(zip(argv[1::2], argv[2::2]))
+    pairs = list(zip(argv[1::2], argv[2::2]))
+    opts = dict(pairs)
     if "--grep" in opts:
         rx = re.compile(opts["--grep"], re.M)
         return 0 if rx.search("\n".join(event_lines(path))) else 1
@@ -74,6 +76,12 @@ def main(argv):
     print("## events (rex events -s SESSION --json, program_status_* only)")
     for line in event_lines(path):
         print(line)
+    for option, snapshot in pairs:
+        if option == "--live-snapshot":
+            label = os.path.splitext(os.path.basename(snapshot))[0]
+            print(f"## live snapshot ({label})")
+            for line in snapshot_lines(snapshot):
+                print(line)
     if "--snapshot" in opts:
         print("## snapshot (rex block call program_status, after the run)")
         for line in snapshot_lines(opts["--snapshot"]):
