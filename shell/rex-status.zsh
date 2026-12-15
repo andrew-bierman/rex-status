@@ -1,9 +1,10 @@
 # rex-status for zsh. Source this from your own rc file (shell/install.sh prints the line).
-# Same behaviour as rex-status.bash; see that file for the full description.
+# See rex-status.bash for the shared wrapper behavior.
 # Tested with zsh 5.8 (static build from romkatv/zsh-bin via mise) in tests/shell.sh.
 #
-# Opt out for one command:  BELLWETHER=0 make test     (or REX_STATUS=0)
+# Bypass wrapping for one command: BELLWETHER=0 make test (or REX_STATUS=0)
 # Change the allowlist:     REX_STATUS_COMMANDS="make pytest" before sourcing.
+# Report slow unwrapped commands: REX_STATUS_SLOW_COMMANDS=1 before sourcing.
 
 : "${REX_STATUS_COMMANDS:=pytest py.test make npm pnpm bun docker terraform nix git cargo}"
 
@@ -63,8 +64,186 @@ _rex_status_run() {
     command "$cmd" "$@"
     return
   fi
+  if [[ -n ${_rex_status_slow_started-} ]]; then
+    _rex_status_slow_wrapped=1
+  fi
   command bellwether run --pty -- "$cmd" "$@"
 }
+
+_rex_status_slow_enabled() {
+  [[ ${REX_STATUS_SLOW_COMMANDS-} == 1 && ${REX_STATUS-} != 0 && ${BELLWETHER-} != 0 ]]
+}
+
+# The lexer leaves quoting intact. Walk each word without expanding it, so a
+# quoted literal '$()' is harmless but a substitution in double quotes isn't.
+_rex_status_slow_word() {
+  local word=$1 literal=${2:-0} quote= char
+  local -i i
+  for (( i = 1; i <= ${#word}; ++i )); do
+    char=${word[i]}
+    case $quote:$char in
+      single:"'" | ansi:"'" | double:'"') quote= ;;
+      single:*) ;;
+      ansi:\\ | double:\\ | :\\) (( ++i )) ;;
+      ansi:*) ;;
+      :"'") quote=single ;;
+      :'"') quote=double ;;
+      *:'`') return 1 ;;
+      *:'$')
+        case ${word[i+1]} in
+          '(' | '[') return 1 ;;
+          '{')
+            # More complex parameter expansions can contain nested shell syntax.
+            [[ ${word[i+2,-1]} == [A-Za-z_][A-Za-z0-9_]#\}* ]] || return 1
+            (( literal )) && return 1
+            ;;
+          "'")
+            if [[ -z $quote ]]; then
+              quote=ansi
+              (( ++i ))
+            elif (( literal )); then
+              return 1
+            fi
+            ;;
+          *) (( literal )) && return 1 ;;
+        esac
+        ;;
+      :[\(\)\<\>\;\|\&] | :$'\n') return 1 ;;
+      :[\*\?\[\]\{\}\~=]) (( literal )) && return 1 ;;
+    esac
+  done
+  [[ -z $quote ]]
+}
+
+# Classify the alias-expanded command line. REPLY is owned by the caller.
+_rex_status_slow_classify() {
+  local -a words=( "${(z)1}" )
+  local word name= value
+  local -i redirect=0 command_prefix=0
+  for word in "${(@)words}"; do
+    if (( redirect )); then
+      _rex_status_slow_word "$word" || return 1
+      redirect=0
+      continue
+    fi
+    case $word in
+      [0-9]#('<'|'>'|'>>'|'>|'|'>>|'|'>!'|'>>!'|'<>'|'<&'|'>&'|'>>&'|'<<<') | \
+      '&>'|'&>>'|'&>|'|'&>>|'|'&>!'|'&>>!')
+        redirect=1
+        continue
+        ;;
+    esac
+    if [[ -n $name ]]; then
+      _rex_status_slow_word "$word" || return 1
+      continue
+    fi
+    case $word in
+      REX_STATUS+=*) return 1 ;;
+      [A-Za-z_][A-Za-z0-9_]#(\+|)=*)
+        (( command_prefix )) && return 1
+        value=${word#*=}
+        if [[ $word == REX_STATUS=* ]]; then
+          _rex_status_slow_word "$value" 1 && [[ ${(Q)value} != 0 ]] || return 1
+        else
+          _rex_status_slow_word "$value" || return 1
+        fi
+        ;;
+      command) command_prefix=1 ;;
+      -p | --) (( command_prefix )) || return 1 ;;
+      -* | '!' | '{' | '}' | '[[' | \
+      if | then | elif | else | fi | for | foreach | while | until | repeat | do | done | \
+      case | esac | select | function | time | coproc | noglob | nocorrect | builtin | exec)
+        return 1
+        ;;
+      *)
+        _rex_status_slow_word "$word" 1 || return 1
+        name=${(Q)word}
+        [[ -n $name ]] || return 1
+        case $name in
+          bg | fg | jobs | disown | wait | suspend | kill | eval | '%'*) return 1 ;;
+        esac
+        ;;
+    esac
+  done
+  [[ -n $name && $redirect == 0 ]] || return 1
+  name=${name:t}
+  REPLY=command
+  [[ $name == [A-Za-z0-9._+-]## ]] && REPLY=${name[1,64]}
+  return 0
+}
+
+# A job number can be reused, and its current/previous marker can change.
+# Retain the process IDs of suspended jobs as well as their job numbers.
+_rex_status_slow_suspended_jobs() {
+  local job state
+  for job state in "${(@kv)jobstates}"; do
+    [[ $state == suspended:* ]] || continue
+    state=${state#*:*:}
+    suspended_jobs[$job]=${state//=[^:]#/}
+  done
+}
+
+_rex_status_slow_preexec() {
+  emulate -L zsh
+  setopt extendedglob
+  _rex_status_slow_started=
+  _rex_status_slow_wrapped=0
+  _rex_status_slow_enabled || return 0
+  local REPLY
+  _rex_status_slow_classify "$3" || return 0
+  local -A suspended_jobs
+  _rex_status_slow_suspended_jobs
+  _rex_status_slow_previous_jobs=( "${(@kv)suspended_jobs}" )
+  _rex_status_slow_name=$REPLY
+  _rex_status_slow_started=$EPOCHREALTIME
+  return 0
+}
+
+_rex_status_slow_over_threshold() {
+  local -F start=$1 end=$2
+  (( end - start > 5.0 ))
+}
+
+_rex_status_slow_precmd() {
+  local -i status_code=$?
+  emulate -L zsh
+  setopt extendedglob
+  local end=$EPOCHREALTIME start=$_rex_status_slow_started
+  _rex_status_slow_started=
+  [[ -n $start && $_rex_status_slow_wrapped == 0 ]] || return 0
+  _rex_status_slow_enabled && _rex_status_slow_over_threshold "$start" "$end" || return 0
+
+  if (( status_code >= 128 )); then
+    case ${signals[status_code - 127]} in
+      STOP | TSTP | TTIN | TTOU)
+        local -A suspended_jobs
+        local job pids
+        _rex_status_slow_suspended_jobs
+        for job pids in "${(@kv)suspended_jobs}"; do
+          [[ ${_rex_status_slow_previous_jobs[$job]-} == "$pids" ]] || return 0
+        done
+        ;;
+    esac
+  fi
+
+  local state=done message
+  printf -v message '%s finished in %.2fs' "$_rex_status_slow_name" "$(( end - start ))"
+  if (( status_code )); then
+    state=error
+    message+=" (exit $status_code)"
+  fi
+  command bellwether emit "$state" --app shell --id shell/last --msg "$message" >/dev/null 2>&1 || :
+  return 0
+}
+
+if [[ -o interactive ]] && _rex_status_slow_enabled &&
+  zmodload zsh/datetime 2>/dev/null && zmodload zsh/parameter 2>/dev/null; then
+  typeset -g _rex_status_slow_started _rex_status_slow_wrapped _rex_status_slow_name
+  typeset -gA _rex_status_slow_previous_jobs
+  typeset -ga preexec_functions precmd_functions
+  [[ -n ${preexec_functions[(re)_rex_status_slow_preexec]} ]] || preexec_functions+=(_rex_status_slow_preexec)
+  [[ -n ${precmd_functions[(re)_rex_status_slow_precmd]} ]] || precmd_functions+=(_rex_status_slow_precmd)
+fi
 
 # Names are validated; an existing function of the same name is kept (source this file BEFORE
 # lazy-loaders). Assigning through $functions needs no eval and no alias expansion.

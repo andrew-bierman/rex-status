@@ -74,13 +74,15 @@ Why each condition:
 
 ### Hook patterns (done, zsh-auto-notify)
 
-The fish `done` plugin and `zsh-auto-notify` trigger from shell hooks (fish events, zsh
-`preexec` / `precmd`) around *every* command and notify after a threshold. That pattern is
-**not used in v1**: a hook around every command would have to emit its own root record, which
-collides with the root record that a wrapped command (or Claude Code, or Codex) reports on. The
-Rex docs say each report replaces its record completely (*Records and ids*), so two writers on
-the root record overwrite each other. The idea is kept for the roadmap as an opt-in on a
-separate child id (`docs/ROADMAP.md`). No code from either project is copied (see below).
+The fish `done` plugin and `zsh-auto-notify` use shell hooks to notify after a
+threshold. The opt-in interactive Zsh integration uses `preexec` to time
+eligible foreground commands and `precmd` to report their exit status when the
+prompt returns, if elapsed time exceeds five seconds. When a wrapper runs,
+it marks the command so the hook defers to the wrapper's normal reporting.
+
+Rex replaces a record on each update (*Records and ids*). The fixed
+`shell/last` child ID preserves the root record used by wrappers and other
+emitters while keeping a single record for the latest slow-command completion.
 
 ## Presets
 

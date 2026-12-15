@@ -138,5 +138,11 @@ if [ "$before" = "$after" ]; then ok "install.sh leaves rc files and config unto
 case $out in *'source "'*"/shell/rex-status.bash"*"rex-status.zsh"*"rex-status.fish"*) ok "install.sh prints a source line for each shell" ;; *) bad "install.sh output missing source lines" "$out" ;; esac
 if HOME=$fakehome "$ROOT/shell/install.sh" tcsh >/dev/null 2>&1; then bad "install.sh accepted an unknown shell"; else ok "install.sh rejects an unknown shell"; fi
 
+if python3 -I "$ROOT/tests/zsh-pty.py" "$RUN"; then
+  if command -v zsh >/dev/null; then ok "interactive Zsh completion"; fi
+else
+  bad "interactive Zsh completion"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
