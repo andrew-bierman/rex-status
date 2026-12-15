@@ -41,12 +41,14 @@ age_sample() {
 """
 
 PROGRAM = r"""#!/usr/bin/env python3
+import os
 import signal
 import sys
 import time
 
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-signal.signal(signal.SIGCONT, lambda *_: print("\x1eRESUMED\x1f", flush=True))
+# The harness may suspend us before the initial stdout flush has returned.
+signal.signal(signal.SIGCONT, lambda *_: os.write(1, b"\x1eRESUMED\x1f\n"))
 print("\x1eRAN\x1f", flush=True)
 if len(sys.argv) > 1 and sys.argv[1] == "pause":
     time.sleep(30)
