@@ -1,0 +1,16 @@
+# scenario: shim-nested
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	idle	-	-	fixture	Root ready
+build	working	-	-	outer	Outer working
+build/shim-make	working	-	-	make	make
+build/shim-make	working	25	-	make	make
+build/shim-make	working	50	-	make	make
+build/shim-make	error	-	-	make	Exited 2 after <T>
+build	done	-	-	outer	Outer finished
+## snapshot (rex block call program_status, after the run)
+(root)	idle	-	-	fixture	Root ready
+build	done	-	-	outer	Outer finished
+build/shim-make	error	-	-	make	Exited 2 after <T>
+## exit status of the wrapped command
+rc=0

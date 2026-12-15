@@ -26,14 +26,31 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def scratch_directory():
+    override = os.environ.get("REX_STATUS_SCRATCH_BASE")
+    base = Path(override).expanduser() if override else Path.home() / ".cache" / "rsx"
+    try:
+        base = base.resolve()
+        if base.is_relative_to(Path("/tmp").resolve()):
+            raise SystemExit(f"Rex fixture cache must be outside /tmp: {base}")
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(prefix="r-", dir=base)
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot prepare Rex scratch base {base}: {exc}. "
+            "Set REX_STATUS_SCRATCH_BASE to a short, writable SSD directory."
+        ) from exc
+
+
 def run(root, binary, fixture):
     socket_path = root / "rex.sock"
-    # Leave space for the terminating NUL in sun_path (108 bytes on Linux,
-    # 104 on macOS). Filesystem paths can contain multibyte characters.
-    socket_limit = 107 if sys.platform == "linux" else 103
-    if len(os.fsencode(socket_path)) > socket_limit:
+    # sockaddr_un.sun_path also needs room for the terminating NUL.
+    socket_limit = 107 if sys.platform.startswith("linux") else 103
+    socket_length = len(os.fsencode(socket_path))
+    if socket_length > socket_limit:
         raise SystemExit(
-            f"Rex fixture socket path exceeds {socket_limit} bytes: {socket_path}"
+            f"Rex socket path is {socket_length} bytes (limit {socket_limit}): {socket_path}. "
+            "Set REX_STATUS_SCRATCH_BASE to a shorter writable SSD directory."
         )
     endpoint = f"unix://{socket_path}"
     config = root / "init.lua"
@@ -121,9 +138,5 @@ if __name__ == "__main__":
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
-    cache = (Path.home() / ".cache").resolve()
-    if cache.is_relative_to(Path("/tmp").resolve()):
-        raise SystemExit(f"Rex fixture cache must be outside /tmp: {cache}")
-    cache.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="rex-", dir=cache) as scratch:
-        raise SystemExit(run(Path(scratch).resolve(), os.path.abspath(rex), sys.argv[1:]))
+    with scratch_directory() as tmp:
+        raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))

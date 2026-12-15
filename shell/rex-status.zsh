@@ -57,8 +57,29 @@ _rex_status_wants() {
 # Wrap only when stdin, stdout and stderr are all terminals and bellwether actually runs
 # (a mise shim with no active version exists on PATH but exits 1). See rex-status.bash.
 _rex_status_run() {
-  local cmd=$1
+  local cmd=$1 target resolved policy fresh
   shift
+  target=$(builtin whence -p -- "$cmd" && printf '.') || target=
+  target=${target%$'\n.'}
+  if [[ -n $target && $target != */* ]]; then target=./$target; fi
+  if [[ -L $target && -x $target ]]; then resolved=${target:A}; fi
+  if [[ $resolved == */libexec/rex-status-shim.bash &&
+        -f ${resolved:h}/rex-status-policy.bash && -d ${resolved:h}/../bin ]]; then
+    if [[ -o posixbuiltins ]] && (( $+builtins[$cmd] )); then
+      command "$cmd" "$@"
+      return
+    fi
+    policy=skip
+    if [[ ${REX_STATUS-} != 0 && ${BELLWETHER-} != 0 ]] && _rex_status_wants "$cmd" "$@"; then
+      policy=allow
+      # A delegated terminal command already reports under the shim's child ID.
+      if [[ -n ${_rex_status_slow_started-} && -t 0 && -t 1 && -t 2 ]]; then
+        _rex_status_slow_wrapped=1
+      fi
+    fi
+    _REX_STATUS_SHIM_POLICY=$policy command "$target" "$@"
+    return
+  fi
   if [[ ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 0 || ! -t 1 || ! -t 2 ]] ||
     ! _rex_status_wants "$cmd" "$@" || ! command bellwether --version >/dev/null 2>&1; then
     command "$cmd" "$@"
@@ -66,6 +87,13 @@ _rex_status_run() {
   fi
   if [[ -n ${_rex_status_slow_started-} ]]; then
     _rex_status_slow_wrapped=1
+  fi
+  if [[ -n $target ]] && (( $+commands[$cmd] )); then
+    fresh=$(builtin unhash -- "$cmd" 2>/dev/null; builtin whence -p -- "$cmd" && printf '.') || fresh=
+    if [[ $target != "${fresh%$'\n.'}" ]]; then
+      command bellwether run --pty --msg="$cmd" -- "$target" "$@"
+      return
+    fi
   fi
   command bellwether run --pty -- "$cmd" "$@"
 }

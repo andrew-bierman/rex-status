@@ -15,15 +15,16 @@ Needs: [mise](https://mise.jdx.dev), bash, zsh or fish, and a Rex build that rea
 ```sh
 mise use -g "github:bscott/bellwether@0.1.2"     # bellwether, on PATH in every directory
 git clone https://github.com/andrew-bierman/rex-status ~/.local/share/rex-status
-~/.local/share/rex-status/shell/install.sh       # prints two lines for you to copy; edits nothing
+~/.local/share/rex-status/shell/install.sh       # prints setup commands; edits nothing
 ```
 
-`install.sh` picks your shell from `$SHELL` and prints:
+`install.sh` picks your shell from `$SHELL` and prints these setup steps.
 
 1. a `source ".../shell/rex-status.<shell>"` line for your rc file;
-2. the `cp` command that installs `presets/presets.toml` as `~/.config/bellwether/presets.toml`.
+2. the opt-in installer command for PATH shims;
+3. the optional command to copy `presets/presets.toml` into your Bellwether config.
 
-Copy the printed lines as they are and run them yourself. Open a new shell, then check from any directory (for example your home):
+To enable interactive wrappers, add the printed source line to your shell's startup file. Open a new shell and check the setup from any directory.
 
 ```sh
 bellwether --version
@@ -33,6 +34,66 @@ type make          # should say "make is a function"
 If `bellwether --version` fails in a new shell, the wrappers stay silent and run every command unwrapped. Without mise: `brew install bscott/tap/bellwether` or `cargo install bellwether-cli`.
 
 Presets are optional. Without them you still get `working`, `done` and `error`, plus bellwether's built-in git, cargo, sudo and ssh prompts. bellwether reads one user file only, so if you already have `~/.config/bellwether/presets.toml`, merge by hand. Names must not collide.
+
+## Opt in to PATH shims
+
+Use shims for Rex terminal jobs started by editors, recipes, or scripts that
+inherit your PATH. From a Bash shell with Bellwether and make available, install
+the links and prepend the printed `bin` directory for this shell and its children.
+The installer defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/rex-status-shims`.
+
+```bash
+path_before_shims=$PATH
+shim_bin=$("$HOME/.local/share/rex-status/shell/install-shims.sh") &&
+  export PATH="$shim_bin:$PATH"
+bash --noprofile --norc -p -c 'type -a make'
+```
+
+The first path printed should be the rex-status link. The next applicable
+executable is the one the shim runs. Keep your usual version-manager directory
+in its existing position relative to other tool directories. If its `make` was
+first before opting in, the shim delegates to it with your original working
+directory, so project-specific version selection still applies. When you also
+source a rex-status wrapper, it delegates to the selected shim for a single
+reporting lifecycle.
+
+In a Rex terminal, run the demo build from outside the checkout. The Bash
+invocation skips startup files and imported shell functions.
+
+```bash
+mkdir -p "$HOME/.cache/rex-status-demo" && cd "$HOME/.cache/rex-status-demo"
+printf 'test:\n\t@sleep 1\n\t@echo shim-demo\n' > Makefile
+bash --noprofile --norc -p -c 'make test'
+```
+
+The build prints `shim-demo` and Rex receives `working` then `done` on
+`shim-make`. Under an enclosing producer such as `build`, the shim reports
+on `build/shim-make`. Concurrent invocations of the same command under one
+parent share that child slot. The tool runs plain for skipped subcommands, if
+any standard stream is redirected away from a terminal, if Bellwether is missing
+or fails its version check, or if you set `REX_STATUS=0` or `BELLWETHER=0`.
+
+To refresh the installed allowlist, install into a new destination and swap the
+PATH entry. This example leaves make and pytest on the allowlist.
+
+```bash
+shim_next=$(REX_STATUS_COMMANDS="make pytest" \
+  "$HOME/.local/share/rex-status/shell/install-shims.sh" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/rex-status-shims-next") &&
+  export PATH="$shim_next:$path_before_shims"
+```
+
+Roll back with `export PATH="$shim_bin:$path_before_shims"`. Restoring the original
+PATH disables the shims and lets you verify ordinary lookup.
+
+```bash
+export PATH="$path_before_shims"
+bash --noprofile --norc -p -c 'type -a make; make test'
+```
+
+For a persistent opt-in, prepend the installed path in your shell startup file
+or the task's environment. Remove that entry to disable it for new processes.
+You can remove an installed shim directory once no shell or task uses it.
 
 ## Quick start
 
@@ -131,12 +192,12 @@ session that contains the watch.
 
 | Variable | Where | Effect |
 |---|---|---|
-| `REX_STATUS_COMMANDS` | before sourcing | Commands to wrap, space separated. Replaces the default allowlist and wraps every subcommand |
+| `REX_STATUS_COMMANDS` | before sourcing or installing shims | Space-separated replacement allowlist. Default commands retain their subcommand rules |
 | `REX_STATUS=0` | before sourcing | Define no functions |
 | `REX_STATUS=0` or `BELLWETHER=0` | per command | Skip wrapping for that command |
 | `~/.config/bellwether/presets.toml` | file | Progress and prompt patterns. Copy of `presets/presets.toml` |
 
-The default allowlist lives in `_rex_status_wants` in `shell/rex-status.bash`.
+The default Bash and shim allowlist lives in `shell/rex-status-policy.bash`.
 
 ## How it works
 
@@ -197,7 +258,7 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 - **nix presets are unchecked against real nix.** docker presets were never run against a real docker.
 - **ci-wait job detail applies to workflow runs.** PR checks use a single aggregate record. Large runs show up to 48 job records, subject to Rex's shared record limit.
 - **Nested emitters were tested with a stand-in.** Real `claude` and `codex` were not run. With `--pty`, a program that reports OSC 7501 itself is demoted correctly; without `--pty` bellwether overwrites it. Wrappers always use `--pty`. `claude` and `codex` are not in the allowlist because they report for themselves.
-- **Only shells that sourced the snippet are covered.** `make` inside a script, a Makefile, an editor task or an agent's non-interactive shell is not wrapped.
+- **Scripts, Makefiles, editor tasks, and non-interactive shells need the shim directory on PATH.** The terminal and reporting requirements still apply.
 - **A killed bellwether can leave a stale `working` record.** `kill -9`, an OOM kill or a crash sends no final report, so the spinner stays until something else reports on that id. SIGHUP and SIGTERM do send `idle`. Not recovered, not tested.
 - **No job control under `--pty`.** Ctrl-Z does nothing in a wrapped command. Use `BELLWETHER=0` for tools you suspend.
 - **Percent only where the tool prints a total.** terraform, npm and plain Makefiles show `working` with no percent. pnpm's number is `added/resolved` and `resolved` grows, so it is an estimate.

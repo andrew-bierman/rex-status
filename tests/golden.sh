@@ -37,6 +37,7 @@ fi
 
 command -v rex >/dev/null || { echo "rex not found" >&2; exit 2; }
 command -v bellwether >/dev/null || { echo "bellwether not found (run via: mise run test:golden)" >&2; exit 2; }
+bellwether --version || exit 2
 rex session ls >/dev/null 2>&1 || { echo "cannot reach a Rex server" >&2; exit 2; }
 
 # Presets under test, isolated from the user's own ~/.config/bellwether.
@@ -117,16 +118,20 @@ drive_scenario() {
 }
 
 run_scenario() {
-  local name=$1 rc dir
+  local name=$1 rc dir shim_path=
   local -a live_snapshots=()
   dir=$RUN/$name
   rm -rf "$dir"; mkdir -p "$dir"
   unset -f scenario_drive
-  SCENARIO_CMD='' SCENARIO_END='^\(root\)\t(done|error|idle)\t'
+  SCENARIO_CMD='' SCENARIO_END='^\(root\)\t(done|error|idle)\t' SCENARIO_SHIM_COMMANDS=''
   SCENARIO_SHELL=bash SCENARIO_SLOW_STATE='' SCENARIO_RC=''
   # shellcheck disable=SC1090
   . "$ROOT/tests/scenarios/$name.sh" || return 1
   EV=$dir/events.jsonl
+  if [ -n "$SCENARIO_SHIM_COMMANDS" ]; then
+    shim_path=$(REX_STATUS_COMMANDS="$SCENARIO_SHIM_COMMANDS" "$ROOT/shell/install-shims.sh" "$dir/shims") ||
+      { echo "FAIL $name: cannot install shims"; return 1; }
+  fi
 
   local -a shell_args
   case $SCENARIO_SHELL in
@@ -141,7 +146,7 @@ run_scenario() {
 
   local json
   json=$(rex session new "$LABEL" --keep-open --json --cwd "$ROOT" -- \
-    env REX_STATUS_ROOT="$ROOT" REX_STATUS_RC_LOG="$dir/rc.log" ZDOTDIR="$dir" \
+    env REX_STATUS_ROOT="$ROOT" REX_STATUS_RC_LOG="$dir/rc.log" ZDOTDIR="$dir" REX_STATUS_TEST_SHIMS="$shim_path" \
     PATH="$ROOT/tests/fake-bin:$PATH" XDG_CONFIG_HOME="$XDG" "${shell_args[@]}") ||
     { echo "FAIL $name: cannot create session"; return 1; }
   SID=$(printf '%s' "$json" | python3 -I -c 'import json,sys;print(json.load(sys.stdin)["session_id"])') || return 1

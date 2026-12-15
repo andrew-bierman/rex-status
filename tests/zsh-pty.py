@@ -288,6 +288,15 @@ earlier_prompt() { return 0; }
         run("wrapper executes", "make ok", wrapper=reports, ran=1)
         run("function calls wrapper", "through_wrapper", wrapper=reports, ran=1)
 
+        shim_dir = run_dir / "shims"
+        subprocess.run([CHECKOUT / "shell/install-shims.sh", shim_dir],
+                       env={**env, "REX_STATUS_COMMANDS": "make"}, check=True,
+                       stdout=subprocess.DEVNULL, timeout=TIMEOUT)
+        run("enable shim", f"PATH={shlex.quote(str(shim_dir / 'bin'))}:$PATH")
+        shim_reports = ((b"make", b"shim-make", b"working"), (b"make", b"shim-make", b"done"))
+        run("wrapper delegates to shim", "make ok", wrapper=shim_reports, ran=1)
+        run("redirected shim bypass", "make ok 2>/dev/null", child=(b"done",), ran=1)
+
         stop_status = 128 + signal.SIGTSTP
         tty.start("plain pause")
         raw = tty.observed(RAN)
