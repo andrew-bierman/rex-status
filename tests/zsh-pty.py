@@ -173,6 +173,9 @@ def exercise(zsh, run_dir):
 
     setup = run_dir / "setup.zsh"
     setup.write_text(PROMPT_HOOKS + AGE_SAMPLE + r"""
+# A background job's completion can redraw PS1 without running precmd.
+# Defer notifications until the next prompt so each marker ends a command.
+unsetopt notify
 pytest() { command plain; }
 through_wrapper() { make ok; }
 alias slow_alias='command make'
