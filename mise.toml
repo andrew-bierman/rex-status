@@ -25,7 +25,7 @@ set -e
 for f in shell/*.bash shell/install-shims.sh tests/*.sh bin/ci-wait; do bash -n "$f"; done
 sh -n shell/install.sh
 fish --no-execute shell/rex-status.fish
-python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(path).read_bytes(), path, "exec") for path in sys.argv[1:]]' bin/rex-omni tests/rex-omni.py
+python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(path).read_bytes(), path, "exec") for path in sys.argv[1:]]' bin/ci-wait-jobs bin/rex-omni tests/rex-omni.py
 tests/hygiene.sh
 """
 

@@ -30,8 +30,11 @@ def scratch_directory():
     override = os.environ.get("REX_STATUS_SCRATCH_BASE")
     base = Path(override).expanduser() if override else Path.home() / ".cache" / "rsx"
     try:
+        base = base.resolve()
+        if base.is_relative_to(Path("/tmp").resolve()):
+            raise SystemExit(f"Rex fixture cache must be outside /tmp: {base}")
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return tempfile.TemporaryDirectory(prefix="r-", dir=base.resolve())
+        return tempfile.TemporaryDirectory(prefix="r-", dir=base)
     except OSError as exc:
         raise SystemExit(
             f"Cannot prepare Rex scratch base {base}: {exc}. "
@@ -103,6 +106,8 @@ def run(root, binary, fixture):
             if (identity.get("endpoint"), identity.get("pid"), identity.get("session_count"),
                     identity.get("tailscale", {}).get("state")) != (endpoint, server.pid, 0, "disabled"):
                 raise RuntimeError(f"Unexpected Rex fixture identity: {identity}")
+            if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
+                raise RuntimeError("The smoke fixture started with existing sessions")
             print(f"Isolated Rex {identity['rex_version']} (API {identity['api_revision']})", flush=True)
             process = subprocess.Popen(
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
@@ -123,7 +128,7 @@ def run(root, binary, fixture):
     shim_result = subprocess.run([str(shim), "whoami"], env=env, capture_output=True)
     if shim_result.returncode != 4:
         raise RuntimeError("The fixture Rex shim did not refuse the stopped server")
-    print("Verified empty fixture session list and stopped socket", flush=True)
+    print(f"Verified empty fixture session lists and shutdown of {endpoint}", flush=True)
     return status
 
 
