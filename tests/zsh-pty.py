@@ -41,12 +41,14 @@ age_sample() {
 """
 
 PROGRAM = r"""#!/usr/bin/env python3
+import os
 import signal
 import sys
 import time
 
 signal.signal(signal.SIGINT, signal.SIG_DFL)
-signal.signal(signal.SIGCONT, lambda *_: print("\x1eRESUMED\x1f", flush=True))
+# The harness may suspend us before the initial stdout flush has returned.
+signal.signal(signal.SIGCONT, lambda *_: os.write(1, b"\x1eRESUMED\x1f\n"))
 print("\x1eRAN\x1f", flush=True)
 if len(sys.argv) > 1 and sys.argv[1] == "pause":
     time.sleep(30)
@@ -173,6 +175,9 @@ def exercise(zsh, run_dir):
 
     setup = run_dir / "setup.zsh"
     setup.write_text(PROMPT_HOOKS + AGE_SAMPLE + r"""
+# A background job's completion can redraw PS1 without running precmd.
+# Defer notifications until the next prompt so each marker ends a command.
+unsetopt notify
 pytest() { command plain; }
 through_wrapper() { make ok; }
 alias slow_alias='command make'
