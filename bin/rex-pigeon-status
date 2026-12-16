@@ -236,11 +236,22 @@ def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bo
     fg_name = os.path.basename(str((fg or {}).get("name") or "")).lower()
     fg_pid = (fg or {}).get("pid")
     ch_pid = (child or {}).get("pid") if isinstance(child, dict) else None
+    ch_name = (
+        os.path.basename(str((child or {}).get("name") or "")).lower()
+        if isinstance(child, dict)
+        else ""
+    )
+    shell_chain = INTERACTIVE_SHELLS | {"login"}
+    anc_all_shells = all(
+        os.path.basename(str(a.get("name") or "")).lower() in shell_chain
+        for a in (ancestors if isinstance(ancestors, list) else [])
+        if isinstance(a, dict)
+    )
     is_bare_shell = (
         found_harness is None
         and fg_name in INTERACTIVE_SHELLS
         and fg_pid is not None
-        and fg_pid == ch_pid
+        and (fg_pid == ch_pid or (ch_name in shell_chain and anc_all_shells))
     )
     has_last_exit = proc_doc.get("last_exit") is not None
     return found_harness, is_bare_shell, has_last_exit
