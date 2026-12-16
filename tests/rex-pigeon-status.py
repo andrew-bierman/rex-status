@@ -515,6 +515,32 @@ else:
         # ISO timestamp parsing works for RFC3339Nano strings.
         self.assertIsNotNone(MOD.parse_iso_epoch("2026-12-16T17:30:00.123456789Z"))
 
+        # macOS login -> zsh bare shell prompt with retained program_status transitions to exited.
+        self.fixture_file.write_text(
+            json.dumps(
+                {
+                    "sessions": [{"session_id": sid, "label": "IgniteIQ"}],
+                    "blocks": {sid: [{"block_id": b1, "creator_name": "com.superlogical.terminal"}]},
+                    "com.superlogical.terminal.program_status": {
+                        b1: {"records": [{"state": "idle", "app": "claude-code"}]}
+                    },
+                    "com.superlogical.terminal.process": {
+                        b1: {
+                            "foreground": {"pid": 101, "name": "zsh"},
+                            "ancestors": None,
+                            "child": {"pid": 100, "name": "login"},
+                            "last_exit": None,
+                        }
+                    },
+                    "capture": {b1: ""},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_mac = self.run_emitter()
+        self.assertEqual(res_mac.returncode, 0, res_mac.stderr)
+        self.assertEqual(json.loads(self.server.deliveries[-1]["raw"])["kind"], "rex.session.exited")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
