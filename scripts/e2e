@@ -5,4 +5,5 @@ export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
 mkdir -p "$TMPDIR"
 rex version
 bash tests/amber-compat.sh
+bash tests/rex-pigeon-status-e2e.sh
 bash tests/golden.sh

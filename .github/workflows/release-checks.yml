@@ -33,6 +33,7 @@ jobs:
             bash tests/hygiene.sh
             bash tests/ci-wait.sh
             python3 -I tests/rex-omni.py
+            python3 -I tests/rex-pigeon-status.py
           BASH
       - name: Install verified Rex 1.0.1 (API 31)
         run: |

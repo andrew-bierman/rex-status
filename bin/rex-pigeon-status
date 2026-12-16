@@ -1,0 +1,984 @@
+#!/usr/bin/env python3
+"""Emit content-free Rex session status transitions and heartbeats to Pigeon."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hmac
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+DEFAULT_SOURCE_URL = (
+    "https://pigeon.biermancollective.com/api/sources/"
+    "proj_5100574a31664d89/rex-session-status"
+)
+DEFAULT_HEARTBEAT_INTERVAL = 900
+MAX_PENDING_EVENTS = 200
+MAX_CAPTURE_BYTES = 4096
+MAX_CAPTURE_TAIL_LINES = 15
+REX_TIMEOUT_S = 5
+HTTP_TIMEOUT_S = 10
+
+VALID_STATES = frozenset({"working", "idle", "limit_hit", "limit_reset", "exited"})
+VALID_KINDS = frozenset(
+    {
+        "rex.session.working",
+        "rex.session.idle",
+        "rex.session.limit_hit",
+        "rex.session.limit_reset",
+        "rex.session.exited",
+        "rex.session.heartbeat",
+    }
+)
+VALID_HARNESSES = frozenset(
+    {"claude-code", "codex", "opencode", "agy", "pi", "unknown"}
+)
+HARNESS_ALIASES = {
+    "claude": "claude-code",
+    "claude-code": "claude-code",
+    "codex": "codex",
+    "opencode": "opencode",
+    "agy": "agy",
+    "antigravity": "agy",
+    "pi": "pi",
+}
+INTERACTIVE_SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash"})
+QUOTA_PROVIDER_MAP = {
+    "claude-code": ("claude",),
+    "codex": ("codex",),
+    "agy": ("agy", "agy-claude-gpt", "agy-gemini"),
+}
+
+SESSION_EVENT_KEYS = frozenset(
+    {
+        "kind",
+        "host",
+        "session_id",
+        "harness",
+        "state",
+        "observed_at",
+        "state_changed_at",
+        "previous_state",
+        "reset_at",
+    }
+)
+HEARTBEAT_EVENT_KEYS = frozenset({"kind", "host", "observed_at", "sessions"})
+HEARTBEAT_SESSION_KEYS = frozenset(
+    {"session_id", "harness", "state", "state_changed_at", "observed_at", "reset_at"}
+)
+
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
+TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+ISO_EPOCH_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$"
+)
+
+LIMIT_RE = re.compile(
+    r"(?:you['’]ve\s+hit\s+your\s+limit"
+    r"|hit\s+your\s+usage\s+limit"
+    r"|usage\s+limit\s+(?:reached|exceeded)"
+    r"|claude\s+(?:ai\s+)?usage\s+limit"
+    r"|rate\s+limit\s+(?:reached|exceeded)"
+    r"|quota\s+(?:exhausted|exceeded)"
+    r"|resource_exhausted"
+    r"|out\s+of\s+credits)",
+    re.IGNORECASE,
+)
+
+
+def utc_iso(ts: float) -> str:
+    """Format an epoch timestamp as canonical UTC RFC3339 seconds."""
+    return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_epoch(raw: object) -> int | None:
+    """Parse an ISO-8601 timestamp (including nanoseconds / Z) on Python 3.9+."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw)
+    if not isinstance(raw, str):
+        return None
+    m = ISO_EPOCH_RE.fullmatch(raw.strip())
+    if not m:
+        return None
+    base, tz = m.groups()
+    if tz == "Z" or tz is None:
+        tz = "+00:00"
+    try:
+        return int(datetime.fromisoformat(f"{base}{tz}").timestamp())
+    except ValueError:
+        return None
+
+
+def _validate_session_id(value: object) -> str:
+    if not isinstance(value, str) or not SESSION_ID_RE.fullmatch(value):
+        raise ValueError("Invalid session_id")
+    return value
+
+
+def _validate_timestamp(value: object, field: str) -> str:
+    if not isinstance(value, str) or not TIMESTAMP_RE.fullmatch(value):
+        raise ValueError(f"Invalid {field} timestamp")
+    return value
+
+
+def validate_event_payload(event: object) -> dict:
+    """Assert that an outgoing Pigeon payload matches the strict allowlisted schema."""
+    if not isinstance(event, dict):
+        raise ValueError("Event payload must be a JSON object")
+
+    kind = event.get("kind")
+    if not isinstance(kind, str) or kind not in VALID_KINDS:
+        raise ValueError("Invalid event kind")
+
+    host = event.get("host")
+    if not isinstance(host, str) or not HOST_RE.fullmatch(host):
+        raise ValueError("Invalid host")
+
+    _validate_timestamp(event.get("observed_at"), "observed_at")
+
+    if kind == "rex.session.heartbeat":
+        extra = set(event.keys()) - HEARTBEAT_EVENT_KEYS
+        if extra:
+            raise ValueError(f"Disallowed heartbeat keys: {sorted(extra)}")
+        sessions = event.get("sessions")
+        if not isinstance(sessions, list):
+            raise ValueError("Heartbeat sessions must be a list")
+        for item in sessions:
+            if not isinstance(item, dict):
+                raise ValueError("Heartbeat session item must be an object")
+            item_extra = set(item.keys()) - HEARTBEAT_SESSION_KEYS
+            if item_extra:
+                raise ValueError(f"Disallowed heartbeat session keys: {sorted(item_extra)}")
+            _validate_session_id(item.get("session_id"))
+            if item.get("harness") not in VALID_HARNESSES:
+                raise ValueError("Invalid harness in heartbeat")
+            if item.get("state") not in VALID_STATES:
+                raise ValueError("Invalid state in heartbeat")
+            _validate_timestamp(item.get("state_changed_at"), "state_changed_at")
+            _validate_timestamp(item.get("observed_at"), "observed_at")
+            if "reset_at" in item:
+                _validate_timestamp(item.get("reset_at"), "reset_at")
+        return event
+
+    extra = set(event.keys()) - SESSION_EVENT_KEYS
+    if extra:
+        raise ValueError(f"Disallowed session event keys: {sorted(extra)}")
+
+    state = event.get("state")
+    if not isinstance(state, str) or state not in VALID_STATES:
+        raise ValueError("Invalid state")
+    if kind != f"rex.session.{state}":
+        raise ValueError("Event kind does not match state")
+
+    _validate_session_id(event.get("session_id"))
+    if event.get("harness") not in VALID_HARNESSES:
+        raise ValueError("Invalid harness")
+    _validate_timestamp(event.get("state_changed_at"), "state_changed_at")
+    if "previous_state" in event and event["previous_state"] not in VALID_STATES:
+        raise ValueError("Invalid previous_state")
+    if "reset_at" in event:
+        _validate_timestamp(event["reset_at"], "reset_at")
+    return event
+
+
+def normalize_harness(raw: object) -> str | None:
+    """Map an app, script, argv0, or executable name to an allowlisted AI harness."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    token = raw.strip().split()[0]
+    name = os.path.basename(token).lower()
+    return HARNESS_ALIASES.get(name)
+
+
+def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bool]:
+    """Inspect foreground, ancestors, and child for a harness and bare-shell idle state.
+
+    Returns (harness, is_bare_shell_prompt, has_last_exit).
+    """
+    if not isinstance(proc_doc, dict):
+        return None, False, False
+
+    entries: list[dict] = []
+    fg = proc_doc.get("foreground")
+    if isinstance(fg, dict):
+        entries.append(fg)
+    ancestors = proc_doc.get("ancestors")
+    if isinstance(ancestors, list):
+        entries.extend(a for a in ancestors if isinstance(a, dict))
+    child = proc_doc.get("child")
+    if isinstance(child, dict):
+        entries.append(child)
+
+    found_harness: str | None = None
+    for proc in entries:
+        for field in ("script", "argv0", "invoked_path", "name", "path"):
+            h = normalize_harness(proc.get(field))
+            if h:
+                found_harness = h
+                break
+        if found_harness:
+            break
+
+    fg_name = os.path.basename(str((fg or {}).get("name") or "")).lower()
+    fg_pid = (fg or {}).get("pid")
+    ch_pid = (child or {}).get("pid") if isinstance(child, dict) else None
+    ch_name = (
+        os.path.basename(str((child or {}).get("name") or "")).lower()
+        if isinstance(child, dict)
+        else ""
+    )
+    shell_chain = INTERACTIVE_SHELLS | {"login"}
+    anc_all_shells = all(
+        os.path.basename(str(a.get("name") or "")).lower() in shell_chain
+        for a in (ancestors if isinstance(ancestors, list) else [])
+        if isinstance(a, dict)
+    )
+    is_bare_shell = (
+        found_harness is None
+        and fg_name in INTERACTIVE_SHELLS
+        and fg_pid is not None
+        and (fg_pid == ch_pid or (ch_name in shell_chain and anc_all_shells))
+    )
+    has_last_exit = proc_doc.get("last_exit") is not None
+    return found_harness, is_bare_shell, has_last_exit
+
+
+def sanitize_host(raw: str | None) -> str:
+    """Normalize a host label to an allowlisted short hostname."""
+    candidate = (raw or socket.gethostname()).strip().split(".")[0]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", candidate).strip(".-")
+    if not cleaned or not HOST_RE.fullmatch(cleaned):
+        return "rex-host"
+    return cleaned[:64]
+
+
+def run_rex(rex_bin: str, *args: str) -> str | None:
+    """Run a non-autostarting Rex CLI query; return stdout or None if unavailable."""
+    try:
+        proc = subprocess.run(
+            [rex_bin, "--autostart=false", *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=REX_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def run_rex_json(rex_bin: str, *args: str) -> dict | None:
+    """Run a Rex CLI JSON query; return parsed dict or None."""
+    out = run_rex(rex_bin, *args)
+    if not out:
+        return None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
+    """Read bounded recent terminal lines strictly in memory for local pattern matching."""
+    out = run_rex(
+        rex_bin, "block", "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"
+    )
+    if not out:
+        return ""
+    tail = out[-MAX_CAPTURE_BYTES:]
+    lines = tail.splitlines()[-MAX_CAPTURE_TAIL_LINES:]
+    return "\n".join(lines)
+
+
+def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
+    """Read local usagebar/codexbar quotas if available. Returns {provider: (used_pct, reset_epoch)}."""
+    quotas: dict[str, tuple[float, int]] = {}
+    if shutil.which("usagebar"):
+        try:
+            proc = subprocess.run(
+                ["usagebar", "collect", "--all", "--quotas-only"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                doc = json.loads(proc.stdout)
+                for row in doc.get("providers") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    pid = str(row.get("ProviderID") or "").lower()
+                    if not pid:
+                        continue
+                    best: tuple[float, int] | None = None
+                    for key in ("Primary", "Secondary", "Tertiary"):
+                        win = row.get(key)
+                        if not isinstance(win, dict):
+                            continue
+                        used = win.get("usedPercentage")
+                        reset = parse_iso_epoch(win.get("resetsAt"))
+                        if isinstance(used, (int, float)) and reset is not None and reset > now:
+                            if best is None or used > best[0]:
+                                best = (float(used), reset)
+                    if best is not None:
+                        quotas[pid] = best
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    if shutil.which("codexbar") and not quotas:
+        try:
+            proc = subprocess.run(
+                ["codexbar", "usage", "--json", "--no-credits"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                rows = json.loads(proc.stdout)
+                if isinstance(rows, list):
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        pid = str(row.get("provider") or "").lower()
+                        usage = row.get("usage") or {}
+                        if not pid or not isinstance(usage, dict):
+                            continue
+                        for win in usage.values():
+                            if not isinstance(win, dict):
+                                continue
+                            used = win.get("usedPercent")
+                            reset = parse_iso_epoch(win.get("resetsAt"))
+                            if isinstance(used, (int, float)) and reset is not None and reset > now:
+                                if pid not in quotas or used > quotas[pid][0]:
+                                    quotas[pid] = (float(used), reset)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return quotas
+
+
+def quota_limit_for_harness(
+    harness: str, quotas: dict[str, tuple[float, int]], now: float
+) -> tuple[bool, str | None]:
+    """Return (exhausted, reset_at_iso) for a harness from local quota telemetry."""
+    for provider in QUOTA_PROVIDER_MAP.get(harness, ()):
+        if provider in quotas:
+            used, reset_ts = quotas[provider]
+            if used >= 100.0 and reset_ts > now:
+                return True, utc_iso(reset_ts)
+    return False, None
+
+
+def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bool, bool]:
+    """Fold OSC 7501 status records into (state, harness, limit_in_record_text, all_done)."""
+    has_working = False
+    has_idle = False
+    has_non_done = False
+    harness: str | None = None
+    limit_text = False
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rec_harness = normalize_harness(rec.get("effective_app") or rec.get("app"))
+        if rec_harness and harness is None:
+            harness = rec_harness
+        raw_state = rec.get("state")
+        if raw_state == "working":
+            has_working = True
+            has_non_done = True
+        elif raw_state in ("idle", "blocked", "error"):
+            has_idle = True
+            has_non_done = True
+        elif raw_state == "done":
+            has_idle = True
+        # Inspect record text strictly in memory; never store or emit it.
+        for field in ("msg", "title"):
+            text = rec.get(field)
+            if isinstance(text, str) and LIMIT_RE.search(text):
+                limit_text = True
+
+    all_done = has_idle and not has_working and not has_non_done
+    if has_working:
+        return "working", harness, limit_text, False
+    if has_idle:
+        return "idle", harness, limit_text, all_done
+    return None, harness, limit_text, False
+
+
+def inspect_block(
+    rex_bin: str,
+    session_id: str,
+    block_id: str,
+    previous_entry: dict | None,
+    quotas: dict[str, tuple[float, int]],
+    now: float,
+    *,
+    include_all_sessions: bool = False,
+    allow_capture: bool = True,
+) -> tuple[str, str, str | None] | None:
+    """Inspect a single terminal block. Returns (harness, state, reset_at) or None."""
+    ps_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.program_status",
+        json.dumps({"block_id": block_id, "args": {}}),
+    )
+    proc_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.process",
+        json.dumps({"block_id": block_id, "args": {}}),
+    )
+    if ps_doc is None and proc_doc is None:
+        return None
+
+    ps_state: str | None = None
+    ps_harness: str | None = None
+    ps_limit = False
+    ps_all_done = False
+    records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+    if isinstance(records, list) and records:
+        ps_state, ps_harness, ps_limit, ps_all_done = fold_program_status(records)
+
+    proc_harness, is_bare_shell, has_last_exit = extract_process_harness(proc_doc)
+
+    harness = ps_harness or proc_harness
+    if harness is None:
+        if previous_entry and previous_entry.get("harness") in VALID_HARNESSES:
+            harness = previous_entry["harness"]
+        elif include_all_sessions:
+            harness = "unknown"
+        else:
+            return None
+
+    # Determine base state for this block.
+    if proc_harness is not None:
+        # Live harness process is definitely running (foreground/ancestors/child).
+        base_state = ps_state or "working"
+    elif is_bare_shell:
+        # Process returned to an interactive shell prompt with no live harness.
+        if previous_entry and previous_entry.get("state") != "exited":
+            base_state = "exited"
+        elif ps_all_done or has_last_exit:
+            base_state = "exited"
+        elif include_all_sessions:
+            base_state = "idle"
+        else:
+            return None
+    elif has_last_exit and ps_state != "working":
+        base_state = "exited"
+    elif ps_state is not None:
+        base_state = ps_state
+    elif proc_doc is None:
+        # Process RPC timed out and no program_status records exist; stay indeterminate.
+        return None
+    elif previous_entry and previous_entry.get("state") != "exited":
+        base_state = "exited"
+    elif include_all_sessions:
+        base_state = "idle"
+    else:
+        return None
+
+    if base_state == "exited":
+        return harness, "exited", None
+
+    quota_exhausted, reset_at = quota_limit_for_harness(harness, quotas, now)
+    if quota_exhausted or ps_limit:
+        return harness, "limit_hit", reset_at
+
+    if allow_capture and base_state != "working":
+        tail = capture_tail_in_memory(rex_bin, session_id, block_id)
+        if tail and LIMIT_RE.search(tail):
+            return harness, "limit_hit", reset_at
+
+    return harness, base_state, None
+
+
+STATE_PRIORITY = {"working": 3, "limit_hit": 2, "idle": 1, "exited": 0}
+
+
+def inspect_session(
+    rex_bin: str,
+    session_id: str,
+    previous_entry: dict | None,
+    quotas: dict[str, tuple[float, int]],
+    now: float,
+    *,
+    include_all_sessions: bool = False,
+    allow_capture: bool = True,
+) -> tuple[str, str, str | None] | None:
+    """Inspect one active Rex session. Returns (harness, observed_state, reset_at) or None."""
+    blocks_doc = run_rex_json(rex_bin, "block", "ls", "-s", session_id, "--json")
+    if not blocks_doc:
+        return None
+    blocks = blocks_doc.get("blocks")
+    if not isinstance(blocks, list) or not blocks:
+        if previous_entry:
+            return previous_entry.get("harness", "unknown"), "exited", None
+        return None
+
+    term_blocks = [
+        b
+        for b in blocks
+        if isinstance(b, dict)
+        and isinstance(b.get("block_id"), str)
+        and b.get("creator_name", "com.superlogical.terminal") == "com.superlogical.terminal"
+    ]
+    if not term_blocks:
+        if previous_entry:
+            return previous_entry.get("harness", "unknown"), "exited", None
+        return None
+
+    results: list[tuple[str, str, str | None]] = []
+    for blk in term_blocks:
+        res = inspect_block(
+            rex_bin,
+            session_id,
+            blk["block_id"],
+            previous_entry,
+            quotas,
+            now,
+            include_all_sessions=include_all_sessions,
+            allow_capture=allow_capture,
+        )
+        if res is not None:
+            results.append(res)
+
+    if not results:
+        return None
+
+    return max(results, key=lambda r: STATE_PRIORITY.get(r[1], -1))
+
+
+def session_matches_watch(session_id: str, watch: list[str]) -> bool:
+    """Return True if watch is empty or session_id matches an exact ID or suffix."""
+    if not watch:
+        return True
+    for pat in watch:
+        if session_id == pat or session_id.endswith(pat):
+            return True
+    return False
+
+
+def evaluate_once(
+    rex_bin: str,
+    state: dict,
+    host: str,
+    now: float,
+    *,
+    heartbeat_interval: int = DEFAULT_HEARTBEAT_INTERVAL,
+    watch_sessions: list[str] | None = None,
+    include_all_sessions: bool = False,
+    allow_capture: bool = True,
+) -> list[dict]:
+    """Compare live Rex sessions to stored state and return new validated Pigeon events."""
+    ls_doc = run_rex_json(rex_bin, "ls", "--json")
+    if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
+        return []
+
+    watch = watch_sessions or []
+    now_iso = utc_iso(now)
+    tracked: dict = state.setdefault("sessions", {})
+    sessions_list = ls_doc["sessions"]
+    if not sessions_list and not tracked:
+        quotas: dict[str, tuple[float, int]] = {}
+    elif os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
+        quotas = {}
+    else:
+        quotas = collect_quotas(now)
+
+    active_ids: set[str] = set()
+    events: list[dict] = []
+
+    for row in sessions_list:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("session_id")
+        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+            continue
+        if not session_matches_watch(sid, watch):
+            continue
+        active_ids.add(sid)
+        prev = tracked.get(sid)
+        inspected = inspect_session(
+            rex_bin,
+            sid,
+            prev,
+            quotas,
+            now,
+            include_all_sessions=include_all_sessions,
+            allow_capture=allow_capture,
+        )
+        if inspected is None:
+            continue
+        harness, observed_state, reset_at = inspected
+        prev_state = prev.get("state") if isinstance(prev, dict) else None
+
+        if prev_state == "limit_hit" and observed_state in ("working", "idle"):
+            event = validate_event_payload(
+                {
+                    "kind": "rex.session.limit_reset",
+                    "host": host,
+                    "session_id": sid,
+                    "harness": harness,
+                    "state": "limit_reset",
+                    "previous_state": "limit_hit",
+                    "observed_at": now_iso,
+                    "state_changed_at": now_iso,
+                }
+            )
+            events.append(event)
+            tracked[sid] = {
+                "harness": harness,
+                "state": observed_state,
+                "state_changed_at": now_iso,
+                "observed_at": now_iso,
+            }
+            continue
+
+        if prev_state != observed_state:
+            event_data: dict = {
+                "kind": f"rex.session.{observed_state}",
+                "host": host,
+                "session_id": sid,
+                "harness": harness,
+                "state": observed_state,
+                "observed_at": now_iso,
+                "state_changed_at": now_iso,
+            }
+            if prev_state in VALID_STATES:
+                event_data["previous_state"] = prev_state
+            if reset_at:
+                event_data["reset_at"] = reset_at
+            events.append(validate_event_payload(event_data))
+            entry = {
+                "harness": harness,
+                "state": observed_state,
+                "state_changed_at": now_iso,
+                "observed_at": now_iso,
+            }
+            if reset_at:
+                entry["reset_at"] = reset_at
+            tracked[sid] = entry
+        else:
+            prev["harness"] = harness
+            prev["observed_at"] = now_iso
+            if reset_at:
+                prev["reset_at"] = reset_at
+            else:
+                prev.pop("reset_at", None)
+
+    # Detect tracked sessions that disappeared from rex ls.
+    for sid in sorted(list(tracked.keys())):
+        if sid in active_ids:
+            continue
+        prev = tracked.pop(sid)
+        prev_state = prev.get("state")
+        if prev_state != "exited":
+            event_data = {
+                "kind": "rex.session.exited",
+                "host": host,
+                "session_id": sid,
+                "harness": prev.get("harness", "unknown"),
+                "state": "exited",
+                "observed_at": now_iso,
+                "state_changed_at": now_iso,
+            }
+            if prev_state in VALID_STATES:
+                event_data["previous_state"] = prev_state
+            events.append(validate_event_payload(event_data))
+
+    # Remove exited sessions that are still open in Rex after emitting exited once.
+    for sid in [k for k, v in tracked.items() if v.get("state") == "exited"]:
+        del tracked[sid]
+
+    last_hb = state.get("last_heartbeat_at", 0)
+    if not isinstance(last_hb, (int, float)) or (now - last_hb) >= heartbeat_interval:
+        hb_sessions = []
+        for sid in sorted(tracked.keys()):
+            entry = tracked[sid]
+            item: dict = {
+                "session_id": sid,
+                "harness": entry.get("harness", "unknown"),
+                "state": entry.get("state", "idle"),
+                "state_changed_at": entry.get("state_changed_at", now_iso),
+                "observed_at": entry.get("observed_at", now_iso),
+            }
+            if isinstance(entry.get("reset_at"), str):
+                item["reset_at"] = entry["reset_at"]
+            hb_sessions.append(item)
+        hb_event = validate_event_payload(
+            {
+                "kind": "rex.session.heartbeat",
+                "host": host,
+                "observed_at": now_iso,
+                "sessions": hb_sessions,
+            }
+        )
+        events.append(hb_event)
+        state["last_heartbeat_at"] = int(now)
+
+    return events
+
+
+def post_signed_event(source_url: str, secret: str, event: dict) -> str:
+    """Sign and POST one validated event to Pigeon. Returns 'delivered' | 'drop' | 'retry'."""
+    body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = hmac.new(secret.strip().encode("utf-8"), body, "sha256").hexdigest()
+    req = Request(
+        source_url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Pigeon-Signature": f"sha256={sig}",
+            "User-Agent": "rex-status/1.0",
+        },
+    )
+    try:
+        with urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+            if resp.status in (200, 202):
+                return "delivered"
+            return "retry"
+    except HTTPError as err:
+        err.close()
+        if err.code in (400, 404, 413, 422):
+            # 404 happens until the chief of staff registers the handler slug.
+            print(
+                f"rex-pigeon-status: dropping {event['kind']} (HTTP {err.code})",
+                file=sys.stderr,
+            )
+            return "drop"
+        print(
+            f"rex-pigeon-status: transient HTTP {err.code} for {event['kind']}",
+            file=sys.stderr,
+        )
+        return "retry"
+    except (URLError, http.client.HTTPException, OSError) as err:
+        print(
+            f"rex-pigeon-status: network error for {event['kind']}: {type(err).__name__}",
+            file=sys.stderr,
+        )
+        return "retry"
+
+
+def load_config(config_path: Path) -> dict:
+    """Load optional JSON config if present."""
+    if not config_path.is_file():
+        return {}
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_secret(secret_path: Path) -> str | None:
+    """Load the Pigeon signing secret, enforcing private regular-file permissions."""
+    if not secret_path.exists():
+        return None
+    if not secret_path.is_file():
+        raise ValueError(f"Signing secret path is not a regular file: {secret_path}")
+    if secret_path.stat().st_mode & 0o077:
+        raise PermissionError(
+            f"Refusing insecure secret file permissions on {secret_path}; expected 0600"
+        )
+    secret = secret_path.read_text(encoding="utf-8").strip()
+    if not secret:
+        raise ValueError(f"Empty signing secret in {secret_path}")
+    return secret
+
+
+def save_state(state_path: Path, state: dict) -> None:
+    """Atomically persist metadata-only state."""
+    staging = state_path.with_suffix(".new")
+    staging.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(staging, 0o600)
+    staging.replace(state_path)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="rex-pigeon-status",
+        description="Report content-free Rex session state transitions and heartbeats to Pigeon.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--config", help="Path to pigeon.json config file")
+    parser.add_argument("--source-url", help="Pigeon source ingress URL")
+    parser.add_argument("--secret-file", help="Path to Pigeon HMAC signing secret file")
+    parser.add_argument("--state-dir", help="State directory for pigeon-state.json")
+    parser.add_argument("--host", help="Host identifier reported in payloads")
+    parser.add_argument("--heartbeat-interval", type=int, help="Heartbeat interval in seconds")
+    parser.add_argument("--watch", action="append", help="Session ID or suffix to watch")
+    parser.add_argument("--all-sessions", action="store_true", help="Include non-harness sessions")
+    parser.add_argument("--no-capture", action="store_true", help="Disable in-memory capture limit check")
+    parser.add_argument("--rex-bin", help="Rex CLI executable path")
+    parser.add_argument("--dry-run", action="store_true", help="Print validated JSON events without posting")
+    parser.add_argument("--require-secret", action="store_true", help="Exit nonzero if secret file is missing")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    os.umask(0o077)
+    args = parse_args(argv)
+
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    xdg_state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+
+    config_path = Path(args.config or xdg_config / "rex-status" / "pigeon.json").expanduser()
+    cfg = load_config(config_path)
+
+    source_url = (
+        args.source_url
+        or os.environ.get("REX_PIGEON_SOURCE_URL")
+        or cfg.get("source_url")
+        or DEFAULT_SOURCE_URL
+    )
+    parsed_url = urlsplit(str(source_url))
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        print("rex-pigeon-status: invalid source URL", file=sys.stderr)
+        return 2
+
+    secret_path = Path(
+        args.secret_file
+        or os.environ.get("REX_PIGEON_SECRET_FILE")
+        or cfg.get("secret_file")
+        or xdg_config / "rex-status" / "signing-secret"
+    ).expanduser()
+    state_dir = Path(
+        args.state_dir
+        or os.environ.get("REX_PIGEON_STATE_DIR")
+        or cfg.get("state_dir")
+        or xdg_state / "rex-status"
+    ).expanduser()
+    host = sanitize_host(
+        args.host or os.environ.get("REX_PIGEON_HOST") or cfg.get("host")
+    )
+    heartbeat_interval = (
+        args.heartbeat_interval
+        if args.heartbeat_interval is not None
+        else int(cfg.get("heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL))
+    )
+    raw_watch = args.watch if args.watch is not None else cfg.get("watch_sessions")
+    if isinstance(raw_watch, list):
+        watch = [str(item) for item in raw_watch if isinstance(item, str) and item]
+    elif isinstance(raw_watch, str) and raw_watch:
+        watch = [raw_watch]
+    else:
+        watch = []
+
+    include_all = bool(args.all_sessions or cfg.get("include_all_sessions", False))
+    allow_capture = not args.no_capture and not bool(cfg.get("no_capture", False))
+    rex_bin = (
+        args.rex_bin
+        or os.environ.get("REX_PIGEON_REX_BIN")
+        or cfg.get("rex_bin")
+        or shutil.which("rex")
+        or "rex"
+    )
+
+    secret: str | None = None
+    if not args.dry_run:
+        try:
+            secret = load_secret(secret_path)
+        except (PermissionError, ValueError, UnicodeDecodeError) as err:
+            print(f"rex-pigeon-status: {type(err).__name__}", file=sys.stderr)
+            return 1
+        if secret is None:
+            print("rex-pigeon-status: waiting for Pigeon signing secret", file=sys.stderr)
+            return 1 if args.require_secret else 0
+
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = state_dir / "pigeon-status.lock"
+    state_path = state_dir / "pigeon-state.json"
+
+    with lock_path.open("w", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+
+        loaded = None
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = None
+        state = loaded if isinstance(loaded, dict) else {}
+        if not isinstance(state.get("sessions"), dict):
+            state["sessions"] = {}
+        if not isinstance(state.get("pending"), list):
+            state["pending"] = []
+        if not isinstance(state.get("last_heartbeat_at"), (int, float)):
+            state["last_heartbeat_at"] = 0
+
+        now = time.time()
+        new_events = evaluate_once(
+            str(rex_bin),
+            state,
+            host,
+            now,
+            heartbeat_interval=heartbeat_interval,
+            watch_sessions=watch,
+            include_all_sessions=include_all,
+            allow_capture=allow_capture,
+        )
+
+        if args.dry_run:
+            for ev in new_events:
+                print(json.dumps(ev, separators=(",", ":"), sort_keys=True))
+            return 0
+
+        pending: list[dict] = state["pending"]
+        pending.extend(new_events)
+        if len(pending) > MAX_PENDING_EVENTS:
+            del pending[: len(pending) - MAX_PENDING_EVENTS]
+        save_state(state_path, state)
+
+        assert secret is not None
+        delivery_ok = True
+        for ev in list(pending):
+            try:
+                validate_event_payload(ev)
+            except ValueError as err:
+                print(f"rex-pigeon-status: schema rejection: {err}", file=sys.stderr)
+                pending.remove(ev)
+                save_state(state_path, state)
+                continue
+            outcome = post_signed_event(str(source_url), secret, ev)
+            if outcome in ("delivered", "drop"):
+                pending.remove(ev)
+                save_state(state_path, state)
+            else:
+                delivery_ok = False
+                break
+
+        return 0 if delivery_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

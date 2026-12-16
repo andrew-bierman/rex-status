@@ -253,6 +253,10 @@ Success prints one JSON object with `id`, `harness`, `status`, `runner_online`,
 Exit codes are 0 for success, 1 for a missing conversation, 2 for invalid
 arguments, and 3 for an unavailable or incompatible server. Errors use stderr.
 
+## Pigeon session status
+
+`bin/rex-pigeon-status` inspects local Rex sessions and posts content-free HMAC-SHA256-signed status transitions (`rex.session.working`, `rex.session.idle`, `rex.session.limit_hit`, `rex.session.limit_reset`, `rex.session.exited`) and periodic heartbeats (`rex.session.heartbeat`) to a Pigeon webhook source. Payloads are strictly schema-allowlisted to `host`, `session_id`, `harness`, `state`, and UTC timestamps (`observed_at`, `state_changed_at`, optional `previous_state`/`reset_at`), and never transmit screen text, session labels, titles, repo names, or PR metadata.
+
 ## Tests
 
 Only needed to work on rex-status. `mise install` fetches the full test toolchain (terraform, cmake, pnpm, fish, a static zsh, pytest, jq, bellwether), which is large. bun is not pinned: only `tests/capture-fixtures.sh` needs it, and the committed fixtures cover the normal test run.
