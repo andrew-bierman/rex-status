@@ -12,7 +12,7 @@ Nothing is reimplemented here. bellwether does the PTY, the OSC 7501 encoding, e
 
 ### Requirements
 
-- Rex `0.1.0-preview.25` (API revision 24) or later (verified on Rex 1.0.1, API revision 31) with OSC 7501 support.
+- Rex `1.0.1+` (API revision `>= 31`) with OSC 7501 support.
 - [Amber](https://github.com/rawnly/amber) CLI requires Rex API revision >= 18.
 - [mise](https://mise.jdx.dev) (or `brew` / `cargo`) for [bellwether](https://github.com/bscott/bellwether), plus `bash`, `zsh`, or `fish`.
 
