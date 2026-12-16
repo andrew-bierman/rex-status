@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Emit content-free Rex session status transitions and heartbeats to Pigeon."""
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import hmac
+import http.client
 import json
 import os
 import re
@@ -15,6 +18,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 DEFAULT_SOURCE_URL = (
@@ -24,6 +28,7 @@ DEFAULT_SOURCE_URL = (
 DEFAULT_HEARTBEAT_INTERVAL = 900
 MAX_PENDING_EVENTS = 200
 MAX_CAPTURE_BYTES = 4096
+MAX_CAPTURE_TAIL_LINES = 15
 REX_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 10
 
@@ -50,7 +55,7 @@ HARNESS_ALIASES = {
     "antigravity": "agy",
     "pi": "pi",
 }
-SHELL_NAMES = frozenset({"sh", "bash", "zsh", "fish", "dash", "login", "tmux"})
+INTERACTIVE_SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash"})
 QUOTA_PROVIDER_MAP = {
     "claude-code": ("claude",),
     "codex": ("codex",),
@@ -78,6 +83,9 @@ HEARTBEAT_SESSION_KEYS = frozenset(
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+ISO_EPOCH_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$"
+)
 
 LIMIT_RE = re.compile(
     r"(?:you['’]ve\s+hit\s+your\s+limit"
@@ -95,6 +103,24 @@ LIMIT_RE = re.compile(
 def utc_iso(ts: float) -> str:
     """Format an epoch timestamp as canonical UTC RFC3339 seconds."""
     return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_epoch(raw: object) -> int | None:
+    """Parse an ISO-8601 timestamp (including nanoseconds / Z) on Python 3.9+."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return int(raw)
+    if not isinstance(raw, str):
+        return None
+    m = ISO_EPOCH_RE.fullmatch(raw.strip())
+    if not m:
+        return None
+    base, tz = m.groups()
+    if tz == "Z" or tz is None:
+        tz = "+00:00"
+    try:
+        return int(datetime.fromisoformat(f"{base}{tz}").timestamp())
+    except ValueError:
+        return None
 
 
 def _validate_session_id(value: object) -> str:
@@ -170,11 +196,54 @@ def validate_event_payload(event: object) -> dict:
 
 
 def normalize_harness(raw: object) -> str | None:
-    """Map an app or executable name to an allowlisted AI harness name."""
+    """Map an app, script, argv0, or executable name to an allowlisted AI harness."""
     if not isinstance(raw, str) or not raw.strip():
         return None
-    name = os.path.basename(raw.strip()).lower()
+    token = raw.strip().split()[0]
+    name = os.path.basename(token).lower()
     return HARNESS_ALIASES.get(name)
+
+
+def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bool]:
+    """Inspect foreground, ancestors, and child for a harness and bare-shell idle state.
+
+    Returns (harness, is_bare_shell_prompt, has_last_exit).
+    """
+    if not isinstance(proc_doc, dict):
+        return None, False, False
+
+    entries: list[dict] = []
+    fg = proc_doc.get("foreground")
+    if isinstance(fg, dict):
+        entries.append(fg)
+    ancestors = proc_doc.get("ancestors")
+    if isinstance(ancestors, list):
+        entries.extend(a for a in ancestors if isinstance(a, dict))
+    child = proc_doc.get("child")
+    if isinstance(child, dict):
+        entries.append(child)
+
+    found_harness: str | None = None
+    for proc in entries:
+        for field in ("script", "argv0", "invoked_path", "name", "path"):
+            h = normalize_harness(proc.get(field))
+            if h:
+                found_harness = h
+                break
+        if found_harness:
+            break
+
+    fg_name = os.path.basename(str((fg or {}).get("name") or "")).lower()
+    fg_pid = (fg or {}).get("pid")
+    ch_pid = (child or {}).get("pid") if isinstance(child, dict) else None
+    is_bare_shell = (
+        found_harness is None
+        and fg_name in INTERACTIVE_SHELLS
+        and fg_pid is not None
+        and fg_pid == ch_pid
+    )
+    has_last_exit = proc_doc.get("last_exit") is not None
+    return found_harness, is_bare_shell, has_last_exit
 
 
 def sanitize_host(raw: str | None) -> str:
@@ -217,13 +286,15 @@ def run_rex_json(rex_bin: str, *args: str) -> dict | None:
 
 
 def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
-    """Read bounded terminal tail strictly in memory for local pattern matching."""
+    """Read bounded recent terminal lines strictly in memory for local pattern matching."""
     out = run_rex(
         rex_bin, "block", "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"
     )
     if not out:
         return ""
-    return out[-MAX_CAPTURE_BYTES:]
+    tail = out[-MAX_CAPTURE_BYTES:]
+    lines = tail.splitlines()[-MAX_CAPTURE_TAIL_LINES:]
+    return "\n".join(lines)
 
 
 def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
@@ -252,8 +323,8 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
                         if not isinstance(win, dict):
                             continue
                         used = win.get("usedPercentage")
-                        reset = win.get("resetsAt")
-                        if isinstance(used, (int, float)) and isinstance(reset, int) and reset > now:
+                        reset = parse_iso_epoch(win.get("resetsAt"))
+                        if isinstance(used, (int, float)) and reset is not None and reset > now:
                             if best is None or used > best[0]:
                                 best = (float(used), reset)
                     if best is not None:
@@ -283,22 +354,10 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
                             if not isinstance(win, dict):
                                 continue
                             used = win.get("usedPercent")
-                            raw_reset = win.get("resetsAt")
-                            if not isinstance(used, (int, float)) or not raw_reset:
-                                continue
-                            try:
-                                if isinstance(raw_reset, str):
-                                    reset = int(
-                                        datetime.fromisoformat(
-                                            raw_reset.replace("Z", "+00:00")
-                                        ).timestamp()
-                                    )
-                                else:
-                                    reset = int(raw_reset)
-                            except (ValueError, TypeError):
-                                continue
-                            if reset > now and (pid not in quotas or used > quotas[pid][0]):
-                                quotas[pid] = (float(used), reset)
+                            reset = parse_iso_epoch(win.get("resetsAt"))
+                            if isinstance(used, (int, float)) and reset is not None and reset > now:
+                                if pid not in quotas or used > quotas[pid][0]:
+                                    quotas[pid] = (float(used), reset)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
     return quotas
@@ -316,10 +375,11 @@ def quota_limit_for_harness(
     return False, None
 
 
-def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bool]:
-    """Fold OSC 7501 status records into (state, harness, limit_in_record_text)."""
+def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bool, bool]:
+    """Fold OSC 7501 status records into (state, harness, limit_in_record_text, all_done)."""
     has_working = False
     has_idle = False
+    has_non_done = False
     harness: str | None = None
     limit_text = False
 
@@ -332,7 +392,11 @@ def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bo
         raw_state = rec.get("state")
         if raw_state == "working":
             has_working = True
-        elif raw_state in ("idle", "done", "blocked", "error"):
+            has_non_done = True
+        elif raw_state in ("idle", "blocked", "error"):
+            has_idle = True
+            has_non_done = True
+        elif raw_state == "done":
             has_idle = True
         # Inspect record text strictly in memory; never store or emit it.
         for field in ("msg", "title"):
@@ -340,11 +404,110 @@ def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bo
             if isinstance(text, str) and LIMIT_RE.search(text):
                 limit_text = True
 
+    all_done = has_idle and not has_working and not has_non_done
     if has_working:
-        return "working", harness, limit_text
+        return "working", harness, limit_text, False
     if has_idle:
-        return "idle", harness, limit_text
-    return None, harness, limit_text
+        return "idle", harness, limit_text, all_done
+    return None, harness, limit_text, False
+
+
+def inspect_block(
+    rex_bin: str,
+    session_id: str,
+    block_id: str,
+    previous_entry: dict | None,
+    quotas: dict[str, tuple[float, int]],
+    now: float,
+    *,
+    include_all_sessions: bool = False,
+    allow_capture: bool = True,
+) -> tuple[str, str, str | None] | None:
+    """Inspect a single terminal block. Returns (harness, state, reset_at) or None."""
+    ps_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.program_status",
+        json.dumps({"block_id": block_id, "args": {}}),
+    )
+    proc_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.process",
+        json.dumps({"block_id": block_id, "args": {}}),
+    )
+    if ps_doc is None and proc_doc is None:
+        return None
+
+    ps_state: str | None = None
+    ps_harness: str | None = None
+    ps_limit = False
+    ps_all_done = False
+    records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+    if isinstance(records, list) and records:
+        ps_state, ps_harness, ps_limit, ps_all_done = fold_program_status(records)
+
+    proc_harness, is_bare_shell, has_last_exit = extract_process_harness(proc_doc)
+
+    harness = ps_harness or proc_harness
+    if harness is None:
+        if previous_entry and previous_entry.get("harness") in VALID_HARNESSES:
+            harness = previous_entry["harness"]
+        elif include_all_sessions:
+            harness = "unknown"
+        else:
+            return None
+
+    # Determine base state for this block.
+    if proc_harness is not None:
+        # Live harness process is definitely running (foreground/ancestors/child).
+        base_state = ps_state or "working"
+    elif is_bare_shell:
+        # Process returned to an interactive shell prompt with no live harness.
+        if previous_entry and previous_entry.get("state") != "exited":
+            base_state = "exited"
+        elif ps_all_done or has_last_exit:
+            base_state = "exited"
+        elif include_all_sessions:
+            base_state = "idle"
+        else:
+            return None
+    elif has_last_exit and ps_state != "working":
+        base_state = "exited"
+    elif ps_state is not None:
+        base_state = ps_state
+    elif proc_doc is None:
+        # Process RPC timed out and no program_status records exist; stay indeterminate.
+        return None
+    elif previous_entry and previous_entry.get("state") != "exited":
+        base_state = "exited"
+    elif include_all_sessions:
+        base_state = "idle"
+    else:
+        return None
+
+    if base_state == "exited":
+        return harness, "exited", None
+
+    quota_exhausted, reset_at = quota_limit_for_harness(harness, quotas, now)
+    if quota_exhausted or ps_limit:
+        return harness, "limit_hit", reset_at
+
+    if allow_capture and base_state != "working":
+        tail = capture_tail_in_memory(rex_bin, session_id, block_id)
+        if tail and LIMIT_RE.search(tail):
+            return harness, "limit_hit", reset_at
+
+    return harness, base_state, None
+
+
+STATE_PRIORITY = {"working": 3, "limit_hit": 2, "idle": 1, "exited": 0}
 
 
 def inspect_session(
@@ -357,7 +520,7 @@ def inspect_session(
     include_all_sessions: bool = False,
     allow_capture: bool = True,
 ) -> tuple[str, str, str | None] | None:
-    """Inspect one active Rex session. Returns (harness, observed_state, reset_at) or None to ignore."""
+    """Inspect one active Rex session. Returns (harness, observed_state, reset_at) or None."""
     blocks_doc = run_rex_json(rex_bin, "block", "ls", "-s", session_id, "--json")
     if not blocks_doc:
         return None
@@ -379,110 +542,25 @@ def inspect_session(
             return previous_entry.get("harness", "unknown"), "exited", None
         return None
 
-    detected_harness: str | None = None
-    saw_working = False
-    saw_idle = False
-    saw_limit_banner = False
-    saw_live_harness_proc = False
-    saw_exit = False
-    candidate_capture_blocks: list[str] = []
-
+    results: list[tuple[str, str, str | None]] = []
     for blk in term_blocks:
-        bid = blk["block_id"]
-        ps_doc = run_rex_json(
+        res = inspect_block(
             rex_bin,
-            "api",
-            "call",
-            "-s",
             session_id,
-            "com.superlogical.terminal.program_status",
-            json.dumps({"block_id": bid, "args": {}}),
+            blk["block_id"],
+            previous_entry,
+            quotas,
+            now,
+            include_all_sessions=include_all_sessions,
+            allow_capture=allow_capture,
         )
-        records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
-        if isinstance(records, list) and records:
-            folded_state, rec_harness, rec_limit = fold_program_status(records)
-            if rec_harness and detected_harness is None:
-                detected_harness = rec_harness
-            if folded_state == "working":
-                saw_working = True
-            elif folded_state == "idle":
-                saw_idle = True
-            if rec_limit:
-                saw_limit_banner = True
+        if res is not None:
+            results.append(res)
 
-        proc_doc = run_rex_json(
-            rex_bin,
-            "api",
-            "call",
-            "-s",
-            session_id,
-            "com.superlogical.terminal.process",
-            json.dumps({"block_id": bid, "args": {}}),
-        )
-        fg_name = ""
-        child_name = ""
-        last_exit = None
-        if isinstance(proc_doc, dict):
-            fg = proc_doc.get("foreground") or {}
-            ch = proc_doc.get("child") or {}
-            fg_name = str(fg.get("name") or "")
-            child_name = str(ch.get("name") or "")
-            last_exit = proc_doc.get("last_exit")
-        proc_harness = normalize_harness(fg_name) or normalize_harness(child_name)
-        if proc_harness:
-            saw_live_harness_proc = True
-            if detected_harness is None:
-                detected_harness = proc_harness
-        if last_exit is not None and not proc_harness:
-            saw_exit = True
-        if os.path.basename(fg_name).lower() in SHELL_NAMES and not proc_harness:
-            # Foreground returned to plain shell; only treat as exited if previously tracked.
-            pass
-        candidate_capture_blocks.append(bid)
-
-    if detected_harness is None:
-        if previous_entry and previous_entry.get("harness") in VALID_HARNESSES:
-            detected_harness = previous_entry["harness"]
-        elif include_all_sessions:
-            detected_harness = "unknown"
-        else:
-            return None
-
-    # Determine base state before usage-limit evaluation.
-    if saw_working:
-        base_state = "working"
-    elif saw_exit and not saw_live_harness_proc:
-        base_state = "exited"
-    elif saw_idle:
-        base_state = "idle"
-    elif saw_live_harness_proc:
-        base_state = "working"
-    elif previous_entry and previous_entry.get("state") != "exited":
-        # Tracked harness had no active records and no live harness process -> exited to shell.
-        base_state = "exited"
-    elif include_all_sessions:
-        base_state = "idle"
-    else:
+    if not results:
         return None
 
-    if base_state == "exited":
-        return detected_harness, "exited", None
-
-    # Check usage limit only when not actively exited.
-    quota_exhausted, reset_at = quota_limit_for_harness(detected_harness, quotas, now)
-    if quota_exhausted:
-        return detected_harness, "limit_hit", reset_at
-
-    if saw_limit_banner:
-        return detected_harness, "limit_hit", reset_at
-
-    if allow_capture and base_state != "working":
-        for bid in candidate_capture_blocks:
-            tail = capture_tail_in_memory(rex_bin, session_id, bid)
-            if tail and LIMIT_RE.search(tail):
-                return detected_harness, "limit_hit", reset_at
-
-    return detected_harness, base_state, None
+    return max(results, key=lambda r: STATE_PRIORITY.get(r[1], -1))
 
 
 def session_matches_watch(session_id: str, watch: list[str]) -> bool:
@@ -658,7 +736,6 @@ def evaluate_once(
 
 def post_signed_event(source_url: str, secret: str, event: dict) -> str:
     """Sign and POST one validated event to Pigeon. Returns 'delivered' | 'drop' | 'retry'."""
-    validate_event_payload(event)
     body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = hmac.new(secret.strip().encode("utf-8"), body, "sha256").hexdigest()
     req = Request(
@@ -690,7 +767,7 @@ def post_signed_event(source_url: str, secret: str, event: dict) -> str:
             file=sys.stderr,
         )
         return "retry"
-    except (URLError, OSError) as err:
+    except (URLError, http.client.HTTPException, OSError) as err:
         print(
             f"rex-pigeon-status: network error for {event['kind']}: {type(err).__name__}",
             file=sys.stderr,
@@ -710,9 +787,11 @@ def load_config(config_path: Path) -> dict:
 
 
 def load_secret(secret_path: Path) -> str | None:
-    """Load the Pigeon signing secret, enforcing private permissions."""
+    """Load the Pigeon signing secret, enforcing private regular-file permissions."""
     if not secret_path.exists():
         return None
+    if not secret_path.is_file():
+        raise ValueError(f"Signing secret path is not a regular file: {secret_path}")
     if secret_path.stat().st_mode & 0o077:
         raise PermissionError(
             f"Refusing insecure secret file permissions on {secret_path}; expected 0600"
@@ -768,6 +847,11 @@ def main(argv: list[str] | None = None) -> int:
         or cfg.get("source_url")
         or DEFAULT_SOURCE_URL
     )
+    parsed_url = urlsplit(str(source_url))
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        print("rex-pigeon-status: invalid source URL", file=sys.stderr)
+        return 2
+
     secret_path = Path(
         args.secret_file
         or os.environ.get("REX_PIGEON_SECRET_FILE")
@@ -788,12 +872,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.heartbeat_interval is not None
         else int(cfg.get("heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL))
     )
-    watch = args.watch if args.watch is not None else list(cfg.get("watch_sessions") or [])
+    raw_watch = args.watch if args.watch is not None else cfg.get("watch_sessions")
+    if isinstance(raw_watch, list):
+        watch = [str(item) for item in raw_watch if isinstance(item, str) and item]
+    elif isinstance(raw_watch, str) and raw_watch:
+        watch = [raw_watch]
+    else:
+        watch = []
+
     include_all = bool(args.all_sessions or cfg.get("include_all_sessions", False))
     allow_capture = not args.no_capture and not bool(cfg.get("no_capture", False))
     rex_bin = (
         args.rex_bin
         or os.environ.get("REX_PIGEON_REX_BIN")
+        or cfg.get("rex_bin")
         or shutil.which("rex")
         or "rex"
     )
@@ -802,8 +894,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run:
         try:
             secret = load_secret(secret_path)
-        except (PermissionError, ValueError) as err:
-            print(f"rex-pigeon-status: {err}", file=sys.stderr)
+        except (PermissionError, ValueError, UnicodeDecodeError) as err:
+            print(f"rex-pigeon-status: {type(err).__name__}", file=sys.stderr)
             return 1
         if secret is None:
             print("rex-pigeon-status: waiting for Pigeon signing secret", file=sys.stderr)
@@ -819,21 +911,23 @@ def main(argv: list[str] | None = None) -> int:
         except BlockingIOError:
             return 0
 
-        try:
-            state = (
-                json.loads(state_path.read_text(encoding="utf-8"))
-                if state_path.is_file()
-                else {"sessions": {}, "pending": [], "last_heartbeat_at": 0}
-            )
-        except (OSError, ValueError):
-            state = {"sessions": {}, "pending": [], "last_heartbeat_at": 0}
-
+        loaded = None
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = None
+        state = loaded if isinstance(loaded, dict) else {}
+        if not isinstance(state.get("sessions"), dict):
+            state["sessions"] = {}
         if not isinstance(state.get("pending"), list):
             state["pending"] = []
+        if not isinstance(state.get("last_heartbeat_at"), (int, float)):
+            state["last_heartbeat_at"] = 0
 
         now = time.time()
         new_events = evaluate_once(
-            rex_bin,
+            str(rex_bin),
             state,
             host,
             now,
@@ -858,12 +952,13 @@ def main(argv: list[str] | None = None) -> int:
         delivery_ok = True
         for ev in list(pending):
             try:
-                outcome = post_signed_event(source_url, secret, ev)
+                validate_event_payload(ev)
             except ValueError as err:
                 print(f"rex-pigeon-status: schema rejection: {err}", file=sys.stderr)
                 pending.remove(ev)
                 save_state(state_path, state)
                 continue
+            outcome = post_signed_event(str(source_url), secret, ev)
             if outcome in ("delivered", "drop"):
                 pending.remove(ev)
                 save_state(state_path, state)
