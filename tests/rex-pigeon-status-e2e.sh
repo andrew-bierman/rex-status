@@ -118,18 +118,20 @@ try:
     title_b64 = b64("Latus PR #2098")
     msg_work = b64("IgniteIQ working")
     msg_idle = b64("Waiting in AIMS")
-    script = (
-        f"printf '\\033]7501;state=working:app=claude-code:title={title_b64}:msg={msg_work}\\033\\\\'\n"
-        f"while [ ! -f '{work}/go-idle' ]; do sleep 0.05; done\n"
-        "printf 'IgniteIQ AIMS #2098 secret code\\n'\n"
-        f"printf '\\033]7501;state=idle:app=claude-code:title={title_b64}:msg={msg_idle}\\033\\\\'\n"
-        f"while [ ! -f '{work}/go-limit' ]; do sleep 0.05; done\n"
-        "printf \"You've hit your limit\\n\"\n"
-        f"while [ ! -f '{work}/go-exit' ]; do sleep 0.05; done\n"
+    py_driver = (
+        "import pathlib, sys, time\n"
+        f"work = pathlib.Path({json.dumps(str(work))})\n"
+        f"sys.stdout.write('\\033]7501;state=working:app=claude-code:title={title_b64}:msg={msg_work}\\033\\\\'); sys.stdout.flush()\n"
+        "while not (work / 'go-idle').exists(): time.sleep(0.05)\n"
+        "sys.stdout.write('IgniteIQ AIMS #2098 secret code\\n'); sys.stdout.flush()\n"
+        f"sys.stdout.write('\\033]7501;state=idle:app=claude-code:title={title_b64}:msg={msg_idle}\\033\\\\'); sys.stdout.flush()\n"
+        "while not (work / 'go-limit').exists(): time.sleep(0.05)\n"
+        "sys.stdout.write(\"You've hit your limit\\n\"); sys.stdout.flush()\n"
+        "while not (work / 'go-exit').exists(): time.sleep(0.05)\n"
     )
     created = json.loads(
         subprocess.check_output(
-            ["rex", "session", "new", "Latus Secret PR #2098", "--keep-open", "--json", "--", "sh", "-c", script],
+            ["rex", "session", "new", "Latus Secret PR #2098", "--keep-open", "--json", "--", sys.executable, "-c", py_driver],
             text=True,
         )
     )

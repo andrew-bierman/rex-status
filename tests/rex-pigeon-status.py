@@ -369,18 +369,26 @@ else:
         state_text = (self.state_dir / "pigeon-state.json").read_text(encoding="utf-8")
         self.assert_no_toxic_leaks(state_text)
 
-    def test_retry_on_503_and_permissions_and_missing_secret(self):
+    def test_retry_on_503_and_401_and_404_drop_and_permissions(self):
         self.write_fixture(ps_state="working")
-        self.server.next_status = [503]
+        self.server.next_status = [503, 401]
         res = self.run_emitter()
         self.assertEqual(res.returncode, 1)
-        # First event failed 503; retry on next tick delivers it and the queued heartbeat.
+        res_401 = self.run_emitter()
+        self.assertEqual(res_401.returncode, 1)
+        # Retry on next tick delivers original event and queued heartbeat.
         res2 = self.run_emitter()
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        self.assertEqual([d["status"] for d in self.server.deliveries], [503, 202, 202])
-        self.assertEqual(self.server.deliveries[0]["raw"], self.server.deliveries[1]["raw"])
+        self.assertEqual([d["status"] for d in self.server.deliveries], [503, 401, 202, 202])
+        self.assertEqual(self.server.deliveries[0]["raw"], self.server.deliveries[2]["raw"])
         accepted = [json.loads(d["raw"])["kind"] for d in self.server.deliveries if d["status"] == 202]
         self.assertEqual(accepted, ["rex.session.working", "rex.session.heartbeat"])
+
+        # 404 unregistered handler drops cleanly with exit 0.
+        self.write_fixture(ps_state="idle", capture_text="prompt > ")
+        self.server.next_status = [404]
+        res_404 = self.run_emitter()
+        self.assertEqual(res_404.returncode, 0, res_404.stderr)
 
         os.chmod(self.secret_file, 0o644)
         res_perm = self.run_emitter()
@@ -391,6 +399,121 @@ else:
         self.assertEqual(res_missing.returncode, 0)
         res_req = self.run_emitter("--require-secret")
         self.assertEqual(res_req.returncode, 1)
+
+    def test_interactive_shell_exit_script_ancestors_and_multiblock_resilience(self):
+        # Node/Bun harness detected via script + ancestors while child tool runs.
+        sid = "session:01a1dcc6-8b3e-7cf8-ba05-7b1a070d02b8"
+        b1 = "block:01a251fd-26a8-7ad5-bfb2-08c4840dc401"
+        b2 = "block:01a251fd-26a8-7ad5-bfb2-08c4840dc402"
+        self.fixture_file.write_text(
+            json.dumps(
+                {
+                    "sessions": [{"session_id": sid, "label": "IgniteIQ"}],
+                    "blocks": {
+                        sid: [
+                            {"block_id": b1, "creator_name": "com.superlogical.terminal"},
+                            {"block_id": b2, "creator_name": "com.superlogical.terminal"},
+                        ]
+                    },
+                    "com.superlogical.terminal.program_status": {
+                        b1: {"records": []},
+                        b2: {"records": [{"state": "idle", "app": "claude-code"}]},
+                    },
+                    "com.superlogical.terminal.process": {
+                        b1: {
+                            "foreground": {"pid": 300, "name": "pytest"},
+                            "ancestors": [{"pid": 200, "name": "node", "script": "/usr/local/bin/codex"}],
+                            "child": {"pid": 100, "name": "zsh"},
+                            "last_exit": None,
+                        },
+                        b2: {
+                            "foreground": {"pid": 400, "name": "login"},
+                            "child": {"pid": 400, "name": "login"},
+                            "last_exit": None,
+                        },
+                    },
+                    "capture": {b1: "", b2: ""},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        kinds = [json.loads(d["raw"])["kind"] for d in self.server.deliveries]
+        self.assertEqual(kinds, ["rex.session.working", "rex.session.heartbeat"])
+
+        # Block 1 exits back to bare zsh prompt while Block 2 stays idle -> session stays idle (not exited).
+        self.fixture_file.write_text(
+            json.dumps(
+                {
+                    "sessions": [{"session_id": sid, "label": "IgniteIQ"}],
+                    "blocks": {
+                        sid: [
+                            {"block_id": b1, "creator_name": "com.superlogical.terminal"},
+                            {"block_id": b2, "creator_name": "com.superlogical.terminal"},
+                        ]
+                    },
+                    "com.superlogical.terminal.program_status": {
+                        b1: {"records": [{"state": "done", "app": "codex"}]},
+                        b2: {"records": [{"state": "idle", "app": "claude-code"}]},
+                    },
+                    "com.superlogical.terminal.process": {
+                        b1: {
+                            "foreground": {"pid": 100, "name": "zsh"},
+                            "child": {"pid": 100, "name": "zsh"},
+                            "last_exit": None,
+                        },
+                        b2: {
+                            "foreground": {"pid": 400, "name": "login"},
+                            "child": {"pid": 400, "name": "login"},
+                            "last_exit": None,
+                        },
+                    },
+                    "capture": {b1: "", b2: ""},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(self.server.deliveries[-1]["raw"])["kind"], "rex.session.idle")
+
+        # Now Block 2 also exits back to bare zsh prompt with stale idle record -> emits exited.
+        self.fixture_file.write_text(
+            json.dumps(
+                {
+                    "sessions": [{"session_id": sid, "label": "IgniteIQ"}],
+                    "blocks": {
+                        sid: [
+                            {"block_id": b1, "creator_name": "com.superlogical.terminal"},
+                            {"block_id": b2, "creator_name": "com.superlogical.terminal"},
+                        ]
+                    },
+                    "com.superlogical.terminal.program_status": {
+                        b1: {"records": [{"state": "done", "app": "codex"}]},
+                        b2: {"records": [{"state": "idle", "app": "claude-code"}]},
+                    },
+                    "com.superlogical.terminal.process": {
+                        b1: {"foreground": {"pid": 100, "name": "zsh"}, "child": {"pid": 100, "name": "zsh"}, "last_exit": None},
+                        b2: {"foreground": {"pid": 500, "name": "zsh"}, "child": {"pid": 500, "name": "zsh"}, "last_exit": None},
+                    },
+                    "capture": {b1: "", b2: ""},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(self.server.deliveries[-1]["raw"])["kind"], "rex.session.exited")
+
+        # Corrupted non-dict state file recovers cleanly without crashing.
+        (self.state_dir / "pigeon-state.json").write_text("[]", encoding="utf-8")
+        self.write_fixture(ps_state="working")
+        res_corrupt = self.run_emitter()
+        self.assertEqual(res_corrupt.returncode, 0, res_corrupt.stderr)
+
+        # ISO timestamp parsing works for RFC3339Nano strings.
+        self.assertIsNotNone(MOD.parse_iso_epoch("2026-12-16T17:30:00.123456789Z"))
 
 
 if __name__ == "__main__":
