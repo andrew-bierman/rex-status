@@ -4,4 +4,5 @@ cd "$(dirname "$0")/.."
 export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
 mkdir -p "$TMPDIR"
 rex version
+bash tests/amber-compat.sh
 bash tests/golden.sh
