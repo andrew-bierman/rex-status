@@ -10,12 +10,45 @@ Nothing is reimplemented here. bellwether does the PTY, the OSC 7501 encoding, e
 
 ## Install
 
-Needs: [mise](https://mise.jdx.dev), bash, zsh or fish, and a Rex build that reads OSC 7501.
+### Requirements
+
+- Rex `0.1.0-preview.25` (API revision 24) or later (verified on Rex 1.0.1, API revision 31) with OSC 7501 support.
+- [Amber](https://github.com/rawnly/amber) CLI requires Rex API revision >= 18.
+- [mise](https://mise.jdx.dev) (or `brew` / `cargo`) for [bellwether](https://github.com/bscott/bellwether), plus `bash`, `zsh`, or `fish`.
+
+### With Amber (recommended)
+
+Add `rex-status` to `~/.config/rex/init.lua` (`main = "rex_status"` is required because the Lua module name differs from the repository name):
+
+```lua
+amber.setup({
+  plugins = {
+    {
+      "andrew-bierman/rex-status",
+      main = "rex_status",
+      version = "^0.1.0",
+      build = 'mkdir -p "$AMBER_PREFIX/bin" && install -m 755 bin/ci-wait bin/ci-wait-jobs bin/rex-omni "$AMBER_PREFIX/bin/"',
+    },
+  },
+})
+```
+
+Then reload Rex and install:
+
+```sh
+rex config reload
+amber install andrew-bierman/rex-status
+mise use -g "github:bscott/bellwether@0.1.2"
+```
+
+The `build` step installs `ci-wait`, `ci-wait-jobs`, and `rex-omni` into `$AMBER_PREFIX/bin`, and the `lua/rex_status` shim registers the `rex_status_info` action (which returns the shell `source` snippet for your Amber checkout).
+
+### Manual install (without Amber)
 
 ```sh
 mise use -g "github:bscott/bellwether@0.1.2"     # bellwether, on PATH in every directory
 git clone https://github.com/andrew-bierman/rex-status ~/.local/share/rex-status
-~/.local/share/rex-status/shell/install.sh       # prints setup commands; edits nothing
+~/.local/share/rex-status/shell/install.sh       # secondary helper; prints setup commands and edits nothing
 ```
 
 `install.sh` picks your shell from `$SHELL` and prints these setup steps.
