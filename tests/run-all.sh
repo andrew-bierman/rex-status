@@ -5,8 +5,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0
-for part in hygiene.sh shell.sh ci-wait.sh rex-omni.py rex-pigeon-status.py presets.sh golden.sh rex-pigeon-status-e2e.sh; do
-  if [[ "$part" == golden.sh || "$part" == rex-pigeon-status-e2e.sh ]] && [ "${REX_STATUS_SKIP_GOLDEN:-}" = 1 ]; then echo "== skipping $part"; continue; fi
+for part in hygiene.sh shell.sh ci-wait.sh rex-omni.py rex-pigeon-status.py presets.sh golden.sh rex-pigeon-status-e2e.sh amber-readme-e2e.sh; do
+  if [[ "$part" == golden.sh || "$part" == rex-pigeon-status-e2e.sh || "$part" == amber-readme-e2e.sh ]] && [ "${REX_STATUS_SKIP_GOLDEN:-}" = 1 ]; then echo "== skipping $part"; continue; fi
   echo "== $part"
   "$here/$part" || fail=1
 done
