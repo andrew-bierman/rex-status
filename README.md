@@ -309,7 +309,6 @@ Release checks run the fake GitHub and loopback HTTP suites on pull requests and
 - [rex-ledger](https://github.com/andrew-bierman/rex-ledger)
 - [rex-composer](https://github.com/andrew-bierman/rex-composer)
 - [rex-blocks](https://github.com/andrew-bierman/rex-blocks)
-- [rex-broadcast](https://github.com/andrew-bierman/rex-broadcast)
 - [rex-worktree-ops](https://github.com/andrew-bierman/rex-worktree-ops)
 - [rex-fleet](https://github.com/andrew-bierman/rex-fleet)
 - [rex-markdown](https://github.com/andrew-bierman/rex-markdown)
