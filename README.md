@@ -21,6 +21,8 @@ Nothing is reimplemented here. bellwether does the PTY, the OSC 7501 encoding, e
 Add `rex-status` to `~/.config/rex/init.lua` (`main = "rex_status"` is required because the Lua module name differs from the repository name):
 
 ```lua
+local amber = dofile(os.getenv("HOME") .. "/.local/share/rex/amber/amber.lua")
+
 amber.setup({
   plugins = {
     {
@@ -32,6 +34,8 @@ amber.setup({
   },
 })
 ```
+
+If you installed Amber with Homebrew, replace the `dofile` path with the path printed by `brew info amber-rex` (for example `/opt/homebrew/opt/amber-rex/libexec/amber.lua`). If your `init.lua` already loads `amber` earlier, omit the `local amber = ...` line.
 
 Then reload Rex and install:
 
