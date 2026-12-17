@@ -114,6 +114,7 @@ def b64(text: str) -> str:
 
 
 sid = None
+sid_agy = None
 try:
     title_b64 = b64("Latus PR #2098")
     msg_work = b64("IgniteIQ working")
@@ -161,9 +162,48 @@ try:
     subprocess.run(["rex", "session", "kill", sid], check=True)
     sid = None
     run_emitter(hb=3600)
+
+    # First-observation agy quota banner + non-spam steady-state poll.
+    agy_driver = (
+        "import pathlib, sys, time\n"
+        f"work = pathlib.Path({json.dumps(str(work))})\n"
+        "sys.stdout.write('IgniteIQ Latus PR #2098\\n'); sys.stdout.flush()\n"
+        "sys.stdout.write('⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 162h45m28s.\\n'); sys.stdout.flush()\n"
+        "sys.stdout.write('Error ID: fa97be9d-7bdc-43dc-93c8-d42fb7e8d7c1-121\\n'); sys.stdout.flush()\n"
+        f"sys.stdout.write('\\033]7501;state=idle:app=antigravity:title={title_b64}\\033\\\\'); sys.stdout.flush()\n"
+        "while not (work / 'go-agy-exit').exists(): time.sleep(0.05)\n"
+    )
+    created_agy = json.loads(
+        subprocess.check_output(
+            ["rex", "session", "new", "Latus Agy Quota #2098", "--keep-open", "--json", "--", sys.executable, "-c", agy_driver],
+            text=True,
+        )
+    )
+    sid_agy = created_agy["session_id"]
+    bid_agy = json.loads(
+        subprocess.check_output(["rex", "block", "ls", "-s", sid_agy, "--json"], text=True)
+    )["blocks"][0]["block_id"]
+    wait_status(sid_agy, bid_agy, "idle")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        cap = subprocess.check_output(["rex", "block", "capture", "-s", sid_agy, "-b", bid_agy], text=True)
+        if "Third-party quota reached" in cap:
+            break
+        time.sleep(0.05)
+    run_emitter(hb=3600)
+    # Repeat poll in steady limit_hit must emit nothing.
+    run_emitter(hb=3600)
+
+    (work / "go-agy-exit").touch()
+    subprocess.run(["rex", "wait", "--for=10s", bid_agy], check=False)
+    subprocess.run(["rex", "session", "kill", sid_agy], check=True)
+    sid_agy = None
+    run_emitter(hb=3600)
 finally:
     if sid:
         subprocess.run(["rex", "session", "kill", sid], check=False)
+    if sid_agy:
+        subprocess.run(["rex", "session", "kill", sid_agy], check=False)
     server.shutdown()
     server.server_close()
     thread.join()
@@ -175,11 +215,18 @@ assert kinds == [
     "rex.session.idle",
     "rex.session.limit_hit",
     "rex.session.exited",
+    "rex.session.limit_hit",
+    "rex.session.exited",
 ], f"Unexpected kinds: {kinds}"
+assert deliveries[5]["harness"] == "agy", f"Unexpected agy harness: {deliveries[5]}"
+assert "previous_state" not in deliveries[5], f"Unexpected previous_state on first obs: {deliveries[5]}"
+assert "reset_at" in deliveries[5], f"Missing reset_at on agy banner: {deliveries[5]}"
 
 wire_dump = json.dumps(deliveries)
-for toxic in ("Latus", "Secret", "2098", "IgniteIQ", "AIMS", "secret code"):
-    assert toxic not in wire_dump, f"Toxic leak detected: {toxic}"
+state_dump = (state_dir / "pigeon-state.json").read_text(encoding="utf-8")
+for toxic in ("Latus", "Secret", "2098", "IgniteIQ", "AIMS", "secret code", "Third-party", "Gemini", "fa97be9d"):
+    assert toxic not in wire_dump, f"Toxic leak detected in wire payload: {toxic}"
+    assert toxic not in state_dump, f"Toxic leak detected in state file: {toxic}"
 
 server_log.write_text(wire_dump)
 print(f"PASS rex-pigeon-status E2E against isolated Rex ({len(deliveries)} signed events verified)")
