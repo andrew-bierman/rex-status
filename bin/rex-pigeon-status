@@ -29,6 +29,7 @@ DEFAULT_HEARTBEAT_INTERVAL = 900
 MAX_PENDING_EVENTS = 200
 MAX_CAPTURE_BYTES = 4096
 MAX_CAPTURE_TAIL_LINES = 15
+MAX_RESET_IN_SECONDS = 365 * 86400
 REX_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 10
 
@@ -87,17 +88,72 @@ ISO_EPOCH_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$"
 )
 
+_WS = r"(?:[ \t]*\r?\n[ \t]*|[ \t]+)"
+_OPT_WS = r"[ \t]*(?:\r?\n[ \t]*)?"
+
 LIMIT_RE = re.compile(
-    r"(?:you['’]ve\s+hit\s+your\s+limit"
-    r"|hit\s+your\s+usage\s+limit"
-    r"|usage\s+limit\s+(?:reached|exceeded)"
-    r"|claude\s+(?:ai\s+)?usage\s+limit"
-    r"|rate\s+limit\s+(?:reached|exceeded)"
-    r"|quota\s+(?:exhausted|exceeded)"
-    r"|resource_exhausted"
-    r"|out\s+of\s+credits)",
+    r"(?:"
+    + r"\b(?:you['’]ve|you" + _WS + r"have)" + _WS + r"(?:hit|reached)" + _WS + r"your" + _WS
+    + r"(?:[\w-]+" + _WS + r")?(?:usage" + _WS + r"|rate" + _WS + r")?(?:limit|quota)\b"
+    + r"|\bhit" + _WS + r"your" + _WS + r"usage" + _WS + r"limit\b"
+    + r"|\b(?:you['’]ve|you" + _WS + r"have)" + _WS + r"exhausted" + _WS + r"your" + _WS
+    + r"(?:[\w-]+" + _WS + r")?(?:quota|capacity)\b"
+    + r"|\bexceeded" + _WS + r"your" + _WS + r"(?:current" + _WS + r")?quota\b"
+    + r"|\busage" + _WS + r"limit" + _WS + r"(?:reached|exceeded)\b"
+    + r"|\bclaude" + _WS + r"(?:ai" + _WS + r")?usage" + _WS + r"limit\b"
+    + r"|\brate" + _WS + r"limit" + _WS + r"(?:reached|exceeded)\b"
+    + r"|\bplease" + _WS + r"switch" + _WS + r"to" + _WS + r"gemini" + _WS + r"models\b"
+    + r"|(?<!disk )(?<!disk\t)(?<!disk\n)\bquota" + _WS + r"(?:reached|exhausted|exceeded)\b"
+    + r"|\bresource_exhausted\b"
+    + r"|\bout" + _WS + r"of" + _WS + r"(?:credits|extra" + _WS + r"usage)\b"
+    + r")",
     re.IGNORECASE,
 )
+
+RESETS_IN_RE = re.compile(
+    r"\bresets" + _WS + r"in" + _WS
+    + r"(?=\d+[ \t]*[dhms](?![A-Za-z]))"
+    + r"(?:(?P<days>\d+)[ \t]*d(?![A-Za-z])" + _OPT_WS + r")?"
+    + r"(?:(?P<hours>\d+)[ \t]*h(?![A-Za-z])" + _OPT_WS + r")?"
+    + r"(?:(?P<minutes>\d+)[ \t]*m(?![A-Za-z])" + _OPT_WS + r")?"
+    + r"(?:(?P<seconds>\d+)[ \t]*s(?![A-Za-z]))?",
+    re.IGNORECASE,
+)
+
+
+def parse_reset_in_seconds(text: str) -> int | None:
+    """Parse relative 'Resets in Xh Ym Zs' banner text into bounded positive seconds."""
+    matches = list(RESETS_IN_RE.finditer(text))
+    if not matches:
+        return None
+    m = matches[-1]
+    days = int(m.group("days") or 0)
+    hours = int(m.group("hours") or 0)
+    minutes = int(m.group("minutes") or 0)
+    seconds = int(m.group("seconds") or 0)
+    total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    if total <= 0 or total > MAX_RESET_IN_SECONDS:
+        return None
+    return total
+
+
+def resolve_banner_reset_at(
+    reset_in_s: int | None,
+    quota_reset_at: str | None,
+    previous_entry: dict | None,
+    now: float,
+) -> str | None:
+    """Resolve reset_at for a banner-detected limit_hit without drifting on steady polls."""
+    if quota_reset_at:
+        return quota_reset_at
+    if isinstance(previous_entry, dict) and previous_entry.get("state") == "limit_hit":
+        prev_reset = previous_entry.get("reset_at")
+        prev_epoch = parse_iso_epoch(prev_reset)
+        if prev_epoch is not None and prev_epoch > now:
+            return utc_iso(prev_epoch)
+    if reset_in_s is not None:
+        return utc_iso(now + reset_in_s)
+    return None
 
 
 def utc_iso(ts: float) -> str:
@@ -204,13 +260,13 @@ def normalize_harness(raw: object) -> str | None:
     return HARNESS_ALIASES.get(name)
 
 
-def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bool]:
+def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bool, bool]:
     """Inspect foreground, ancestors, and child for a harness and bare-shell idle state.
 
-    Returns (harness, is_bare_shell_prompt, has_last_exit).
+    Returns (harness, is_bare_shell_prompt, has_last_exit, fg_is_harness).
     """
     if not isinstance(proc_doc, dict):
-        return None, False, False
+        return None, False, False, False
 
     entries: list[dict] = []
     fg = proc_doc.get("foreground")
@@ -224,11 +280,14 @@ def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bo
         entries.append(child)
 
     found_harness: str | None = None
-    for proc in entries:
+    fg_is_harness = False
+    for idx, proc in enumerate(entries):
         for field in ("script", "argv0", "invoked_path", "name", "path"):
             h = normalize_harness(proc.get(field))
             if h:
                 found_harness = h
+                if idx == 0 and isinstance(fg, dict):
+                    fg_is_harness = True
                 break
         if found_harness:
             break
@@ -254,7 +313,7 @@ def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bo
         and (fg_pid == ch_pid or (ch_name in shell_chain and anc_all_shells))
     )
     has_last_exit = proc_doc.get("last_exit") is not None
-    return found_harness, is_bare_shell, has_last_exit
+    return found_harness, is_bare_shell, has_last_exit, fg_is_harness
 
 
 def sanitize_host(raw: str | None) -> str:
@@ -386,18 +445,23 @@ def quota_limit_for_harness(
     return False, None
 
 
-def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bool, bool]:
-    """Fold OSC 7501 status records into (state, harness, limit_in_record_text, all_done)."""
+def fold_program_status(
+    records: list[dict],
+) -> tuple[str | None, str | None, bool, bool, int | None]:
+    """Fold OSC 7501 status records into (state, harness, limit_in_record_text, all_done, reset_in_s)."""
     has_working = False
     has_idle = False
     has_non_done = False
     harness: str | None = None
     limit_text = False
+    reset_in_s: int | None = None
 
     for rec in records:
         if not isinstance(rec, dict):
             continue
-        rec_harness = normalize_harness(rec.get("effective_app") or rec.get("app"))
+        rec_harness = normalize_harness(rec.get("effective_app")) or normalize_harness(
+            rec.get("app")
+        )
         if rec_harness and harness is None:
             harness = rec_harness
         raw_state = rec.get("state")
@@ -410,17 +474,26 @@ def fold_program_status(records: list[dict]) -> tuple[str | None, str | None, bo
         elif raw_state == "done":
             has_idle = True
         # Inspect record text strictly in memory; never store or emit it.
-        for field in ("msg", "title"):
-            text = rec.get(field)
-            if isinstance(text, str) and LIMIT_RE.search(text):
+        if raw_state != "working":
+            rec_texts = [
+                text
+                for field in ("msg", "title")
+                if isinstance((text := rec.get(field)), str)
+            ]
+            if any(LIMIT_RE.search(text) for text in rec_texts):
                 limit_text = True
+                for text in rec_texts:
+                    parsed_reset = parse_reset_in_seconds(text)
+                    if parsed_reset is not None:
+                        reset_in_s = parsed_reset
+                        break
 
     all_done = has_idle and not has_working and not has_non_done
     if has_working:
-        return "working", harness, limit_text, False
+        return "working", harness, False, False, None
     if has_idle:
-        return "idle", harness, limit_text, all_done
-    return None, harness, limit_text, False
+        return "idle", harness, limit_text, all_done, reset_in_s
+    return None, harness, limit_text, False, reset_in_s
 
 
 def inspect_block(
@@ -460,11 +533,12 @@ def inspect_block(
     ps_harness: str | None = None
     ps_limit = False
     ps_all_done = False
+    ps_reset_in_s: int | None = None
     records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
     if isinstance(records, list) and records:
-        ps_state, ps_harness, ps_limit, ps_all_done = fold_program_status(records)
+        ps_state, ps_harness, ps_limit, ps_all_done, ps_reset_in_s = fold_program_status(records)
 
-    proc_harness, is_bare_shell, has_last_exit = extract_process_harness(proc_doc)
+    proc_harness, is_bare_shell, has_last_exit, fg_is_harness = extract_process_harness(proc_doc)
 
     harness = ps_harness or proc_harness
     if harness is None:
@@ -506,14 +580,26 @@ def inspect_block(
     if base_state == "exited":
         return harness, "exited", None
 
-    quota_exhausted, reset_at = quota_limit_for_harness(harness, quotas, now)
-    if quota_exhausted or ps_limit:
-        return harness, "limit_hit", reset_at
+    quota_exhausted, quota_reset_at = quota_limit_for_harness(harness, quotas, now)
+    if quota_exhausted:
+        return harness, "limit_hit", quota_reset_at
+    if ps_limit and ps_state != "working":
+        return (
+            harness,
+            "limit_hit",
+            resolve_banner_reset_at(ps_reset_in_s, quota_reset_at, previous_entry, now),
+        )
 
-    if allow_capture and base_state != "working":
+    if allow_capture and ps_state != "working" and (ps_state is not None or fg_is_harness):
         tail = capture_tail_in_memory(rex_bin, session_id, block_id)
         if tail and LIMIT_RE.search(tail):
-            return harness, "limit_hit", reset_at
+            return (
+                harness,
+                "limit_hit",
+                resolve_banner_reset_at(
+                    parse_reset_in_seconds(tail), quota_reset_at, previous_entry, now
+                ),
+            )
 
     return harness, base_state, None
 
@@ -571,7 +657,7 @@ def inspect_session(
     if not results:
         return None
 
-    return max(results, key=lambda r: STATE_PRIORITY.get(r[1], -1))
+    return max(results, key=lambda r: (STATE_PRIORITY.get(r[1], -1), 1 if r[2] else 0))
 
 
 def session_matches_watch(session_id: str, watch: list[str]) -> bool:
