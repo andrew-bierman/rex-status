@@ -258,7 +258,20 @@ arguments, and 3 for an unavailable or incompatible server. Errors use stderr.
 
 ## Pigeon session status
 
-`bin/rex-pigeon-status` inspects local Rex sessions and posts content-free HMAC-SHA256-signed status transitions (`rex.session.working`, `rex.session.idle`, `rex.session.limit_hit`, `rex.session.limit_reset`, `rex.session.exited`) and periodic heartbeats (`rex.session.heartbeat`) to a Pigeon webhook source. Payloads are strictly schema-allowlisted to `host`, `session_id`, `harness`, `state`, and UTC timestamps (`observed_at`, `state_changed_at`, optional `previous_state`/`reset_at`), and never transmit screen text, session labels, titles, repo names, or PR metadata.
+`bin/rex-pigeon-status` inspects local Rex sessions and posts content-free HMAC-SHA256-signed status transitions (`rex.session.working`, `rex.session.idle`, `rex.session.limit_hit`, `rex.session.limit_reset`, `rex.session.exited`) and periodic heartbeats (`rex.session.heartbeat`) to a Pigeon webhook source. Session payloads are strictly schema-allowlisted to `host`, `session_id`, `harness`, `state`, and UTC timestamps (`observed_at`, `state_changed_at`, optional `previous_state`/`reset_at`), and never transmit screen text, session labels, titles, repo names, or PR metadata.
+
+It also runs two opt-out detectors (persisting debounce and cache state in `pigeon-detectors-state.json` next to `pigeon-state.json`):
+
+- **`rex.board.starved`**: compares open, unblocked GitHub issues across the active portfolio (`shale`, `talus`, `cirque`, `OpenScreen`, `abacus`, `PackRat---The-Ultimate-Travel-App`, `pigeon`, and active `rex-*` repos via `gh`, plus best-effort GitHub Project #5) against live Rex sessions/blocks (read-only across all blocks via `rex block ls`). Emits when an active repo has open unblocked issues with no working worker, or when panes stay idle past the threshold (`idle_threshold_s`, default `1800`s) while a backlog exists.
+  - Payload: `kind`, `host`, `observed_at`, `starved_repos`, `open_issue_counts`, `idle_pane_count`, `idle_over_threshold_count`, `reason` (`unworked_backlog` | `idle_panes_with_backlog` | `both`).
+  - Defaults: GitHub cache TTL `600`s (`--board-cache-ttl`), debounce `1800`s (`--board-debounce`, re-emits immediately if newly starved repos appear and resets when cleared).
+- **`rex.plugins.unhealthy`**: discovers installed Lua plugins from `~/.config/rex/init.lua` and `rex-*` CLI plugins under `~/.local/bin`, boots a disposable isolated Rex server under `~/.cache/rex-status/plugin-health` to run `config check --json` and `actions`, verifies `rex-atuin`'s `atuin` binary, and runs `--help` on CLI plugins.
+  - Payload: `kind`, `host`, `observed_at`, `failing_plugins` (`[{"plugin": ..., "error": ..., "check": "lua"|"cli"|"dependency"}]`).
+  - Defaults: check throttle `600`s (`--plugins-check-interval`), reminder debounce `1800`s (`--plugins-reminder-interval`, re-emits immediately when the failing set changes, silent when healthy).
+
+Configure both in `~/.config/rex-status/pigeon.json` under `"board_starved"` (`disabled`, `repos`, `discover_rex_repos`, `idle_threshold_s`, `debounce_s`, `cache_ttl_s`, `project_number`, `project_owner`, `gh_bin`) and `"plugins_health"` (`disabled`, `check_interval_s`, `reminder_interval_s`, `timeout_s`, `init_lua`, `bin_dir`, `cache_dir`, `cli_plugins`), or disable with `--disable-board-starved` / `REX_PIGEON_DISABLE_BOARD_STARVED=1` and `--disable-plugins-health` / `REX_PIGEON_DISABLE_PLUGINS_HEALTH=1`.
+
+After merging changes to `bin/rex-pigeon-status`, bump the pinned commit SHA in `dotfiles/setup/rex-status-converge.sh` so the scheduled emitter picks up the new version.
 
 ## Tests
 
