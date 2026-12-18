@@ -11,9 +11,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,8 @@ VALID_KINDS = frozenset(
         "rex.session.limit_reset",
         "rex.session.exited",
         "rex.session.heartbeat",
+        "rex.board.starved",
+        "rex.plugins.unhealthy",
     }
 )
 VALID_HARNESSES = frozenset(
@@ -80,13 +84,72 @@ HEARTBEAT_EVENT_KEYS = frozenset({"kind", "host", "observed_at", "sessions"})
 HEARTBEAT_SESSION_KEYS = frozenset(
     {"session_id", "harness", "state", "state_changed_at", "observed_at", "reset_at"}
 )
+BOARD_STARVED_KEYS = frozenset(
+    {
+        "kind",
+        "host",
+        "observed_at",
+        "starved_repos",
+        "open_issue_counts",
+        "idle_pane_count",
+        "idle_over_threshold_count",
+        "reason",
+    }
+)
+VALID_BOARD_REASONS = frozenset(
+    {"unworked_backlog", "idle_panes_with_backlog", "both"}
+)
+PLUGINS_UNHEALTHY_KEYS = frozenset({"kind", "host", "observed_at", "failing_plugins"})
+PLUGINS_FAILING_ITEM_KEYS = frozenset({"plugin", "error", "check"})
+VALID_PLUGIN_CHECKS = frozenset({"lua", "cli", "dependency"})
 
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$")
+PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,128}$")
 ISO_EPOCH_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$"
 )
+
+DEFAULT_BOARD_OWNER = "andrew-bierman"
+DEFAULT_BOARD_REPOS = (
+    "andrew-bierman/shale",
+    "andrew-bierman/talus",
+    "andrew-bierman/cirque",
+    "andrew-bierman/OpenScreen",
+    "andrew-bierman/abacus",
+    "andrew-bierman/PackRat---The-Ultimate-Travel-App",
+    "andrew-bierman/pigeon",
+    "andrew-bierman/rex-atuin",
+    "andrew-bierman/rex-blocks",
+    "andrew-bierman/rex-broadcast",
+    "andrew-bierman/rex-chat",
+    "andrew-bierman/rex-composer",
+    "andrew-bierman/rex-fleet",
+    "andrew-bierman/rex-ledger",
+    "andrew-bierman/rex-markdown",
+    "andrew-bierman/rex-status",
+    "andrew-bierman/rex-tui",
+    "andrew-bierman/rex-worktree-ops",
+)
+DEFAULT_BLOCKED_LABELS = frozenset(
+    {"blocked", "waiting", "on-hold", "on hold", "needs-owner", "owner-decision"}
+)
+DEFAULT_BOARD_IDLE_THRESHOLD_S = 1800
+DEFAULT_BOARD_DEBOUNCE_S = 1800
+DEFAULT_BOARD_CACHE_TTL_S = 600
+DEFAULT_PROJECT_NUMBER = 5
+
+DEFAULT_PLUGINS_CHECK_INTERVAL_S = 600
+DEFAULT_PLUGINS_REMINDER_INTERVAL_S = 1800
+DEFAULT_PLUGINS_TIMEOUT_S = 8
+KNOWN_LUA_PLUGIN_ACTIONS = {
+    "rex-atuin": ("atuin_",),
+    "rex-markdown": ("md_",),
+    "rex-status": ("rex_status_info",),
+}
+KNOWN_CLI_PLUGINS = ("rex-pigeon-status", "rex-omni")
 
 _WS = r"(?:[ \t]*\r?\n[ \t]*|[ \t]+)"
 _OPT_WS = r"[ \t]*(?:\r?\n[ \t]*)?"
@@ -228,6 +291,64 @@ def validate_event_payload(event: object) -> dict:
             _validate_timestamp(item.get("observed_at"), "observed_at")
             if "reset_at" in item:
                 _validate_timestamp(item.get("reset_at"), "reset_at")
+        return event
+
+    if kind == "rex.board.starved":
+        extra = set(event.keys()) - BOARD_STARVED_KEYS
+        if extra:
+            raise ValueError(f"Disallowed board.starved keys: {sorted(extra)}")
+        starved_repos = event.get("starved_repos")
+        if not isinstance(starved_repos, list) or not starved_repos:
+            raise ValueError("starved_repos must be a non-empty list")
+        for repo in starved_repos:
+            if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
+                raise ValueError("Invalid repo slug in starved_repos")
+        counts = event.get("open_issue_counts")
+        if not isinstance(counts, dict) or not counts:
+            raise ValueError("open_issue_counts must be a non-empty object")
+        for repo, cnt in counts.items():
+            if not isinstance(repo, str) or not REPO_SLUG_RE.fullmatch(repo):
+                raise ValueError("Invalid repo slug in open_issue_counts")
+            if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
+                raise ValueError("Invalid count in open_issue_counts")
+        idle_count = event.get("idle_pane_count")
+        if isinstance(idle_count, bool) or not isinstance(idle_count, int) or idle_count < 0:
+            raise ValueError("Invalid idle_pane_count")
+        if "idle_over_threshold_count" in event:
+            over = event["idle_over_threshold_count"]
+            if isinstance(over, bool) or not isinstance(over, int) or over < 0:
+                raise ValueError("Invalid idle_over_threshold_count")
+        if "reason" in event and event["reason"] not in VALID_BOARD_REASONS:
+            raise ValueError("Invalid board.starved reason")
+        return event
+
+    if kind == "rex.plugins.unhealthy":
+        extra = set(event.keys()) - PLUGINS_UNHEALTHY_KEYS
+        if extra:
+            raise ValueError(f"Disallowed plugins.unhealthy keys: {sorted(extra)}")
+        failing = event.get("failing_plugins")
+        if not isinstance(failing, list) or not failing:
+            raise ValueError("failing_plugins must be a non-empty list")
+        for item in failing:
+            if not isinstance(item, dict):
+                raise ValueError("failing_plugins item must be an object")
+            item_extra = set(item.keys()) - PLUGINS_FAILING_ITEM_KEYS
+            if item_extra:
+                raise ValueError(f"Disallowed failing_plugins keys: {sorted(item_extra)}")
+            plugin = item.get("plugin")
+            if not isinstance(plugin, str) or not PLUGIN_NAME_RE.fullmatch(plugin):
+                raise ValueError("Invalid plugin name in failing_plugins")
+            err_msg = item.get("error")
+            if (
+                not isinstance(err_msg, str)
+                or not err_msg.strip()
+                or len(err_msg) > 500
+                or "\n" in err_msg
+                or "\r" in err_msg
+            ):
+                raise ValueError("Invalid error message in failing_plugins")
+            if "check" in item and item["check"] not in VALID_PLUGIN_CHECKS:
+                raise ValueError("Invalid check type in failing_plugins")
         return event
 
     extra = set(event.keys()) - SESSION_EVENT_KEYS
@@ -831,6 +952,1028 @@ def evaluate_once(
     return events
 
 
+def load_detector_state(state_dir: Path) -> dict:
+    """Load persisted detector debounce/cache state from state_dir."""
+    path = state_dir / "pigeon-detectors-state.json"
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def save_detector_state(state_dir: Path, det_state: dict) -> None:
+    """Persist detector debounce/cache state atomically with 0600 permissions."""
+    save_state(state_dir / "pigeon-detectors-state.json", det_state)
+
+
+def _parse_github_repo_slug(raw: str) -> str | None:
+    """Extract owner/repo from a GitHub remote URL or slug."""
+    text = raw.strip()
+    if not text:
+        return None
+    m = re.search(
+        r"(?:github\.com[:/])([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$",
+        text,
+    )
+    if m:
+        slug = m.group(1)
+        return slug if REPO_SLUG_RE.fullmatch(slug) else None
+    if REPO_SLUG_RE.fullmatch(text):
+        return text
+    return None
+
+
+def _repo_aliases(slug: str) -> list[str]:
+    """Return short-name aliases for matching a repo slug against labels or paths."""
+    short = slug.split("/", 1)[1]
+    aliases = [short]
+    lower = short.lower()
+    if lower.startswith("packrat"):
+        aliases.append("packrat")
+    return aliases
+
+
+def _run_cmd_json(
+    cmd: list[str], *, timeout: int = 8, cwd: str | None = None
+) -> object | None:
+    """Run a command and parse JSON stdout, returning None on any failure."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        return None
+
+
+def discover_portfolio_repos(
+    gh_bin: str,
+    owner: str,
+    base_repos: list[str] | tuple[str, ...],
+    *,
+    discover_rex: bool = True,
+) -> list[str]:
+    """Build deduplicated portfolio repo list, optionally discovering active rex-* repos."""
+    by_key: dict[str, str] = {}
+    for repo in base_repos:
+        slug = _parse_github_repo_slug(repo)
+        if slug:
+            by_key[slug.lower()] = slug
+
+    if discover_rex and gh_bin:
+        rows = _run_cmd_json(
+            [
+                gh_bin,
+                "repo",
+                "list",
+                owner,
+                "--limit",
+                "200",
+                "--json",
+                "nameWithOwner,isArchived",
+            ],
+            timeout=8,
+        )
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict) or row.get("isArchived"):
+                    continue
+                slug = _parse_github_repo_slug(str(row.get("nameWithOwner") or ""))
+                if slug and slug.split("/", 1)[1].lower().startswith("rex-"):
+                    by_key.setdefault(slug.lower(), slug)
+
+    return sorted(by_key.values(), key=str.lower)
+
+
+def _fetch_project_open_issues(
+    gh_bin: str,
+    project_owner: str,
+    project_number: int,
+    canonical_by_key: dict[str, str],
+    blocked_labels: frozenset[str],
+) -> dict[str, set[int]]:
+    """Best-effort fetch of open unblocked issues from GitHub Project v2."""
+    doc = _run_cmd_json(
+        [
+            gh_bin,
+            "project",
+            "item-list",
+            str(project_number),
+            "--owner",
+            project_owner,
+            "--format",
+            "json",
+            "--limit",
+            "200",
+        ],
+        timeout=8,
+    )
+    if not isinstance(doc, dict):
+        return {}
+    items = doc.get("items")
+    if not isinstance(items, list):
+        return {}
+
+    closed_statuses = {"done", "closed", "completed", "blocked", "waiting", "on hold", "on-hold"}
+    found: dict[str, set[int]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in closed_statuses:
+            continue
+        labels = item.get("labels") or []
+        if isinstance(labels, list) and any(
+            str(lbl).strip().lower() in blocked_labels for lbl in labels
+        ):
+            continue
+        content = item.get("content")
+        if not isinstance(content, dict) or content.get("type") != "Issue":
+            continue
+        repo_raw = str(content.get("repository") or "").lower()
+        canonical = canonical_by_key.get(repo_raw)
+        num = content.get("number")
+        if canonical and isinstance(num, int) and not isinstance(num, bool):
+            found.setdefault(canonical, set()).add(num)
+    return found
+
+
+def collect_github_backlog(
+    gh_bin: str,
+    repos: list[str],
+    det_state: dict,
+    now: float,
+    *,
+    cache_ttl_s: int = DEFAULT_BOARD_CACHE_TTL_S,
+    project_number: int = DEFAULT_PROJECT_NUMBER,
+    project_owner: str = DEFAULT_BOARD_OWNER,
+    blocked_labels: frozenset[str] = DEFAULT_BLOCKED_LABELS,
+) -> dict[str, int]:
+    """Collect open unblocked issue counts per portfolio repo with TTL caching."""
+    cache = det_state.get("board_cache")
+    if isinstance(cache, dict):
+        cached_at = cache.get("cached_at", 0)
+        cached_counts = cache.get("counts")
+        cached_repos = cache.get("repos")
+        if (
+            isinstance(cached_at, (int, float))
+            and (now - cached_at) < cache_ttl_s
+            and isinstance(cached_counts, dict)
+            and isinstance(cached_repos, list)
+            and set(cached_repos) == set(repos)
+        ):
+            return {
+                r: int(cached_counts[r])
+                for r in repos
+                if isinstance(cached_counts.get(r), int) and cached_counts[r] > 0
+            }
+
+    if not gh_bin:
+        return {}
+
+    canonical_by_key = {r.lower(): r for r in repos}
+    issue_sets: dict[str, set[int]] = {}
+    any_success = False
+
+    for repo in repos:
+        issues = _run_cmd_json(
+            [
+                gh_bin,
+                "issue",
+                "list",
+                "-R",
+                repo,
+                "--state",
+                "open",
+                "--limit",
+                "100",
+                "--json",
+                "number,labels",
+            ],
+            timeout=5,
+        )
+        if not isinstance(issues, list):
+            continue
+        any_success = True
+        open_nums: set[int] = set()
+        for issue in issues:
+            if not isinstance(issue, dict):
+                continue
+            num = issue.get("number")
+            if isinstance(num, bool) or not isinstance(num, int):
+                continue
+            raw_labels = issue.get("labels") or []
+            label_names = {
+                str(lbl.get("name") if isinstance(lbl, dict) else lbl).strip().lower()
+                for lbl in raw_labels
+            }
+            if label_names & blocked_labels:
+                continue
+            open_nums.add(num)
+
+        if open_nums:
+            prs = _run_cmd_json(
+                [
+                    gh_bin,
+                    "pr",
+                    "list",
+                    "-R",
+                    repo,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "50",
+                    "--json",
+                    "closingIssuesReferences",
+                ],
+                timeout=5,
+            )
+            if isinstance(prs, list):
+                linked: set[int] = set()
+                for pr in prs:
+                    if not isinstance(pr, dict):
+                        continue
+                    refs = pr.get("closingIssuesReferences") or []
+                    if isinstance(refs, list):
+                        for ref in refs:
+                            if isinstance(ref, dict) and isinstance(ref.get("number"), int):
+                                linked.add(ref["number"])
+                open_nums -= linked
+
+        if open_nums:
+            issue_sets[repo] = open_nums
+
+    if project_number > 0 and project_owner:
+        proj_issues = _fetch_project_open_issues(
+            gh_bin, project_owner, project_number, canonical_by_key, blocked_labels
+        )
+        if proj_issues:
+            any_success = True
+            for repo, nums in proj_issues.items():
+                issue_sets.setdefault(repo, set()).update(nums)
+
+    if not any_success:
+        if isinstance(cache, dict) and isinstance(cache.get("counts"), dict):
+            return {
+                r: int(cache["counts"][r])
+                for r in repos
+                if isinstance(cache["counts"].get(r), int) and cache["counts"][r] > 0
+            }
+        return {}
+
+    counts = {repo: len(nums) for repo, nums in sorted(issue_sets.items()) if nums}
+    det_state["board_cache"] = {
+        "cached_at": int(now),
+        "repos": list(repos),
+        "counts": counts,
+    }
+    return counts
+
+
+def _text_matches_repo(text: str, repo: str) -> bool:
+    """Case-insensitive boundary match for repo short name or known alias."""
+    if not text:
+        return False
+    for alias in _repo_aliases(repo):
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _git_info_for_cwd(cwd: str, git_cache: dict[str, tuple[str | None, str]]) -> tuple[str | None, str]:
+    """Return (origin_slug, branch_name) for cwd, memoized in git_cache."""
+    if cwd in git_cache:
+        return git_cache[cwd]
+    origin_slug: str | None = None
+    branch = ""
+    if os.path.isdir(cwd):
+        try:
+            rem = subprocess.run(
+                ["git", "-C", cwd, "remote", "get-url", "origin"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if rem.returncode == 0:
+                origin_slug = _parse_github_repo_slug(rem.stdout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            br = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if br.returncode == 0:
+                branch = br.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    result = (origin_slug, branch)
+    git_cache[cwd] = result
+    return result
+
+
+def map_block_to_repos(
+    proc_doc: dict | None,
+    session_label: str,
+    block_label: str,
+    repos: list[str],
+    git_cache: dict[str, tuple[str | None, str]],
+) -> set[str]:
+    """Map a Rex block to portfolio repo(s) via cwd/git remote/branch or session/block labels."""
+    canonical_by_key = {r.lower(): r for r in repos}
+    matched: set[str] = set()
+
+    cwds: list[str] = []
+    if isinstance(proc_doc, dict):
+        for key in ("foreground", "child"):
+            node = proc_doc.get(key)
+            if isinstance(node, dict) and isinstance(node.get("cwd"), str) and node["cwd"]:
+                cwds.append(node["cwd"])
+        ancestors = proc_doc.get("ancestors")
+        if isinstance(ancestors, list):
+            for node in ancestors:
+                if isinstance(node, dict) and isinstance(node.get("cwd"), str) and node["cwd"]:
+                    cwds.append(node["cwd"])
+
+    seen_cwds: set[str] = set()
+    for cwd in cwds:
+        if cwd in seen_cwds:
+            continue
+        seen_cwds.add(cwd)
+        origin_slug, branch = _git_info_for_cwd(cwd, git_cache)
+        if origin_slug and origin_slug.lower() in canonical_by_key:
+            matched.add(canonical_by_key[origin_slug.lower()])
+        for repo in repos:
+            if _text_matches_repo(cwd, repo) or (branch and _text_matches_repo(branch, repo)):
+                matched.add(repo)
+
+    for label in (session_label, block_label):
+        if label:
+            for repo in repos:
+                if _text_matches_repo(label, repo):
+                    matched.add(repo)
+
+    return matched
+
+
+def inspect_board_sessions(
+    rex_bin: str,
+    repos: list[str],
+    det_state: dict,
+    session_state: dict,
+    now: float,
+    idle_threshold_s: int,
+) -> tuple[set[str], int, int]:
+    """Inspect all Rex sessions/blocks (read-only) for working repos and idle pane counts."""
+    ls_doc = run_rex_json(rex_bin, "ls", "--json")
+    if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
+        return set(), 0, 0
+
+    block_idle_since: dict = det_state.setdefault("block_idle_since", {})
+    if not isinstance(block_idle_since, dict):
+        block_idle_since = {}
+        det_state["block_idle_since"] = block_idle_since
+
+    git_cache: dict[str, tuple[str | None, str]] = {}
+    working_repos: set[str] = set()
+    idle_pane_count = 0
+    idle_over_threshold_count = 0
+    seen_blocks: set[str] = set()
+
+    for row in ls_doc["sessions"]:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("session_id")
+        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+            continue
+        session_label = str(row.get("label") or "")
+
+        blocks_doc = run_rex_json(rex_bin, "block", "ls", "-s", sid, "--json")
+        blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
+        if not isinstance(blocks, list):
+            continue
+
+        sess_entry = session_state.get(sid) if isinstance(session_state, dict) else None
+        sess_idle_epoch: int | None = None
+        if isinstance(sess_entry, dict) and sess_entry.get("state") == "idle":
+            sess_idle_epoch = parse_iso_epoch(sess_entry.get("state_changed_at"))
+
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            bid = blk.get("block_id")
+            if not isinstance(bid, str) or not bid:
+                continue
+            if blk.get("creator_name", "com.superlogical.terminal") != "com.superlogical.terminal":
+                continue
+            seen_blocks.add(bid)
+            block_label = str(blk.get("label") or "")
+
+            ps_doc = run_rex_json(
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                sid,
+                "com.superlogical.terminal.program_status",
+                json.dumps({"block_id": bid, "args": {}}),
+            )
+            proc_doc = run_rex_json(
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                sid,
+                "com.superlogical.terminal.process",
+                json.dumps({"block_id": bid, "args": {}}),
+            )
+
+            ps_state: str | None = None
+            records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+            if isinstance(records, list) and records:
+                ps_state, _, _, _, _ = fold_program_status(records)
+            proc_harness, _, _, _ = extract_process_harness(proc_doc)
+
+            is_working = ps_state == "working" or (proc_harness is not None and ps_state is None)
+            if is_working:
+                block_idle_since.pop(bid, None)
+                working_repos.update(
+                    map_block_to_repos(proc_doc, session_label, block_label, repos, git_cache)
+                )
+            else:
+                idle_pane_count += 1
+                since = block_idle_since.get(bid)
+                if not isinstance(since, (int, float)):
+                    since = int(now)
+                if sess_idle_epoch is not None and sess_idle_epoch < since:
+                    since = sess_idle_epoch
+                block_idle_since[bid] = int(since)
+                if (now - since) >= idle_threshold_s:
+                    idle_over_threshold_count += 1
+
+    for stale_bid in [k for k in block_idle_since if k not in seen_blocks]:
+        del block_idle_since[stale_bid]
+
+    return working_repos, idle_pane_count, idle_over_threshold_count
+
+
+def evaluate_board_starved(
+    rex_bin: str,
+    gh_bin: str,
+    det_state: dict,
+    session_state: dict,
+    host: str,
+    now: float,
+    *,
+    repos: list[str] | tuple[str, ...] = DEFAULT_BOARD_REPOS,
+    discover_rex: bool = True,
+    idle_threshold_s: int = DEFAULT_BOARD_IDLE_THRESHOLD_S,
+    debounce_s: int = DEFAULT_BOARD_DEBOUNCE_S,
+    cache_ttl_s: int = DEFAULT_BOARD_CACHE_TTL_S,
+    project_number: int = DEFAULT_PROJECT_NUMBER,
+    project_owner: str = DEFAULT_BOARD_OWNER,
+) -> list[dict]:
+    """Evaluate portfolio backlog vs Rex workers and emit debounced rex.board.starved."""
+    portfolio = discover_portfolio_repos(
+        gh_bin, project_owner, repos, discover_rex=discover_rex
+    )
+    if not portfolio:
+        return []
+
+    backlog = collect_github_backlog(
+        gh_bin,
+        portfolio,
+        det_state,
+        now,
+        cache_ttl_s=cache_ttl_s,
+        project_number=project_number,
+        project_owner=project_owner,
+    )
+    working_repos, idle_pane_count, idle_over_threshold_count = inspect_board_sessions(
+        rex_bin, portfolio, det_state, session_state, now, idle_threshold_s
+    )
+
+    board_state = det_state.setdefault("board_starved", {})
+    if not isinstance(board_state, dict):
+        board_state = {}
+        det_state["board_starved"] = board_state
+
+    backlog_repos = sorted(r for r, cnt in backlog.items() if cnt > 0)
+    unworked = [r for r in backlog_repos if r not in working_repos]
+    is_starved = bool(backlog_repos) and (bool(unworked) or idle_over_threshold_count > 0)
+
+    if not is_starved:
+        board_state["is_starved"] = False
+        board_state["last_repos"] = []
+        return []
+
+    starved_repos = unworked if unworked else backlog_repos
+    if unworked and idle_over_threshold_count > 0:
+        reason = "both"
+    elif unworked:
+        reason = "unworked_backlog"
+    else:
+        reason = "idle_panes_with_backlog"
+
+    was_starved = bool(board_state.get("is_starved", False))
+    prev_repos = set(board_state.get("last_repos") or [])
+    last_emitted = board_state.get("last_emitted_at", 0)
+    if not isinstance(last_emitted, (int, float)):
+        last_emitted = 0
+
+    new_starved = set(starved_repos) - prev_repos
+    should_emit = (
+        not was_starved
+        or bool(new_starved)
+        or (now - last_emitted) >= debounce_s
+    )
+
+    board_state["is_starved"] = True
+    board_state["last_repos"] = list(starved_repos)
+    if not should_emit:
+        return []
+
+    board_state["last_emitted_at"] = int(now)
+    event = validate_event_payload(
+        {
+            "kind": "rex.board.starved",
+            "host": host,
+            "observed_at": utc_iso(now),
+            "starved_repos": starved_repos,
+            "open_issue_counts": {r: backlog[r] for r in backlog_repos},
+            "idle_pane_count": idle_pane_count,
+            "idle_over_threshold_count": idle_over_threshold_count,
+            "reason": reason,
+        }
+    )
+    return [event]
+
+
+def _sanitize_error_text(raw: str, max_len: int = 400) -> str:
+    """Normalize an error string into a single bounded line."""
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw or "").strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    if not cleaned:
+        return "unknown error"
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def discover_installed_plugins(
+    init_lua_path: Path,
+    bin_dir: Path,
+    extra_cli_plugins: list[str] | tuple[str, ...] = (),
+) -> tuple[list[dict], dict[str, Path]]:
+    """Discover Lua plugins from init.lua and installed rex-* CLI plugin binaries."""
+    lua_plugins: dict[str, dict] = {}
+    if init_lua_path.is_file():
+        try:
+            text = init_lua_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+
+        for raw_line in text.splitlines():
+            line = re.sub(r"--.*$", "", raw_line).strip()
+            if not line:
+                continue
+            for dofile_m in re.finditer(r"""dofile\s*\(([^)]+)\)""", line):
+                for m in re.finditer(r"\brex-([A-Za-z0-9._-]+)(?=[/\"'])", dofile_m.group(1)):
+                    name = f"rex-{m.group(1)}"
+                    if name != "rex-plugins":
+                        lua_plugins.setdefault(name, {"name": name})
+            if "package.path" in line or re.match(r"^(?:local\s+)?REX_[A-Z0-9_]+\s*=", line):
+                for m in re.finditer(r"\brex-([A-Za-z0-9._-]+)(?=[/\"'])", line):
+                    name = f"rex-{m.group(1)}"
+                    if name != "rex-plugins":
+                        lua_plugins.setdefault(name, {"name": name})
+            for m in re.finditer(r"""require\s*\(\s*["'](rex[_-][A-Za-z0-9._-]+)["']\s*\)""", line):
+                name = m.group(1).replace("_", "-")
+                lua_plugins.setdefault(name, {"name": name})
+
+        atuin_line_match = re.search(r"atuin_bin\s*=\s*(.+)", text)
+        if "rex-atuin" in lua_plugins and atuin_line_match:
+            rhs = re.sub(r"--.*$", "", atuin_line_match.group(1)).split(",")[0].split("}")[0]
+            rhs = re.sub(
+                r"""os\.getenv\(\s*["']HOME["']\s*\)""",
+                repr(str(Path.home())),
+                rhs,
+            )
+            parts = re.findall(r"""["']([^"']*)["']""", rhs)
+            if parts:
+                lua_plugins["rex-atuin"]["atuin_bin"] = "".join(parts)
+
+    cli_plugins: dict[str, Path] = {}
+    extra_set = set(extra_cli_plugins)
+    if bin_dir.is_dir():
+        try:
+            entries = sorted(bin_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.startswith("rex-"):
+                continue
+            is_plugin_bin = entry.name in KNOWN_CLI_PLUGINS or entry.name in extra_set
+            if not is_plugin_bin and entry.is_symlink():
+                try:
+                    target = str(entry.resolve())
+                    if "rex-plugins" in target or "rex_plugins" in target:
+                        is_plugin_bin = True
+                except OSError:
+                    pass
+            if is_plugin_bin and os.access(entry, os.X_OK):
+                cli_plugins[entry.name] = entry
+
+    return [lua_plugins[k] for k in sorted(lua_plugins)], cli_plugins
+
+
+def _match_plugin_from_diagnostic(msg: str, lua_plugins: list[dict]) -> str:
+    """Attribute a Rex config diagnostic message to the responsible plugin name."""
+    lower = msg.lower()
+    for p in lua_plugins:
+        name = p["name"]
+        if name.lower() in lower or name.replace("-", "_").lower() in lower:
+            return name
+    m = re.search(r"\brex[-_]([A-Za-z0-9._-]+)\b", lower)
+    if m:
+        return f"rex-{m.group(1)}"
+    return "rex-lua"
+
+
+def _stop_process_group(proc: subprocess.Popen) -> None:
+    """Terminate a spawned process group cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _resolve_safe_cache_dir(cache_dir: Path) -> Path:
+    """Ensure cache_dir is writable and outside /tmp (RAM tmpfs)."""
+    resolved = cache_dir.expanduser().resolve()
+    tmp_resolved = Path("/tmp").resolve()
+    if resolved == tmp_resolved or str(resolved).startswith(str(tmp_resolved) + os.sep):
+        resolved = (Path.home() / ".cache" / "rex-status" / "plugin-health").resolve()
+    resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return resolved
+
+
+def _check_lua_plugins_isolated(
+    rex_bin: str,
+    init_lua_path: Path,
+    lua_plugins: list[dict],
+    cache_dir: Path,
+    timeout_s: int,
+) -> list[dict]:
+    """Load init.lua in a disposable isolated Rex server and verify config + actions."""
+    if not init_lua_path.is_file():
+        return []
+    try:
+        content = init_lua_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as err:
+        return [{"plugin": "rex-lua", "error": _sanitize_error_text(str(err)), "check": "lua"}]
+    if not content and not lua_plugins:
+        return []
+
+    safe_cache = _resolve_safe_cache_dir(cache_dir)
+    socket_limit = 107 if sys.platform.startswith("linux") else 103
+    failures: list[dict] = []
+
+    with tempfile.TemporaryDirectory(prefix="rp-", dir=safe_cache) as tmp_str:
+        tmp_dir = Path(tmp_str)
+        sock_path = tmp_dir / "r.sock"
+        if len(os.fsencode(sock_path)) > socket_limit:
+            return [
+                {
+                    "plugin": "rex-lua",
+                    "error": _sanitize_error_text(f"Socket path too long: {sock_path}"),
+                    "check": "lua",
+                }
+            ]
+        endpoint = f"unix://{sock_path}"
+        state_dir = tmp_dir / "s"
+        block_dir = tmp_dir / "b"
+        state_dir.mkdir(mode=0o700)
+        block_dir.mkdir(mode=0o700)
+        log_path = tmp_dir / "rex.log"
+
+        with log_path.open("w+", encoding="utf-8") as log_file:
+            server = subprocess.Popen(
+                [
+                    rex_bin,
+                    "--autostart=false",
+                    "server",
+                    "run",
+                    "--listen",
+                    endpoint,
+                    "--config",
+                    str(init_lua_path),
+                    "--state-dir",
+                    str(state_dir),
+                    "--block-dir",
+                    str(block_dir),
+                    "--restore=false",
+                    "--tailscale=false",
+                    "--no-fs",
+                    "--log-level=warn",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + timeout_s
+                while not sock_path.is_socket():
+                    if server.poll() is not None:
+                        log_file.seek(0)
+                        err_txt = _sanitize_error_text(log_file.read() or "isolated Rex server exited")
+                        return [
+                            {
+                                "plugin": _match_plugin_from_diagnostic(err_txt, lua_plugins),
+                                "error": err_txt,
+                                "check": "lua",
+                            }
+                        ]
+                    if time.monotonic() >= deadline:
+                        return [
+                            {
+                                "plugin": "rex-lua",
+                                "error": "isolated Rex server timed out starting",
+                                "check": "lua",
+                            }
+                        ]
+                    time.sleep(0.05)
+
+                rpc_timeout = max(timeout_s + 7, 15)
+                check_proc = subprocess.run(
+                    [
+                        rex_bin,
+                        "--server",
+                        endpoint,
+                        "--autostart=false",
+                        f"--timeout={rpc_timeout}s",
+                        "config",
+                        "check",
+                        str(init_lua_path),
+                        "--json",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=rpc_timeout + 2,
+                )
+                diag_plugins: set[str] = set()
+                check_action_names: list[str] = []
+                if check_proc.stdout.strip():
+                    try:
+                        check_doc = json.loads(check_proc.stdout)
+                        for act in check_doc.get("actions") or []:
+                            if isinstance(act, dict) and isinstance(act.get("name"), str):
+                                check_action_names.append(act["name"])
+                        diags = check_doc.get("diagnostics") or []
+                        for diag in diags:
+                            if not isinstance(diag, dict):
+                                continue
+                            msg = _sanitize_error_text(str(diag.get("message") or "config error"))
+                            pname = _match_plugin_from_diagnostic(msg, lua_plugins)
+                            diag_plugins.add(pname)
+                            failures.append({"plugin": pname, "error": msg, "check": "lua"})
+                    except ValueError:
+                        pass
+                if check_proc.returncode != 0 and not failures:
+                    err_txt = _sanitize_error_text(check_proc.stderr or "rex config check failed")
+                    pname = _match_plugin_from_diagnostic(err_txt, lua_plugins)
+                    diag_plugins.add(pname)
+                    failures.append({"plugin": pname, "error": err_txt, "check": "lua"})
+
+                actions_proc = subprocess.run(
+                    [
+                        rex_bin,
+                        "--server",
+                        endpoint,
+                        "--autostart=false",
+                        f"--timeout={rpc_timeout}s",
+                        "actions",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=rpc_timeout + 2,
+                )
+                if actions_proc.returncode != 0:
+                    err_txt = _sanitize_error_text(actions_proc.stderr or "rex actions failed")
+                    failures.append({"plugin": "rex-lua", "error": err_txt, "check": "lua"})
+                else:
+                    actions_out = actions_proc.stdout + "\n" + "\n".join(check_action_names)
+                    for p in lua_plugins:
+                        pname = p["name"]
+                        if pname in diag_plugins:
+                            continue
+                        prefixes = KNOWN_LUA_PLUGIN_ACTIONS.get(pname)
+                        if prefixes and not any(pref in actions_out for pref in prefixes):
+                            failures.append(
+                                {
+                                    "plugin": pname,
+                                    "error": f"expected actions ({', '.join(prefixes)}) not registered",
+                                    "check": "lua",
+                                }
+                            )
+            except (OSError, subprocess.TimeoutExpired) as err:
+                failures.append(
+                    {
+                        "plugin": "rex-lua",
+                        "error": _sanitize_error_text(str(err)),
+                        "check": "lua",
+                    }
+                )
+            finally:
+                _stop_process_group(server)
+
+    return failures
+
+
+def _check_cli_plugin(
+    plugin_name: str,
+    exe: str,
+    args: tuple[str, ...],
+    timeout_s: int,
+    *,
+    check: str = "cli",
+) -> dict | None:
+    """Run a harmless CLI smoke invocation and return a failure dict or None."""
+    try:
+        proc = subprocess.run(
+            [exe, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return {
+            "plugin": plugin_name,
+            "error": _sanitize_error_text(str(err)),
+            "check": check,
+        }
+    if proc.returncode != 0:
+        err_txt = _sanitize_error_text(proc.stderr or proc.stdout or f"exit {proc.returncode}")
+        return {"plugin": plugin_name, "error": err_txt, "check": check}
+    return None
+
+
+def run_plugin_health_checks(
+    rex_bin: str,
+    init_lua_path: Path,
+    bin_dir: Path,
+    cache_dir: Path,
+    *,
+    timeout_s: int = DEFAULT_PLUGINS_TIMEOUT_S,
+    extra_cli_plugins: list[str] | tuple[str, ...] = (),
+) -> list[dict]:
+    """Run real live-installed smoke checks across Lua and CLI rex-* plugins."""
+    lua_plugins, cli_plugins = discover_installed_plugins(
+        init_lua_path, bin_dir, extra_cli_plugins=extra_cli_plugins
+    )
+    failures: list[dict] = []
+
+    if init_lua_path.is_file():
+        failures.extend(
+            _check_lua_plugins_isolated(
+                rex_bin, init_lua_path, lua_plugins, cache_dir, timeout_s
+            )
+        )
+
+    for p in lua_plugins:
+        if p["name"] == "rex-atuin":
+            atuin_bin = p.get("atuin_bin") or shutil.which("atuin") or ""
+            if not atuin_bin or not Path(atuin_bin).expanduser().exists():
+                failures.append(
+                    {
+                        "plugin": "rex-atuin",
+                        "error": f"configured atuin binary missing: {atuin_bin or 'atuin'}",
+                        "check": "dependency",
+                    }
+                )
+            else:
+                fail = _check_cli_plugin(
+                    "rex-atuin",
+                    str(Path(atuin_bin).expanduser()),
+                    ("--version",),
+                    timeout_s,
+                    check="dependency",
+                )
+                if fail:
+                    failures.append(fail)
+
+    for name, path in cli_plugins.items():
+        fail = _check_cli_plugin(name, str(path), ("--help",), timeout_s, check="cli")
+        if fail:
+            failures.append(fail)
+
+    deduped: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for item in failures:
+        key = (item["plugin"], item["error"])
+        if key not in seen:
+            seen.add(key)
+            deduped.append(item)
+    return sorted(deduped, key=lambda x: (x["plugin"], x["error"]))
+
+
+def evaluate_plugins_health(
+    rex_bin: str,
+    det_state: dict,
+    host: str,
+    now: float,
+    *,
+    init_lua_path: Path,
+    bin_dir: Path,
+    cache_dir: Path,
+    check_interval_s: int = DEFAULT_PLUGINS_CHECK_INTERVAL_S,
+    reminder_interval_s: int = DEFAULT_PLUGINS_REMINDER_INTERVAL_S,
+    timeout_s: int = DEFAULT_PLUGINS_TIMEOUT_S,
+    extra_cli_plugins: list[str] | tuple[str, ...] = (),
+) -> list[dict]:
+    """Run throttled plugin smoke checks and emit debounced rex.plugins.unhealthy."""
+    p_state = det_state.setdefault("plugins_health", {})
+    if not isinstance(p_state, dict):
+        p_state = {}
+        det_state["plugins_health"] = p_state
+
+    last_checked = p_state.get("last_checked_at", 0)
+    if isinstance(last_checked, (int, float)) and (now - last_checked) < check_interval_s:
+        return []
+
+    p_state["last_checked_at"] = int(now)
+    failures = run_plugin_health_checks(
+        rex_bin,
+        init_lua_path,
+        bin_dir,
+        cache_dir,
+        timeout_s=timeout_s,
+        extra_cli_plugins=extra_cli_plugins,
+    )
+
+    if not failures:
+        p_state["failing_set"] = []
+        return []
+
+    current_sig = [[f["plugin"], f["error"]] for f in failures]
+    prev_sig = p_state.get("failing_set") or []
+    last_emitted = p_state.get("last_emitted_at", 0)
+    if not isinstance(last_emitted, (int, float)):
+        last_emitted = 0
+
+    should_emit = (
+        current_sig != prev_sig
+        or (now - last_emitted) >= reminder_interval_s
+    )
+    p_state["failing_set"] = current_sig
+    if not should_emit:
+        return []
+
+    p_state["last_emitted_at"] = int(now)
+    event = validate_event_payload(
+        {
+            "kind": "rex.plugins.unhealthy",
+            "host": host,
+            "observed_at": utc_iso(now),
+            "failing_plugins": failures,
+        }
+    )
+    return [event]
+
+
 def post_signed_event(source_url: str, secret: str, event: dict) -> str:
     """Sign and POST one validated event to Pigeon. Returns 'delivered' | 'drop' | 'retry'."""
     body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -923,6 +2066,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--all-sessions", action="store_true", help="Include non-harness sessions")
     parser.add_argument("--no-capture", action="store_true", help="Disable in-memory capture limit check")
     parser.add_argument("--rex-bin", help="Rex CLI executable path")
+    parser.add_argument("--gh-bin", help="GitHub CLI executable path")
+    parser.add_argument("--disable-board-starved", action="store_true", help="Disable rex.board.starved detector")
+    parser.add_argument("--board-repo", action="append", help="Portfolio owner/repo to monitor (repeatable)")
+    parser.add_argument("--board-idle-threshold", type=int, help="Idle pane threshold in seconds")
+    parser.add_argument("--board-debounce", type=int, help="Board starved reminder interval in seconds")
+    parser.add_argument("--board-cache-ttl", type=int, help="GitHub backlog cache TTL in seconds")
+    parser.add_argument("--disable-plugins-health", action="store_true", help="Disable rex.plugins.unhealthy detector")
+    parser.add_argument("--plugins-check-interval", type=int, help="Plugin health check interval in seconds")
+    parser.add_argument("--plugins-reminder-interval", type=int, help="Plugin unhealthy reminder interval in seconds")
+    parser.add_argument("--plugins-init-lua", help="Path to Rex init.lua for plugin health checks")
+    parser.add_argument("--plugins-bin-dir", help="Directory containing installed rex-* CLI plugins")
+    parser.add_argument("--plugins-rex-bin", help="Rex CLI binary used to boot isolated plugin check server")
     parser.add_argument("--dry-run", action="store_true", help="Print validated JSON events without posting")
     parser.add_argument("--require-secret", action="store_true", help="Exit nonzero if secret file is missing")
     return parser.parse_args(argv)
@@ -1034,10 +2189,142 @@ def main(argv: list[str] | None = None) -> int:
             allow_capture=allow_capture,
         )
 
+        det_state = load_detector_state(state_dir)
+        det_dirty = False
+
+        board_cfg = cfg.get("board_starved") if isinstance(cfg.get("board_starved"), dict) else {}
+        board_disabled = (
+            args.disable_board_starved
+            or os.environ.get("REX_PIGEON_DISABLE_BOARD_STARVED") == "1"
+            or bool(board_cfg.get("disabled", False))
+        )
+        if not board_disabled:
+            gh_bin = (
+                args.gh_bin
+                or os.environ.get("REX_PIGEON_GH_BIN")
+                or str(board_cfg.get("gh_bin") or "")
+                or shutil.which("gh")
+                or ""
+            )
+            raw_repos = args.board_repo if args.board_repo is not None else board_cfg.get("repos")
+            if isinstance(raw_repos, list) and raw_repos:
+                board_repos = [str(r) for r in raw_repos if isinstance(r, str) and r.strip()]
+                discover_rex = bool(board_cfg.get("discover_rex_repos", False))
+            else:
+                board_repos = list(DEFAULT_BOARD_REPOS)
+                discover_rex = bool(board_cfg.get("discover_rex_repos", True))
+            idle_threshold_s = (
+                args.board_idle_threshold
+                if args.board_idle_threshold is not None
+                else int(board_cfg.get("idle_threshold_s", DEFAULT_BOARD_IDLE_THRESHOLD_S))
+            )
+            board_debounce_s = (
+                args.board_debounce
+                if args.board_debounce is not None
+                else int(board_cfg.get("debounce_s", DEFAULT_BOARD_DEBOUNCE_S))
+            )
+            board_cache_ttl_s = (
+                args.board_cache_ttl
+                if args.board_cache_ttl is not None
+                else int(board_cfg.get("cache_ttl_s", DEFAULT_BOARD_CACHE_TTL_S))
+            )
+            project_number = int(board_cfg.get("project_number", DEFAULT_PROJECT_NUMBER))
+            project_owner = str(board_cfg.get("project_owner") or DEFAULT_BOARD_OWNER)
+            try:
+                new_events.extend(
+                    evaluate_board_starved(
+                        str(rex_bin),
+                        gh_bin,
+                        det_state,
+                        state.get("sessions", {}),
+                        host,
+                        now,
+                        repos=board_repos,
+                        discover_rex=discover_rex,
+                        idle_threshold_s=idle_threshold_s,
+                        debounce_s=board_debounce_s,
+                        cache_ttl_s=board_cache_ttl_s,
+                        project_number=project_number,
+                        project_owner=project_owner,
+                    )
+                )
+                det_dirty = True
+            except Exception as err:
+                print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
+
+        plugins_cfg = cfg.get("plugins_health") if isinstance(cfg.get("plugins_health"), dict) else {}
+        plugins_disabled = (
+            args.disable_plugins_health
+            or os.environ.get("REX_PIGEON_DISABLE_PLUGINS_HEALTH") == "1"
+            or bool(plugins_cfg.get("disabled", False))
+        )
+        if not plugins_disabled:
+            xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            init_lua_path = Path(
+                args.plugins_init_lua
+                or os.environ.get("REX_PIGEON_PLUGINS_INIT_LUA")
+                or plugins_cfg.get("init_lua")
+                or xdg_config / "rex" / "init.lua"
+            ).expanduser()
+            bin_dir = Path(
+                args.plugins_bin_dir
+                or os.environ.get("REX_PIGEON_PLUGINS_BIN_DIR")
+                or plugins_cfg.get("bin_dir")
+                or Path.home() / ".local" / "bin"
+            ).expanduser()
+            cache_dir = Path(
+                plugins_cfg.get("cache_dir") or xdg_cache / "rex-status" / "plugin-health"
+            ).expanduser()
+            check_interval_s = (
+                args.plugins_check_interval
+                if args.plugins_check_interval is not None
+                else int(plugins_cfg.get("check_interval_s", DEFAULT_PLUGINS_CHECK_INTERVAL_S))
+            )
+            reminder_interval_s = (
+                args.plugins_reminder_interval
+                if args.plugins_reminder_interval is not None
+                else int(plugins_cfg.get("reminder_interval_s", DEFAULT_PLUGINS_REMINDER_INTERVAL_S))
+            )
+            timeout_s = int(plugins_cfg.get("timeout_s", DEFAULT_PLUGINS_TIMEOUT_S))
+            extra_cli = plugins_cfg.get("cli_plugins")
+            extra_cli_list = (
+                [str(x) for x in extra_cli if isinstance(x, str) and x]
+                if isinstance(extra_cli, list)
+                else []
+            )
+            plugins_rex_bin = (
+                args.plugins_rex_bin
+                or os.environ.get("REX_PIGEON_PLUGINS_REX_BIN")
+                or str(plugins_cfg.get("rex_bin") or "")
+                or str(rex_bin)
+            )
+            try:
+                new_events.extend(
+                    evaluate_plugins_health(
+                        plugins_rex_bin,
+                        det_state,
+                        host,
+                        now,
+                        init_lua_path=init_lua_path,
+                        bin_dir=bin_dir,
+                        cache_dir=cache_dir,
+                        check_interval_s=check_interval_s,
+                        reminder_interval_s=reminder_interval_s,
+                        timeout_s=timeout_s,
+                        extra_cli_plugins=extra_cli_list,
+                    )
+                )
+                det_dirty = True
+            except Exception as err:
+                print(f"rex-pigeon-status: plugins_health error: {type(err).__name__}", file=sys.stderr)
+
         if args.dry_run:
             for ev in new_events:
                 print(json.dumps(ev, separators=(",", ":"), sort_keys=True))
             return 0
+
+        if det_dirty:
+            save_detector_state(state_dir, det_state)
 
         pending: list[dict] = state["pending"]
         pending.extend(new_events)
