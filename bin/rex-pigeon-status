@@ -1539,6 +1539,43 @@ def _sanitize_error_text(raw: str, max_len: int = 400) -> str:
     return cleaned
 
 
+def _extract_lua_call_args(text: str, func_name: str) -> list[str]:
+    """Return balanced argument substrings for all calls to func_name in comment-stripped Lua."""
+    args_list: list[str] = []
+    pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(")
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = pattern.search(text, pos)
+        if not match:
+            break
+        start = match.end()
+        depth = 1
+        quote: str | None = None
+        escaped = False
+        idx = start
+        while idx < n and depth > 0:
+            ch = text[idx]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            args_list.append(text[start : idx - 1])
+        pos = idx
+    return args_list
+
+
 def discover_installed_plugins(
     init_lua_path: Path,
     bin_dir: Path,
@@ -1552,15 +1589,20 @@ def discover_installed_plugins(
         except OSError:
             text = ""
 
-        for raw_line in text.splitlines():
-            line = re.sub(r"--.*$", "", raw_line).strip()
+        stripped_lines = [
+            re.sub(r"--.*$", "", raw_line).strip() for raw_line in text.splitlines()
+        ]
+        stripped_text = "\n".join(line for line in stripped_lines if line)
+
+        for dofile_args in _extract_lua_call_args(stripped_text, "dofile"):
+            for m in re.finditer(r"\brex-([A-Za-z0-9._-]+)(?=[/\"'])", dofile_args):
+                name = f"rex-{m.group(1)}"
+                if name != "rex-plugins":
+                    lua_plugins.setdefault(name, {"name": name})
+
+        for line in stripped_lines:
             if not line:
                 continue
-            for dofile_m in re.finditer(r"""dofile\s*\(([^)]+)\)""", line):
-                for m in re.finditer(r"\brex-([A-Za-z0-9._-]+)(?=[/\"'])", dofile_m.group(1)):
-                    name = f"rex-{m.group(1)}"
-                    if name != "rex-plugins":
-                        lua_plugins.setdefault(name, {"name": name})
             if "package.path" in line or re.match(r"^(?:local\s+)?REX_[A-Z0-9_]+\s*=", line):
                 for m in re.finditer(r"\brex-([A-Za-z0-9._-]+)(?=[/\"'])", line):
                     name = f"rex-{m.group(1)}"

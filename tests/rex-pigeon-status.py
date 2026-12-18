@@ -1447,6 +1447,36 @@ elif "actions" in args:
         )
         self.assertEqual(det_state["plugins_health"]["failing_set"], [])
 
+    def test_discovery_dofile_nested_parens_os_getenv(self):
+        init_lua = self.root / "init.lua"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+
+        init_lua.write_text(
+            'dofile(os.getenv("HOME") .. "/.local/share/rex-plugins/rex-atuin/912be2c33ac76ea280fdef6bca1b73841a469fea/init.lua").setup({\n'
+            '  atuin_bin = os.getenv("HOME") .. "/.local/bin/atuin",\n'
+            '  target = "split",\n'
+            '})\n'
+            'local REX_MARKDOWN = "/home/user/.config/rex/plugins/rex-markdown"\n'
+            'package.path = REX_MARKDOWN .. "/lua/?.lua;" .. REX_MARKDOWN .. "/lua/?/init.lua;" .. package.path\n'
+            'require("rex-markdown").setup{}\n',
+            encoding="utf-8",
+        )
+
+        lua_plugins, _ = MOD.discover_installed_plugins(init_lua, bin_dir)
+        self.assertEqual([p["name"] for p in lua_plugins], ["rex-atuin", "rex-markdown"])
+        self.assertEqual(lua_plugins[0]["atuin_bin"], f"{Path.home()}/.local/bin/atuin")
+
+        # Also ensure a rex-status path inside setup({ atuin_bin = ... }) is not misclassified as a plugin.
+        init_lua.write_text(
+            'dofile(os.getenv("HOME") .. "/.local/share/rex-plugins/rex-atuin/abc123/init.lua").setup({\n'
+            f'  atuin_bin = "{self.root}/atuin",\n'
+            '})\n',
+            encoding="utf-8",
+        )
+        lua_plugins2, _ = MOD.discover_installed_plugins(init_lua, bin_dir)
+        self.assertEqual([p["name"] for p in lua_plugins2], ["rex-atuin"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
