@@ -411,7 +411,12 @@ else:
         )
 
     def run_emitter(self, *extra):
-        env = dict(os.environ, REX_PIGEON_DISABLE_QUOTAS="1")
+        env = dict(
+            os.environ,
+            REX_PIGEON_DISABLE_QUOTAS="1",
+            REX_PIGEON_DISABLE_BOARD_STARVED="1",
+            REX_PIGEON_DISABLE_PLUGINS_HEALTH="1",
+        )
         return subprocess.run(
             [
                 sys.executable,
@@ -1020,6 +1025,427 @@ else:
         self.assertEqual(ev["kind"], "rex.session.limit_hit")
         self.assertEqual(ev["harness"], "agy")
         self.assertIn("reset_at", ev)
+
+
+class BoardStarvedAndPluginsSchemaTests(unittest.TestCase):
+    def test_valid_and_invalid_board_starved(self):
+        ev = {
+            "kind": "rex.board.starved",
+            "host": "omarchy",
+            "observed_at": "2026-12-17T13:30:00Z",
+            "starved_repos": ["andrew-bierman/shale", "andrew-bierman/cirque"],
+            "open_issue_counts": {"andrew-bierman/shale": 3, "andrew-bierman/cirque": 1},
+            "idle_pane_count": 4,
+            "idle_over_threshold_count": 2,
+            "reason": "both",
+        }
+        self.assertEqual(MOD.validate_event_payload(ev), ev)
+
+        bad_empty = dict(ev, starved_repos=[])
+        with self.assertRaises(ValueError):
+            MOD.validate_event_payload(bad_empty)
+
+        bad_extra = dict(ev, secret_note="nope")
+        with self.assertRaises(ValueError):
+            MOD.validate_event_payload(bad_extra)
+
+        bad_bool = dict(ev, idle_pane_count=True)
+        with self.assertRaises(ValueError):
+            MOD.validate_event_payload(bad_bool)
+
+    def test_valid_and_invalid_plugins_unhealthy(self):
+        ev = {
+            "kind": "rex.plugins.unhealthy",
+            "host": "omarchy",
+            "observed_at": "2026-12-17T13:30:00Z",
+            "failing_plugins": [
+                {"plugin": "rex-atuin", "error": "atuin binary missing", "check": "dependency"},
+                {"plugin": "rex-broken", "error": "module not found", "check": "lua"},
+            ],
+        }
+        self.assertEqual(MOD.validate_event_payload(ev), ev)
+
+        bad_empty = dict(ev, failing_plugins=[])
+        with self.assertRaises(ValueError):
+            MOD.validate_event_payload(bad_empty)
+
+        bad_multiline = dict(ev, failing_plugins=[{"plugin": "rex-broken", "error": "line1\nline2"}])
+        with self.assertRaises(ValueError):
+            MOD.validate_event_payload(bad_multiline)
+
+
+class BoardStarvedDetectorTests(unittest.TestCase):
+    def setUp(self):
+        cache_base = Path.home() / ".cache" / "rex-status" / "tmp"
+        cache_base.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix="bs-unit-", dir=cache_base)
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_repo_mapping_via_git_cwd_and_labels(self):
+        repo_dir = self.root / "work-shale"
+        repo_dir.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/andrew-bierman/shale.git"],
+            cwd=repo_dir,
+            check=True,
+        )
+        repos = [
+            "andrew-bierman/shale",
+            "andrew-bierman/cirque",
+            "andrew-bierman/PackRat---The-Ultimate-Travel-App",
+        ]
+        git_cache = {}
+        matched = MOD.map_block_to_repos(
+            {"foreground": {"cwd": str(repo_dir)}}, "", "", repos, git_cache
+        )
+        self.assertEqual(matched, {"andrew-bierman/shale"})
+
+        matched_lbl = MOD.map_block_to_repos(None, "PackRat QA", "cirque", repos, git_cache)
+        self.assertEqual(
+            matched_lbl,
+            {"andrew-bierman/PackRat---The-Ultimate-Travel-App", "andrew-bierman/cirque"},
+        )
+
+    def test_backlog_filtering_debounce_and_clear(self):
+        fake_gh = self.root / "gh"
+        fake_rex = self.root / "rex"
+        state_dir = self.root / "state"
+        state_dir.mkdir()
+        gh_data = self.root / "gh.json"
+        rex_data = self.root / "rex.json"
+
+        fake_gh.write_text(
+            f"""#!{sys.executable}
+import json, sys
+doc = json.loads(open({json.dumps(str(gh_data))}).read())
+args = sys.argv[1:]
+if args[:2] == ["repo", "list"]:
+    print("[]")
+elif args[:2] == ["issue", "list"]:
+    repo = args[args.index("-R") + 1]
+    print(json.dumps(doc.get("issues", {{}}).get(repo, [])))
+elif args[:2] == ["pr", "list"]:
+    repo = args[args.index("-R") + 1]
+    print(json.dumps(doc.get("prs", {{}}).get(repo, [])))
+elif args[:2] == ["project", "item-list"]:
+    if doc.get("project_fail"):
+        sys.exit(1)
+    print(json.dumps(doc.get("project", {{"items": []}})))
+""",
+            encoding="utf-8",
+        )
+        fake_gh.chmod(0o700)
+
+        fake_rex.write_text(
+            f"""#!{sys.executable}
+import json, sys
+doc = json.loads(open({json.dumps(str(rex_data))}).read())
+args = [a for a in sys.argv[1:] if a != "--autostart=false"]
+if args == ["ls", "--json"]:
+    print(json.dumps({{"sessions": doc.get("sessions", [])}}))
+elif args[:2] == ["block", "ls"]:
+    sid = args[args.index("-s") + 1]
+    print(json.dumps({{"blocks": doc.get("blocks", {{}}).get(sid, [])}}))
+elif args[:2] == ["api", "call"]:
+    method = args[4]
+    bid = json.loads(args[5])["block_id"]
+    print(json.dumps(doc.get(method, {{}}).get(bid, {{}})))
+""",
+            encoding="utf-8",
+        )
+        fake_rex.chmod(0o700)
+
+        # Issue #1 is open & unblocked; #2 is blocked; #3 has an open PR; #4 comes from Project #5.
+        gh_data.write_text(
+            json.dumps(
+                {
+                    "issues": {
+                        "andrew-bierman/shale": [
+                            {"number": 1, "labels": []},
+                            {"number": 2, "labels": [{"name": "blocked"}]},
+                            {"number": 3, "labels": []},
+                        ],
+                        "andrew-bierman/cirque": [],
+                    },
+                    "prs": {
+                        "andrew-bierman/shale": [
+                            {"closingIssuesReferences": [{"number": 3}]}
+                        ]
+                    },
+                    "project": {
+                        "items": [
+                            {
+                                "status": "Ready",
+                                "labels": [],
+                                "content": {
+                                    "type": "Issue",
+                                    "repository": "andrew-bierman/cirque",
+                                    "number": 4,
+                                },
+                            }
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        sid = "session:01a27b2c-9a8d-7e6a-a7c3-765343b30101"
+        b1 = "block:01a27b2c-9a8e-7189-b78d-de84ba100101"
+        b2 = "block:01a27b2c-9a8e-7189-b78d-de84ba100102"
+        rex_data.write_text(
+            json.dumps(
+                {
+                    "sessions": [{"session_id": sid, "label": "shale worker"}],
+                    "blocks": {
+                        sid: [
+                            {"block_id": b1, "creator_name": "com.superlogical.terminal"},
+                            {"block_id": b2, "creator_name": "com.superlogical.terminal"},
+                        ]
+                    },
+                    "com.superlogical.terminal.program_status": {
+                        b1: {"records": [{"state": "working", "app": "codex"}]},
+                        b2: {"records": [{"state": "idle", "app": "codex"}]},
+                    },
+                    "com.superlogical.terminal.process": {
+                        b1: {"foreground": {"pid": 1, "name": "codex"}, "last_exit": None},
+                        b2: {"foreground": {"pid": 2, "name": "bash"}, "last_exit": None},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        det_state = {}
+        repos = ["andrew-bierman/shale", "andrew-bierman/cirque"]
+        t0 = 1797538000
+        evs = MOD.evaluate_board_starved(
+            str(fake_rex),
+            str(fake_gh),
+            det_state,
+            {},
+            "omarchy",
+            t0,
+            repos=repos,
+            discover_rex=False,
+            idle_threshold_s=1800,
+            debounce_s=1800,
+            cache_ttl_s=600,
+        )
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["kind"], "rex.board.starved")
+        self.assertEqual(evs[0]["starved_repos"], ["andrew-bierman/cirque"])
+        self.assertEqual(
+            evs[0]["open_issue_counts"],
+            {"andrew-bierman/cirque": 1, "andrew-bierman/shale": 1},
+        )
+        self.assertEqual(evs[0]["idle_pane_count"], 1)
+
+        # Within debounce -> no second emission.
+        evs2 = MOD.evaluate_board_starved(
+            str(fake_rex),
+            str(fake_gh),
+            det_state,
+            {},
+            "omarchy",
+            t0 + 60,
+            repos=repos,
+            discover_rex=False,
+            idle_threshold_s=1800,
+            debounce_s=1800,
+            cache_ttl_s=600,
+        )
+        self.assertEqual(evs2, [])
+
+        # Past debounce -> reminder emits.
+        evs3 = MOD.evaluate_board_starved(
+            str(fake_rex),
+            str(fake_gh),
+            det_state,
+            {},
+            "omarchy",
+            t0 + 1860,
+            repos=repos,
+            discover_rex=False,
+            idle_threshold_s=1800,
+            debounce_s=1800,
+            cache_ttl_s=600,
+        )
+        self.assertEqual(len(evs3), 1)
+
+        # Add a working block for cirque -> cleared.
+        rex_data.write_text(
+            json.dumps(
+                {
+                    "sessions": [{"session_id": sid, "label": "shale and cirque"}],
+                    "blocks": {
+                        sid: [{"block_id": b1, "creator_name": "com.superlogical.terminal"}]
+                    },
+                    "com.superlogical.terminal.program_status": {
+                        b1: {"records": [{"state": "working", "app": "codex"}]}
+                    },
+                    "com.superlogical.terminal.process": {
+                        b1: {"foreground": {"pid": 1, "name": "codex"}, "last_exit": None}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        evs4 = MOD.evaluate_board_starved(
+            str(fake_rex),
+            str(fake_gh),
+            det_state,
+            {},
+            "omarchy",
+            t0 + 1920,
+            repos=repos,
+            discover_rex=False,
+            idle_threshold_s=1800,
+            debounce_s=1800,
+            cache_ttl_s=600,
+        )
+        self.assertEqual(evs4, [])
+        self.assertFalse(det_state["board_starved"]["is_starved"])
+
+
+class PluginsUnhealthyDetectorTests(unittest.TestCase):
+    def setUp(self):
+        cache_base = Path.home() / ".cache" / "rex-status" / "tmp"
+        cache_base.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix="ph-unit-", dir=cache_base)
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_discovery_and_debounce_with_cli_and_atuin(self):
+        init_lua = self.root / "init.lua"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        cache_dir = self.root / "cache"
+
+        atuin_bin = bin_dir / "atuin"
+        atuin_bin.write_text("#!/bin/sh\necho 'atuin 18.0.0'\n", encoding="utf-8")
+        atuin_bin.chmod(0o700)
+
+        cli_ok = bin_dir / "rex-pigeon-status"
+        cli_ok.write_text("#!/bin/sh\necho 'usage'\n", encoding="utf-8")
+        cli_ok.chmod(0o700)
+
+        cli_bad = bin_dir / "rex-omni"
+        cli_bad.write_text("#!/bin/sh\necho 'broken cli' >&2\nexit 2\n", encoding="utf-8")
+        cli_bad.chmod(0o700)
+
+        init_lua.write_text(
+            f'dofile("/some/rex-atuin/sha/init.lua").setup({{ atuin_bin = "{atuin_bin}" }})\n'
+            'require("rex-markdown").setup{}\n',
+            encoding="utf-8",
+        )
+
+        lua_plugins, cli_plugins = MOD.discover_installed_plugins(init_lua, bin_dir)
+        self.assertEqual([p["name"] for p in lua_plugins], ["rex-atuin", "rex-markdown"])
+        self.assertEqual(lua_plugins[0]["atuin_bin"], str(atuin_bin))
+        self.assertEqual(sorted(cli_plugins.keys()), ["rex-omni", "rex-pigeon-status"])
+
+        fake_rex = self.root / "fake-rex"
+        fake_rex.write_text(
+            f"""#!{sys.executable}
+import json, pathlib, socket, sys, time
+args = sys.argv[1:]
+if "server" in args and "run" in args:
+    ep = args[args.index("--listen") + 1]
+    sock_path = pathlib.Path(ep.removeprefix("unix://"))
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(sock_path))
+    s.listen(5)
+    while True:
+        time.sleep(0.2)
+elif "config" in args and "check" in args:
+    print(json.dumps({{"diagnostics": []}}))
+elif "actions" in args:
+    print("atuin_switch_harness\\nmd_open\\n")
+""",
+            encoding="utf-8",
+        )
+        fake_rex.chmod(0o700)
+
+        det_state = {}
+        t0 = 1797538000
+        evs = MOD.evaluate_plugins_health(
+            str(fake_rex),
+            det_state,
+            "omarchy",
+            t0,
+            init_lua_path=init_lua,
+            bin_dir=bin_dir,
+            cache_dir=cache_dir,
+            check_interval_s=600,
+            reminder_interval_s=1800,
+            timeout_s=5,
+        )
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["kind"], "rex.plugins.unhealthy")
+        self.assertEqual(
+            evs[0]["failing_plugins"],
+            [{"plugin": "rex-omni", "error": "broken cli", "check": "cli"}],
+        )
+
+        # Throttled within check_interval_s -> nothing.
+        self.assertEqual(
+            MOD.evaluate_plugins_health(
+                str(fake_rex),
+                det_state,
+                "omarchy",
+                t0 + 60,
+                init_lua_path=init_lua,
+                bin_dir=bin_dir,
+                cache_dir=cache_dir,
+                check_interval_s=600,
+                reminder_interval_s=1800,
+                timeout_s=5,
+            ),
+            [],
+        )
+
+        # Checked again at t0+700, same failing set, within reminder_interval_s -> debounced.
+        self.assertEqual(
+            MOD.evaluate_plugins_health(
+                str(fake_rex),
+                det_state,
+                "omarchy",
+                t0 + 700,
+                init_lua_path=init_lua,
+                bin_dir=bin_dir,
+                cache_dir=cache_dir,
+                check_interval_s=600,
+                reminder_interval_s=1800,
+                timeout_s=5,
+            ),
+            [],
+        )
+
+        # Fix rex-omni -> healthy, silent, clears failing_set.
+        cli_bad.write_text("#!/bin/sh\necho 'ok'\n", encoding="utf-8")
+        self.assertEqual(
+            MOD.evaluate_plugins_health(
+                str(fake_rex),
+                det_state,
+                "omarchy",
+                t0 + 1400,
+                init_lua_path=init_lua,
+                bin_dir=bin_dir,
+                cache_dir=cache_dir,
+                check_interval_s=600,
+                reminder_interval_s=1800,
+                timeout_s=5,
+            ),
+            [],
+        )
+        self.assertEqual(det_state["plugins_health"]["failing_set"], [])
 
 
 if __name__ == "__main__":

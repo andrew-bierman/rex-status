@@ -66,7 +66,12 @@ server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
 thread.start()
 url = f"http://127.0.0.1:{server.server_port}/api/sources/proj_test/rex-session-status"
-env = dict(os.environ, REX_PIGEON_DISABLE_QUOTAS="1")
+env = dict(
+    os.environ,
+    REX_PIGEON_DISABLE_QUOTAS="1",
+    REX_PIGEON_DISABLE_BOARD_STARVED="1",
+    REX_PIGEON_DISABLE_PLUGINS_HEALTH="1",
+)
 
 
 def run_emitter(hb=3600):
