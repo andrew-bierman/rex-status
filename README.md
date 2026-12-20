@@ -20,7 +20,7 @@ amber.setup({
     {
       "andrew-bierman/rex-status",
       main = "rex_status",
-      version = "^0.1.0",
+      version = "^0.2.0",
       build = 'mkdir -p "$AMBER_PREFIX/bin" && install -m 755 bin/ci-wait bin/ci-wait-jobs bin/rex-omni "$AMBER_PREFIX/bin/"',
     },
   },
@@ -34,6 +34,7 @@ Then reload Rex and install:
 ```sh
 rex config reload
 amber install andrew-bierman/rex-status
+rex config check
 mise use -g "github:bscott/bellwether@0.1.2"
 ```
 
