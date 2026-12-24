@@ -10,10 +10,12 @@ _rex_status_valid_command_name() {
 }
 
 # Does this option take a separate value for this command? (so it is not mistaken
-# for the subcommand: `git -C dir push`, `docker -H host build`)
+# for the subcommand: `git -C dir push`, `docker -H host build`, `pnpm --filter web build`)
 _rex_status_takes_value() {
   case "$1:$2" in
-    git:-C | git:-c | docker:-H | docker:--host | docker:--context | docker:-c | docker:--config | docker:--log-level | docker:-l) return 0 ;;
+    git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace) return 0 ;;
+    docker:-H | docker:--host | docker:--context | docker:-c | docker:--config | docker:--log-level | docker:-l) return 0 ;;
+    npm:--prefix | npm:-w | npm:--workspace | pnpm:--filter | pnpm:-F | pnpm:-C | pnpm:--dir | bun:--cwd | bun:--filter) return 0 ;;
   esac
   return 1
 }
@@ -31,6 +33,7 @@ _rex_status_wants() {
         if _rex_status_takes_value "$cmd" "$a"; then skip=1; fi
         continue
         ;;
+      +*) if [ "$cmd" = cargo ] && [ "$n" = 0 ]; then continue; fi ;; # cargo +nightly build
     esac
     n=$((n + 1))
     if [ "$n" = 1 ]; then sub=$a; else sub2=$a; break; fi
@@ -49,7 +52,7 @@ _rex_status_wants() {
         buildx) [ "$sub2" = build ] && return 0 ;;
       esac
       ;;
-    terraform) case $sub in apply | plan | init | destroy) return 0 ;; esac ;;
+    terraform | tofu) case $sub in apply | plan | init | destroy) return 0 ;; esac ;;
     nix) case $sub in build | flake) return 0 ;; esac ;;
     git) case $sub in push | pull | fetch | clone) return 0 ;; esac ;;
     cargo) case $sub in build | b | test | t | check | c | clippy | install | doc | bench) return 0 ;; esac ;;

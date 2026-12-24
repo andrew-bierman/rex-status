@@ -7,11 +7,14 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -70,10 +73,19 @@ class PigeonCaptureHandler(BaseHTTPRequestHandler):
         )
         body = json.dumps({"ok": code < 400}).encode("utf-8")
         self.send_response(code)
+        if 300 <= code < 400:
+            self.send_header("Location", "/login")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+    def do_GET(self):
+        self.server.gets.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
 
 class AllowlistSchemaTests(unittest.TestCase):
@@ -303,6 +315,7 @@ class EmitterLifecycleTests(unittest.TestCase):
         self.server.secret = "pgn_src_test_secret_1234567890"
         self.server.deliveries = []
         self.server.next_status = []
+        self.server.gets = []
         self.thread = threading.Thread(
             target=self.server.serve_forever, args=(0.05,), daemon=True
         )
@@ -411,8 +424,11 @@ else:
         )
 
     def run_emitter(self, *extra):
-        env = dict(
-            os.environ,
+        # Keep the developer's own pigeon.json and REX_PIGEON_* settings out of the run.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("REX_PIGEON_")}
+        env.update(
+            XDG_CONFIG_HOME=str(self.root / "xdg-config"),
+            XDG_STATE_HOME=str(self.root / "xdg-state"),
             REX_PIGEON_DISABLE_QUOTAS="1",
             REX_PIGEON_DISABLE_BOARD_STARVED="1",
             REX_PIGEON_DISABLE_PLUGINS_HEALTH="1",
@@ -535,6 +551,8 @@ else:
         os.chmod(self.secret_file, 0o644)
         res_perm = self.run_emitter()
         self.assertEqual(res_perm.returncode, 1)
+        self.assertIn("expected 0600", res_perm.stderr)
+        self.assertNotIn(self.server.secret, res_perm.stderr)
 
         self.secret_file.unlink()
         res_missing = self.run_emitter()
@@ -682,6 +700,169 @@ else:
         res_mac = self.run_emitter()
         self.assertEqual(res_mac.returncode, 0, res_mac.stderr)
         self.assertEqual(json.loads(self.server.deliveries[-1]["raw"])["kind"], "rex.session.exited")
+
+        # The shell stays open: exited is reported once, not on every later poll.
+        delivered = len(self.server.deliveries)
+        for _ in range(2):
+            res_again = self.run_emitter()
+            self.assertEqual(res_again.returncode, 0, res_again.stderr)
+        self.assertEqual(len(self.server.deliveries), delivered)
+
+    def test_never_tracked_exited_shell_is_not_reported(self):
+        self.write_fixture(ps_state="idle", last_exit=0)
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        kinds = [json.loads(d["raw"])["kind"] for d in self.server.deliveries]
+        self.assertEqual(kinds, ["rex.session.heartbeat"])
+        self.assertEqual(json.loads(self.server.deliveries[0]["raw"])["sessions"], [])
+
+    def test_redirect_is_retried_without_following(self):
+        self.write_fixture(ps_state="working")
+        for code in (301, 302, 303):
+            self.server.next_status = [code]
+            res = self.run_emitter()
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn(f"HTTP {code}", res.stderr)
+        self.assertEqual(self.server.gets, [])
+        state = json.loads((self.state_dir / "pigeon-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [ev["kind"] for ev in state["pending"]],
+            ["rex.session.working", "rex.session.heartbeat"],
+        )
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            [d["status"] for d in self.server.deliveries], [301, 302, 303, 202, 202]
+        )
+
+    def test_poisoned_state_file_recovers(self):
+        gone = "session:01a1dcc6-8b3e-7cf8-ba05-7b1a070d0aaa"
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "pigeon-state.json").write_text(
+            json.dumps(
+                {
+                    "last_heartbeat_at": 0,
+                    "sessions": {
+                        "s1": "x",
+                        gone: {"harness": "gemini", "state": "working"},
+                        "bad id!": {"harness": "codex", "state": "idle"},
+                    },
+                    "pending": [
+                        {
+                            "kind": "rex.session.idle",
+                            "host": "mbp",
+                            "session_id": gone,
+                            "harness": [],
+                            "state": "idle",
+                            "observed_at": "2026-12-16T17:00:00Z",
+                            "state_changed_at": "2026-12-16T17:00:00Z",
+                        },
+                        "not an event",
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.write_fixture(ps_state="working")
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(res.stderr.count("schema rejection"), 2)
+        kinds = [json.loads(d["raw"])["kind"] for d in self.server.deliveries]
+        self.assertEqual(kinds, ["rex.session.working", "rex.session.heartbeat"])
+        state = json.loads((self.state_dir / "pigeon-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["pending"], [])
+        self.assertEqual(len(state["sessions"]), 1)
+
+    def test_missing_rex_and_missing_explicit_config_fail_loudly(self):
+        self.write_fixture(ps_state="working")
+        res = self.run_emitter("--rex-bin", str(self.root / "no-such-rex"))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("rex not found", res.stderr)
+
+        res = self.run_emitter("--config", str(self.root / "no-such.json"))
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("config file not found", res.stderr)
+        self.assertEqual(self.server.deliveries, [])
+
+    def test_mistyped_config_values_fall_back_with_a_warning(self):
+        self.write_fixture(ps_state="working")
+        config = self.root / "pigeon.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "state_dir": 7,
+                    "secret_file": ["x"],
+                    "rex_bin": {"a": 1},
+                    "board_starved": {"project_number": "five", "idle_threshold_s": None},
+                    "plugins_health": {"timeout_s": "8s", "check_interval_s": -1, "init_lua": 3},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = self.run_emitter("--config", str(config))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(len(self.server.deliveries), 2)
+
+        config.write_text("{not json", encoding="utf-8")
+        res = self.run_emitter("--config", str(config))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ignoring unreadable config", res.stderr)
+
+        with mock.patch("sys.stderr"):
+            self.assertEqual(MOD._cfg_int({"k": "15m"}, "k", 900), 900)
+            self.assertEqual(MOD._cfg_int({"k": None}, "k", 900), 900)
+            self.assertEqual(MOD._cfg_int({"k": True}, "k", 900), 900)
+        self.assertEqual(MOD._cfg_int({"k": 60}, "k", 900), 60)
+        self.assertEqual(MOD._cfg_int({}, "k", 900), 900)
+        self.assertEqual(MOD.sanitize_host("build.box.example"), "build")
+        self.assertTrue(MOD.HOST_RE.fullmatch(MOD.sanitize_host(5)))
+
+    def test_sigterm_unwinds_and_stops_the_rex_child(self):
+        pid_file = self.root / "rex.pid"
+        slow_rex = self.root / "slow-rex"
+        slow_rex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, time\n"
+            f"open({json.dumps(str(pid_file))}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(slow_rex, 0o700)
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-I", str(BIN), "--dry-run",
+                "--rex-bin", str(slow_rex), "--state-dir", str(self.state_dir),
+                "--disable-board-starved", "--disable-plugins-health",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 8
+            while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            rex_pid = int(pid_file.read_text())
+            proc.send_signal(signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=8)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        # 143, not -15: the handler exits through finally blocks instead of dying in place.
+        self.assertEqual(proc.returncode, 143, stderr)
+        self.assertNotIn("Traceback", stderr)
+        deadline = time.monotonic() + 3
+        alive = True
+        while alive and time.monotonic() < deadline:
+            try:
+                os.kill(rex_pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                alive = False
+        self.assertFalse(alive, "rex child outlived SIGTERM")
 
     def test_agy_first_observation_and_no_repeat_spam_or_reset_drift(self):
         sid = "session:01a27b2c-9a8d-7e6a-a7c3-765343b3bcb8"
@@ -1025,6 +1206,129 @@ else:
         self.assertEqual(ev["kind"], "rex.session.limit_hit")
         self.assertEqual(ev["harness"], "agy")
         self.assertIn("reset_at", ev)
+
+
+class UntrustedInputTests(unittest.TestCase):
+    def test_parse_iso_epoch_rejects_non_finite_and_out_of_range_numbers(self):
+        self.assertEqual(MOD.parse_iso_epoch(1798000500), 1798000500)
+        self.assertEqual(MOD.parse_iso_epoch(1798000500.9), 1798000500)
+        for bad in (1798000500000, float("inf"), float("-inf"), float("nan"), -1, 0, True):
+            self.assertIsNone(MOD.parse_iso_epoch(bad), bad)
+
+    def run_quotas(self, outputs, now=1798000000.0):
+        """outputs maps a tool name to its stdout; absent tools are not on PATH."""
+
+        def fake_run(argv, **_):
+            return subprocess.CompletedProcess(argv, 0, outputs[argv[0]], "")
+
+        with mock.patch.object(MOD.shutil, "which", lambda name: name if name in outputs else None), \
+                mock.patch.object(MOD.subprocess, "run", fake_run):
+            return MOD.collect_quotas(now)
+
+    def test_collect_quotas_survives_unexpected_tool_output(self):
+        for payload in (
+            "[]",
+            "5",
+            '"text"',
+            '{"providers": 5}',
+            '{"providers": [7, {"ProviderID": 3, "Primary": []}]}',
+            '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": 100, "resetsAt": 1e999}}]}',
+            '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": 100, "resetsAt": 1798000500000}}]}',
+            '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": NaN, "resetsAt": 1798000500}}]}',
+            "not json",
+        ):
+            self.assertEqual(self.run_quotas({"usagebar": payload}), {}, payload)
+        for payload in ('{"a": 1}', '[3, {"provider": "codex", "usage": [1]}]', "not json"):
+            self.assertEqual(self.run_quotas({"codexbar": payload}), {}, payload)
+
+    def test_collect_quotas_picks_worst_window_and_falls_back_to_codexbar(self):
+        usagebar = json.dumps(
+            {
+                "providers": [
+                    {
+                        "ProviderID": "Claude",
+                        "Primary": {"usedPercentage": 40, "resetsAt": "2026-12-23T00:00:00Z"},
+                        "Secondary": {"usedPercentage": 100, "resetsAt": 1798000500},
+                        "Tertiary": {"usedPercentage": 100, "resetsAt": 1797000000},
+                    }
+                ]
+            }
+        )
+        codexbar = json.dumps(
+            [{"provider": "codex", "usage": {"weekly": {"usedPercent": 100, "resetsAt": 1798000900}}}]
+        )
+        now = 1798000000.0
+        quotas = self.run_quotas({"usagebar": usagebar, "codexbar": codexbar}, now)
+        self.assertEqual(quotas, {"claude": (100.0, 1798000500)})
+        self.assertEqual(
+            MOD.quota_limit_for_harness("claude-code", quotas, now),
+            (True, MOD.utc_iso(1798000500)),
+        )
+        self.assertEqual(MOD.quota_limit_for_harness("codex", quotas, now), (False, None))
+        self.assertEqual(
+            self.run_quotas({"usagebar": "{}", "codexbar": codexbar}, now),
+            {"codex": (100.0, 1798000900)},
+        )
+
+    def test_error_text_carries_no_terminal_control_sequences(self):
+        raw = "\x1b[31mboom\x1b[0m\t\x07\x1b]0;title\x07 \x9b2J end\r\nnext"
+        cleaned = MOD._sanitize_error_text(raw)
+        self.assertIsNone(MOD.CONTROL_CHARS_RE.search(cleaned))
+        self.assertTrue(cleaned.startswith("[31mboom"))
+        self.assertTrue(cleaned.endswith("end next"))
+        self.assertEqual(MOD._sanitize_error_text("\x1b\x07"), "unknown error")
+
+        event = {
+            "kind": "rex.plugins.unhealthy",
+            "host": "omarchy",
+            "observed_at": "2026-12-17T13:30:00Z",
+            "failing_plugins": [{"plugin": "rex-broken", "error": cleaned, "check": "lua"}],
+        }
+        self.assertEqual(MOD.validate_event_payload(event), event)
+        for bad in ("\x1b[31mred", "bell\x07", "tab\tbed", "c1 \x9b"):
+            event["failing_plugins"][0]["error"] = bad
+            with self.assertRaises(ValueError):
+                MOD.validate_event_payload(event)
+
+    def test_unhashable_allowlist_values_are_schema_errors(self):
+        session = {
+            "kind": "rex.session.idle",
+            "host": "mbp",
+            "session_id": "session:01a1dcc6-8b3e-7cf8-ba05-7b1a070d02b8",
+            "harness": "codex",
+            "state": "idle",
+            "observed_at": "2026-12-16T17:00:00Z",
+            "state_changed_at": "2026-12-16T17:00:00Z",
+        }
+        self.assertEqual(MOD.validate_event_payload(session), session)
+        for key in ("harness", "previous_state"):
+            for bad in ([], {}):
+                with self.assertRaises(ValueError):
+                    MOD.validate_event_payload(dict(session, **{key: bad}))
+        heartbeat = {
+            "kind": "rex.session.heartbeat",
+            "host": "mbp",
+            "observed_at": "2026-12-16T17:00:00Z",
+            "sessions": [dict({k: session[k] for k in ("session_id", "state", "observed_at", "state_changed_at")}, harness={})],
+        }
+        with self.assertRaises(ValueError):
+            MOD.validate_event_payload(heartbeat)
+
+    def test_load_sessions_keeps_only_well_formed_entries(self):
+        good = {"harness": "codex", "state": "idle"}
+        self.assertEqual(
+            MOD.load_sessions(
+                {
+                    "session:ok": good,
+                    "session:str": "x",
+                    "session:harness": {"harness": "gemini", "state": "idle"},
+                    "session:state": {"harness": "codex", "state": []},
+                    "bad id!": good,
+                }
+            ),
+            {"session:ok": good},
+        )
+        self.assertEqual(MOD.load_sessions([]), {})
 
 
 class BoardStarvedAndPluginsSchemaTests(unittest.TestCase):

@@ -21,7 +21,10 @@ mode=run target= repo=()
 while [ $# -gt 0 ]; do
   case $1 in
     run | pr) mode=$1 ;;
-    -R | --repo) repo=(-R "${2:?-R needs OWNER/REPO}"); shift ;;
+    -R | --repo)
+      [ -n "${2:-}" ] || { echo "ci-wait: $1 needs OWNER/REPO" >&2; exit 2; }
+      repo=(-R "$2"); shift ;;
+    --repo=?*) repo=(-R "${1#--repo=}") ;;
     -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
     -*) echo "ci-wait: unknown option $1" >&2; exit 2 ;;
     *) target=$1 ;;
@@ -59,6 +62,7 @@ on_signal() {
 }
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 start_job_reports() {
   local helper=./ci-wait-jobs
@@ -103,7 +107,13 @@ finish_cancelled() {
 if [ "$mode" = run ]; then
   if [ -z "$target" ]; then
     branch=$(git branch --show-current 2>/dev/null)
-    target=$(gh run list ${repo[@]+"${repo[@]}"} ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null)
+    gh_err=$(mktemp) || exit 1
+    target=$(gh run list ${repo[@]+"${repo[@]}"} ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>"$gh_err")
+    list_rc=$?
+    # A failed lookup (auth, network, rate limit) is not "no run": show what gh said.
+    [ "$list_rc" = 0 ] || { echo "ci-wait: gh run list failed (exit $list_rc)" >&2; cat "$gh_err" >&2; }
+    rm -f -- "$gh_err"
+    [ "$list_rc" = 0 ] || exit 1
     [ -n "$target" ] && [ "$target" != null ] || { echo "ci-wait: no workflow run found${branch:+ for branch $branch}" >&2; exit 1; }
   fi
   info=$(gh run view "$target" ${repo[@]+"${repo[@]}"} --json workflowName,displayTitle --jq '.workflowName + "\t" + .displayTitle' 2>/dev/null)

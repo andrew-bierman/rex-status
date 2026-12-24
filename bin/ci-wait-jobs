@@ -201,14 +201,20 @@ class JobReporter:
 def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
+    if len(sys.argv) < 6:
+        print("ci-wait-jobs: started by ci-wait, not run directly", file=sys.stderr)
+        return 2
     record_id, message, run_id, repository, bellwether, *emit_args = sys.argv[1:]
+    # ci-wait stops this reporter on exit. If ci-wait is killed outright it cannot, and
+    # the reporter would poll gh forever: stop once it has been reparented.
+    parent = os.getppid()
     query = ["gh", "run", "view", run_id]
     if repository:
         query.extend(["-R", repository])
     query.extend(["--json", "jobs"])
     reporter = JobReporter(record_id, message, bellwether, emit_args)
     try:
-        while not stop_requested:
+        while not stop_requested and os.getppid() == parent:
             result = run_command(query, QUERY_TIMEOUT, query=True)
             if result is not None and result.returncode == 0 and not stop_requested:
                 jobs = job_snapshot(result.stdout)
@@ -216,14 +222,15 @@ def main():
                     reporter.update(jobs)
 
             next_poll = time.monotonic() + POLL_INTERVAL
-            while not stop_requested:
+            while not stop_requested and os.getppid() == parent:
                 remaining = next_poll - time.monotonic()
                 if remaining <= 0:
                     break
                 time.sleep(min(remaining, CHECK_INTERVAL))
     finally:
         reporter.clear_children()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

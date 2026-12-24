@@ -10,7 +10,9 @@
 
 _rex_status_takes_value() {
   case "$1:$2" in
-    git:-C | git:-c | docker:-H | docker:--host | docker:--context | docker:-c | docker:--config | docker:--log-level | docker:-l) return 0 ;;
+    git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace) return 0 ;;
+    docker:-H | docker:--host | docker:--context | docker:-c | docker:--config | docker:--log-level | docker:-l) return 0 ;;
+    npm:--prefix | npm:-w | npm:--workspace | pnpm:--filter | pnpm:-F | pnpm:-C | pnpm:--dir | bun:--cwd | bun:--filter) return 0 ;;
   esac
   return 1
 }
@@ -27,6 +29,7 @@ _rex_status_wants() {
         if _rex_status_takes_value "$cmd" "$a"; then skip=1; fi
         continue
         ;;
+      +*) if [ "$cmd" = cargo ] && [ "$n" = 0 ]; then continue; fi ;; # cargo +nightly build
     esac
     n=$((n + 1))
     if [[ $n == 1 ]]; then sub=$a; else sub2=$a; break; fi
@@ -45,7 +48,7 @@ _rex_status_wants() {
         buildx) [[ $sub2 == build ]] && return 0 ;;
       esac
       ;;
-    terraform) case $sub in apply | plan | init | destroy) return 0 ;; esac ;;
+    terraform | tofu) case $sub in apply | plan | init | destroy) return 0 ;; esac ;;
     nix) case $sub in build | flake) return 0 ;; esac ;;
     git) case $sub in push | pull | fetch | clone) return 0 ;; esac ;;
     cargo) case $sub in build | b | test | t | check | c | clippy | install | doc | bench) return 0 ;; esac ;;
@@ -65,7 +68,7 @@ _rex_status_run() {
   if [[ -L $target && -x $target ]]; then resolved=${target:A}; fi
   if [[ $resolved == */libexec/rex-status-shim.bash &&
         -f ${resolved:h}/rex-status-policy.bash && -d ${resolved:h}/../bin ]]; then
-    if [[ -o posixbuiltins ]] && (( $+builtins[$cmd] )); then
+    if [[ -o posixbuiltins ]] && (( ${+builtins[$cmd]} )); then
       command "$cmd" "$@"
       return
     fi
@@ -88,7 +91,7 @@ _rex_status_run() {
   if [[ -n ${_rex_status_slow_started-} ]]; then
     _rex_status_slow_wrapped=1
   fi
-  if [[ -n $target ]] && (( $+commands[$cmd] )); then
+  if [[ -n $target ]] && (( ${+commands[$cmd]} )); then
     fresh=$(builtin unhash -- "$cmd" 2>/dev/null; builtin whence -p -- "$cmd" && printf '.') || fresh=
     if [[ $target != "${fresh%$'\n.'}" ]]; then
       command bellwether run --pty --msg="$cmd" -- "$target" "$@"
@@ -277,11 +280,11 @@ fi
 # lazy-loaders). Assigning through $functions needs no eval and no alias expansion.
 if [[ ${REX_STATUS-} != 0 ]]; then
   for _rex_status_c in ${=REX_STATUS_COMMANDS}; do
-    if [[ -z $_rex_status_c || $_rex_status_c == *[^A-Za-z0-9._+-]* ]]; then
+    if [[ -z $_rex_status_c || $_rex_status_c == (.|..) || $_rex_status_c == *[^A-Za-z0-9._+-]* ]]; then
       print -u2 "rex-status: ignoring invalid command name '$_rex_status_c'"
       continue
     fi
-    if (( $+functions[$_rex_status_c] )); then
+    if (( ${+functions[$_rex_status_c]} )); then
       [[ -o interactive ]] && print -u2 "rex-status: '$_rex_status_c' is already a function, not wrapping it"
       continue
     fi

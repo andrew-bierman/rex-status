@@ -43,7 +43,7 @@ _rex_status_is_managed_shim() {
   while [[ -L $path ]]; do
     [[ $hops -lt 40 ]] || return 1
     # Resolve the directory before following a relative link within it.
-    directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+    directory=$(CDPATH= builtin cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
     directory=${directory%.}
     link=$(command -p readlink "${directory%/}/${path##*/}" && printf '.') || return 1
     link=${link%$'\n.'}
@@ -53,7 +53,7 @@ _rex_status_is_managed_shim() {
     esac
     hops=$((hops + 1))
   done
-  directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+  directory=$(CDPATH= builtin cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
   directory=${directory%.}
   [[ ${directory%/}/${path##*/} == */libexec/rex-status-shim.bash &&
      -f $directory/rex-status-policy.bash && -d $directory/../bin ]]
