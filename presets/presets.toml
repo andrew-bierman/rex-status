@@ -54,7 +54,8 @@ blocked = [
 [pnpm]
 progress = 'Progress: resolved (?P<total>[0-9]+), reused [0-9]+, downloaded [0-9]+, added (?P<done>[0-9]+)'
 blocked = [
-  { pattern = '\([Yy]/[Nn]\)\s*$', kind = "question" },
+  # pnpm draws the default answer after the choices: "Proceed? (Y/n) ‣ true".
+  { pattern = '\([Yy]/[Nn]\)(?:\s+\S\s+(?:true|false))?\s*$', kind = "question" },
 ]
 
 # bun install: "Resolving [1/2]" redrawn in place.
@@ -65,7 +66,9 @@ progress = '\[(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
 # In the default TTY UI docker redraws a fancy bar that this cannot read; set
 # BUILDKIT_PROGRESS=plain (docker's own switch) to get step counts.
 [docker]
-progress = '^#[0-9]+ \[(?:[A-Za-z0-9_.-]+ )?(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
+# The step number is space-padded in stages of ten or more steps, and a multi-platform build adds
+# the platform: "#5 [linux/arm64 builder  2/11] COPY ...".
+progress = '^#[0-9]+ \[(?:[^\]\s]+ ){0,2} *(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
 blocked = [
   { pattern = '^Username:\s*$', kind = "auth", msg = "Docker registry username" },
 ]

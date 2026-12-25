@@ -4,7 +4,7 @@
 #
 #   shell/install.sh [bash|zsh|fish]      (default: the shell named by $SHELL)
 set -eu
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname "$here")
 sh_name=${1:-$(basename "${SHELL:-bash}")}
 case $sh_name in
@@ -14,10 +14,19 @@ case $sh_name in
   *) echo "rex-status: no snippet for '$sh_name' (have: bash, zsh, fish)" >&2; exit 2 ;;
 esac
 
-printf 'rex-status: nothing was changed. To enable the wrappers, add this line to %s yourself:\n\n' "$rc"
-printf '    source "%s/rex-status.%s"\n\n' "$here" "$sh_name"
+# Single-quote a path for the chosen shell. fish also reads \\ and \' inside single quotes.
+quote() {
+  if [ "$sh_name" = fish ]; then
+    printf '%s\n' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g" -e "1s/^/'/" -e "\$s/\$/'/"
+  else
+    printf '%s\n' "$1" | sed -e "s/'/'\\\\''/g" -e "1s/^/'/" -e "\$s/\$/'/"
+  fi
+}
 
-printf 'For PATH shims in non-interactive commands, run "%s/install-shims.sh" and prepend the printed directory to PATH.\n\n' "$here"
+printf 'rex-status: nothing was changed. To enable the wrappers, add this line to %s yourself:\n\n' "$rc"
+printf '    source %s\n\n' "$(quote "$here/rex-status.$sh_name")"
+
+printf 'For PATH shims in non-interactive commands, run %s and prepend the printed directory to PATH.\n\n' "$(quote "$here/install-shims.sh")"
 
 # Check from outside the repo: mise shims resolve per directory, so a tool pinned by this
 # repo's mise.toml works here but not in a new shell started elsewhere.
@@ -30,8 +39,8 @@ fi
 presets="${XDG_CONFIG_HOME:-$HOME/.config}/bellwether/presets.toml"
 printf 'Optional, for percent progress and prompt detection (bellwether reads one user file, %s):\n\n' "$presets"
 if [ -e "$presets" ]; then
-  printf '    # it already exists; merge by hand, names must not collide:\n    diff "%s" "%s/presets/presets.toml"\n' "$presets" "$root"
+  printf '    # it already exists; merge by hand, names must not collide:\n    diff %s %s\n' "$(quote "$presets")" "$(quote "$root/presets/presets.toml")"
 else
-  printf '    mkdir -p "%s"\n    cp "%s/presets/presets.toml" "%s"\n' "$(dirname "$presets")" "$root" "$presets"
+  printf '    mkdir -p %s\n    cp %s %s\n' "$(quote "$(dirname "$presets")")" "$(quote "$root/presets/presets.toml")" "$(quote "$presets")"
 fi
 printf '\nOpt out for one command with BELLWETHER=0 (e.g. BELLWETHER=0 make test), or set REX_STATUS=0 before sourcing.\n'

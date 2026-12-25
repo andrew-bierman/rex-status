@@ -10,8 +10,17 @@ M.version = "0.0.0"
 local VALID_SHELLS = { bash = true, zsh = true, fish = true }
 local triage_state = {}
 
-local function shell_quote(value)
-  return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
+-- Unlike bash and zsh, fish treats \\ and \' as escapes inside single quotes.
+local function shell_quote(value, shell)
+  if shell == "fish" then
+    return "'" .. value:gsub("[\\']", "\\%0") .. "'"
+  end
+  return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
+-- The checkout this file was loaded from, for callers that pass neither ctx nor opts.dir.
+local function own_root()
+  return debug.getinfo(1, "S").source:match("^@?(/.*)/lua/rex_status/init%.lua$")
 end
 
 local function resolve_root(opts, ctx)
@@ -26,7 +35,7 @@ local function resolve_root(opts, ctx)
   if type(opts) == "table" and type(opts.dir) == "string" and opts.dir ~= "" then
     return opts.dir
   end
-  return nil
+  return own_root()
 end
 
 --- Register rex-status actions (and Rex 1.1+ plugin block when available)
@@ -45,10 +54,16 @@ function M.setup(opts, ctx)
     keywords = "rex status shell wrapper bellwether setup",
     args = { shell = "string?" },
     run = function(_, args)
-      local shell = (type(args) == "table" and type(args.shell) == "string" and args.shell ~= "")
-        and args.shell or "zsh"
+      -- Rex 1.0.1 does not type-check --args JSON, so shell can be a number or boolean here.
+      local shell
+      if type(args) == "table" then
+        shell = args.shell
+      end
+      if shell == nil or shell == "" then
+        shell = "zsh"
+      end
       if not VALID_SHELLS[shell] then
-        error("unsupported shell '" .. shell .. "': expected bash, zsh, or fish", 0)
+        error("unsupported shell '" .. tostring(shell) .. "': expected bash, zsh, or fish", 0)
       end
       local script_rel = "shell/rex-status." .. shell
       local script_path = root and (root .. "/" .. script_rel) or script_rel
@@ -57,7 +72,7 @@ function M.setup(opts, ctx)
         plugin_dir = root,
         bin_dir = root and (root .. "/bin") or "bin",
         shell_script = script_path,
-        source_line = "source " .. shell_quote(script_path),
+        source_line = "source " .. shell_quote(script_path, shell),
       }
     end,
   })

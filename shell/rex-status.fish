@@ -4,15 +4,34 @@
 # Opt out for one command:  BELLWETHER=0 make test     (or REX_STATUS=0)
 # Change the allowlist:     set -g REX_STATUS_COMMANDS make pytest   (before sourcing)
 
-set -q REX_STATUS_COMMANDS; or set -g REX_STATUS_COMMANDS pytest py.test make npm pnpm bun docker terraform nix git cargo
+# Unset or empty means the default list, as in bash and zsh.
+string length -q -- $REX_STATUS_COMMANDS; or set -g REX_STATUS_COMMANDS pytest py.test make npm pnpm bun docker terraform nix git cargo
 
 function _rex_status_takes_value
     switch "$argv[1]:$argv[2]"
-        case 'git:-C' 'git:-c' 'git:--git-dir' 'git:--work-tree' 'git:--namespace'
+        case 'git:-C' 'git:-c' 'git:--git-dir' 'git:--work-tree' 'git:--namespace' 'git:--config-env' 'git:--attr-source'
             return 0
-        case 'docker:-H' 'docker:--host' 'docker:--context' 'docker:-c' 'docker:--config' 'docker:--log-level' 'docker:-l'
+        case 'docker:-H' 'docker:--host' 'docker:--context' 'docker:-c' 'docker:--config' 'docker:--log-level' 'docker:-l' 'docker:--tlscacert' 'docker:--tlscert' 'docker:--tlskey' 'docker:--builder'
             return 0
-        case 'npm:--prefix' 'npm:-w' 'npm:--workspace' 'pnpm:--filter' 'pnpm:-F' 'pnpm:-C' 'pnpm:--dir' 'bun:--cwd' 'bun:--filter'
+        case 'npm:--prefix' 'npm:-C' 'npm:-w' 'npm:--workspace' 'npm:--registry' 'npm:--loglevel' 'npm:--cache' 'npm:--userconfig' 'npm:--globalconfig'
+            return 0
+        case 'npm:--script-shell' 'npm:--omit' 'npm:--include' 'npm:--tag' 'npm:--node-options' 'npm:--otp'
+            return 0
+        case 'pnpm:--filter' 'pnpm:--filter-prod' 'pnpm:-F' 'pnpm:-C' 'pnpm:--dir' 'pnpm:--loglevel' 'pnpm:--reporter' 'pnpm:--registry' 'pnpm:--store-dir'
+            return 0
+        case 'pnpm:--lockfile-dir' 'pnpm:--modules-dir' 'pnpm:--virtual-store-dir' 'pnpm:--network-concurrency' 'pnpm:--child-concurrency'
+            return 0
+        case 'pnpm:--node-linker' 'pnpm:--package-import-method'
+            return 0
+        case 'bun:--cwd' 'bun:--filter' 'bun:-F'
+            return 0
+        case 'cargo:--color' 'cargo:--config' 'cargo:-Z' 'cargo:-C'
+            return 0
+        case 'nix:--option' 'nix:--experimental-features' 'nix:--extra-experimental-features' 'nix:--log-format' 'nix:--store' 'nix:--system'
+            return 0
+        case 'nix:-j' 'nix:--max-jobs' 'nix:--cores' 'nix:--builders' 'nix:--access-tokens' 'nix:--substituters' 'nix:--extra-substituters'
+            return 0
+        case 'nix:--trusted-public-keys' 'nix:--extra-trusted-public-keys'
             return 0
     end
     return 1
@@ -26,8 +45,8 @@ function _rex_status_wants
     set -l skip 0
     set -l n 0
     for a in $argv
-        if test $skip = 1
-            set skip 0
+        if test $skip -gt 0
+            set skip (math $skip - 1)
             continue
         end
         if test "$a" = --
@@ -36,6 +55,10 @@ function _rex_status_wants
         if string match -q -- '-*' $a
             if _rex_status_takes_value $cmd $a
                 set skip 1
+            end
+            # nix --option NAME VALUE
+            if test "$cmd:$a" = nix:--option
+                set skip 2
             end
             continue
         end
@@ -120,8 +143,8 @@ end
 # Names are validated; an existing function or alias of the same name is kept (source this
 # file BEFORE lazy-loaders).
 if test "$REX_STATUS" != 0
-    # An inherited environment variable is one space-separated element; a fish list is many.
-    for c in (string split -n ' ' -- $REX_STATUS_COMMANDS)
+    # An inherited environment variable is one whitespace-separated element; a fish list is many.
+    for c in (string match -ra '\S+' -- $REX_STATUS_COMMANDS)
         if contains -- $c . ..; or not string match -qr '^[A-Za-z0-9._+-]+$' -- $c
             echo "rex-status: ignoring invalid command name '$c'" >&2
             continue
