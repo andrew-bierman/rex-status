@@ -25,7 +25,8 @@ command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)"
 export PATH="$ROOT/tests/fake-bin:$PATH" REX_STATUS_EMIT_ARGS=--stdout FAKE_GH_LOG=$RUN/gh.log
 unset BELLWETHER REX_STATUS_BELLWETHER FAKE_GH_CONCLUSION FAKE_GH_CONCLUSION_EXIT \
   FAKE_GH_WATCH_EXIT FAKE_GH_WATCH_GATE FAKE_GH_WATCH_SLEEP FAKE_GH_WATCH_TIMEOUT \
-  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR FAKE_GH_LIST_EXIT FAKE_GH_LIST_EMPTY
+  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR FAKE_GH_LIST_EXIT FAKE_GH_LIST_EMPTY \
+  FAKE_GH_WORKFLOW FAKE_GH_HOLD FAKE_GH_HOLD_READY
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
@@ -67,7 +68,7 @@ start_gated_run() {
 
 wait_ready() {
   local gate=$1 i
-  for ((i = 0; i < 100; i++)); do
+  for ((i = 0; i < 600; i++)); do
     if ! kill -0 "$wrapper_pid" 2>/dev/null; then
       bad "ci-wait exited before watch readiness (${gate##*/})" "$(cat "$gate/err")"
       return 1
@@ -199,6 +200,14 @@ owned_processes_stopped() {
   done
 }
 
+# polled WANT LOG REPO: at least WANT job queries. A query that times out on a loaded machine is
+# rightly repeated, so allow a few more, but not a reporter that polls without waiting.
+polled() {
+  local n
+  n=$(grep -Fc "gh run view 4242 -R $3 --json jobs" "$2")
+  [ "$n" -ge "$1" ] && [ "$n" -le $(($1 + 10)) ]
+}
+
 # Failed polls preserve visible records. Reordering and name collisions preserve IDs.
 gate=$RUN/job-updates
 mkdir -p "$gate/jobs" || exit 2
@@ -214,10 +223,10 @@ cat >"$gate/jobs/4.json" <<'JSON'
 JSON
 : >"$gate/jobs/5.hold"
 FAKE_GH_LOG="$gate/gh.log" FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" \
-  FAKE_GH_WATCH_STDERR='synthetic watch stderr' FAKE_GH_WATCH_EXIT=23 FAKE_GH_WATCH_TIMEOUT=30 \
+  FAKE_GH_WATCH_STDERR='synthetic watch stderr' FAKE_GH_WATCH_EXIT=23 FAKE_GH_WATCH_TIMEOUT=90 \
   "$CW" "${target[@]}" >"$gate/out" 2>"$gate/err" &
 wrapper_pid=$!
-if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 250; then
+if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 600; then
   read -r gh_pid <"$gate/ready"
   read -r query_pid query_child <"$gate/jobs/5.ready"
   : >"$gate/release"
@@ -226,7 +235,7 @@ if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 250; then
   bellwether decode <"$gate/out" >"$gate/records"
   if [ "$rc" = 23 ] && owned_processes_stopped "$gh_pid" "$query_pid" "$query_child" &&
     [ "$(cat "$gate/err")" = 'synthetic watch stderr' ] &&
-    [ "$(grep -Fc 'gh run view 4242 -R owner/repo --json jobs' "$gate/gh.log")" = 5 ] &&
+    polled 5 "$gate/gh.log" owner/repo &&
     grep -Fx 'gh run watch 4242 -R owner/repo --exit-status' "$gate/gh.log" >/dev/null &&
     python3 -I - "$gate/records" "$gate/out" <<'PY'
 import json
@@ -300,16 +309,17 @@ PY
 (
   cd "$gate/repo" || exit 2
   FAKE_GH_LOG="$gate/gh.log" FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" \
-    FAKE_GH_WATCH_TIMEOUT=45 FAKE_GH_TITLE="$(cat "$gate/title")" \
+    FAKE_GH_WATCH_TIMEOUT=120 FAKE_GH_TITLE="$(cat "$gate/title")" \
     exec "$CW" run --repo other/repo
 ) >"$gate/out" 2>"$gate/err" &
 wrapper_pid=$!
 # Four 3 s poll intervals precede the fifth query; leave room for a loaded machine.
-if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 300; then
+# The sixth follows a 5 s query timeout and a 3 s interval, then starts 49 emitters.
+if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 600; then
   read -r query_pid query_child <"$gate/jobs/5.ready"
   ready_reports=$(bellwether decode <"$gate/out")
   if ! grep -F '"progress"' <<<"$ready_reports" >/dev/null &&
-    wait_for_record "$gate/out" '"id":"ci/Build-Test-Linux/48"' 65; then
+    wait_for_record "$gate/out" '"id":"ci/Build-Test-Linux/48"' 200; then
     : >"$gate/release"
     wait "$wrapper_pid"; rc=$?
     wrapper_pid=
@@ -318,7 +328,7 @@ if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 300; then
       [ ! -s "$gate/err" ] &&
       grep -Fx "gh run list -R other/repo --branch ci-wait-fixture --limit 1 --json databaseId --jq .[0].databaseId" "$gate/gh.log" >/dev/null &&
       grep -Fx 'gh run watch 4242 -R other/repo --exit-status' "$gate/gh.log" >/dev/null &&
-      [ "$(grep -Fc 'gh run view 4242 -R other/repo --json jobs' "$gate/gh.log")" = 6 ] &&
+      polled 6 "$gate/gh.log" other/repo &&
       python3 -I - "$gate/records" <<'PY'
 import json
 import sys
@@ -366,7 +376,7 @@ cp "$RUN/job-updates/jobs/1.json" "$gate/jobs/1.json"
 : >"$gate/jobs/2.hold"
 FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" "$CW" run >"$gate/out" 2>"$gate/err" &
 wrapper_pid=$!
-if wait_ready "$gate" && wait_for_file "$gate/jobs/2.ready" 55; then
+if wait_ready "$gate" && wait_for_file "$gate/jobs/2.ready" 400; then
   read -r gh_pid <"$gate/ready"
   read -r query_pid query_child <"$gate/jobs/2.ready"
   kill -TERM "$wrapper_pid"
@@ -403,7 +413,7 @@ signal.signal(signal.SIGINT, signal.SIG_DFL)
 with (case / "out").open("wb") as output, (case / "err").open("wb") as error:
     wrapper = subprocess.Popen([script, "run"], stdout=output, stderr=error, env=env)
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and wrapper.poll() is None:
             with (case / "out").open("rb") as data:
                 decoded = subprocess.check_output(["bellwether", "decode"], stdin=data)
@@ -414,7 +424,7 @@ with (case / "out").open("wb") as output, (case / "err").open("wb") as error:
             sys.exit("SIGINT fixture did not report jobs")
         watch_pid = int((case / "ready").read_text())
         wrapper.send_signal(signal.SIGINT)
-        assert wrapper.wait(timeout=5) == 130
+        assert wrapper.wait(timeout=30) == 130
         assert (case / "jobs" / "count").read_text().strip() == "1"
         try:
             os.kill(watch_pid, 0)
@@ -437,6 +447,34 @@ then
   fi
 else
   bad "SIGINT fixture" "$(cat "$gate/err")"
+fi
+
+# A slow machine must not leave finished jobs in the tab: clears get as long as other reports.
+gate=$RUN/slow-clear
+mkdir -p "$gate/jobs" || exit 2
+printf '{"jobs":[{"databaseId":11,"name":"build","status":"in_progress"},{"databaseId":22,"name":"test","status":"queued"}]}\n' >"$gate/jobs/1.json"
+cat >"$gate/bellwether" <<'SH'
+#!/bin/sh
+case "$2" in clear) sleep 0.4 ;; esac
+exec bellwether "$@"
+SH
+chmod +x "$gate/bellwether"
+REX_STATUS_BELLWETHER="$gate/bellwether" FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" \
+  "$CW" run >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate" && wait_for_record "$gate/out" '"id":"ci/Build-Test-Linux/22"' 200; then
+  : >"$gate/release"
+  wait "$wrapper_pid"
+  wrapper_pid=
+  got=$(reports <"$gate/out")
+  if [ "$(grep -c '^clear id=ci/Build-Test-Linux/' <<<"$got")" = 2 ]; then
+    ok "slow emitter: every job record is still cleared"
+  else
+    bad "slow emitter left job records behind" "$got"
+  fi
+else
+  bad "slow emitter fixture did not report jobs" "$(cat "$gate/err")"
+  stop_wrapper
 fi
 
 if ! grep -E 'gh (run view .*--json jobs|pr .*--json jobs)' "$RUN/no-jobs.log" >/dev/null &&
@@ -494,6 +532,42 @@ else
   bad "no run found" "rc=$rc" "$(cat "$RUN/err")"
 fi
 
+# A signal during a gh lookup cancels too: no failure message, no result, exit 130 / 143.
+# The signal goes to the whole process group, as Ctrl-C from a terminal does.
+lookup_signal() { # name mode held-call signal want_rc want_reports
+  local name=$1 mode=$2 call=$3 sig=$4 want_rc=$5 want=$6 gate rc
+  gate=$(mktemp -d "$RUN/lookup.XXXXXX") || exit 2
+  FAKE_GH_HOLD="$call" FAKE_GH_HOLD_READY="$gate/ready" python3 -I - "$sig" "$gate/ready" "$CW" "$mode" \
+    >"$gate/out" 2>"$gate/err" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sig, ready, *command = sys.argv[1:]
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+wrapper = subprocess.Popen(command, start_new_session=True)
+deadline = time.monotonic() + 15
+while not os.path.exists(ready) and time.monotonic() < deadline and wrapper.poll() is None:
+    time.sleep(0.05)
+os.killpg(wrapper.pid, getattr(signal, sig))
+sys.exit(wrapper.wait(timeout=15))
+PY
+  rc=$?
+  if [ -s "$gate/err" ]; then bad "$name" "rc=$rc" "$(cat "$gate/err")"; return; fi
+  check_result "$name" "$want_rc" "$want" "$rc" <"$gate/out"
+}
+lookup_signal "SIGINT during gh run list: exit 130, not a gh failure" run "run list" SIGINT 130 ""
+lookup_signal "SIGTERM during gh run list: exit 143, not a gh failure" run "run list" SIGTERM 143 ""
+lookup_signal "SIGINT during the PR summary: idle, exit 130" pr "pr checks --json" SIGINT 130 \
+"working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
+idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI"
+
+t "workflow name starting with a hyphen: reports are not dropped" 0 \
+"working id=ci/lint app=ci msg=-lint: Add feature
+done id=ci/lint app=ci msg=-lint: success" -- FAKE_GH_WORKFLOW=-lint "$CW" run
+
 # ci-wait killed outright cannot stop its job reporter; the reporter must notice and exit
 # instead of polling gh forever.
 gate=$RUN/orphan
@@ -501,7 +575,7 @@ mkdir -p -- "$gate/jobs" || exit 2
 printf '{"jobs":[{"databaseId":11,"name":"build","status":"in_progress","conclusion":""}]}\n' >"$gate/jobs/current.json"
 FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" "$CW" "${target[@]}" >"$gate/out" 2>"$gate/err" &
 wrapper_pid=$!
-if wait_ready "$gate" && wait_for_file "$gate/jobs/reporter.pid" 100; then
+if wait_ready "$gate" && wait_for_file "$gate/jobs/reporter.pid" 400; then
   read -r reporter_pid <"$gate/jobs/reporter.pid"
   kill -KILL "$wrapper_pid" 2>/dev/null
   wait "$wrapper_pid" 2>/dev/null

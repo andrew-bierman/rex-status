@@ -4,7 +4,13 @@ cd "$(dirname "$0")/.."
 export TMPDIR="${TMPDIR:-$HOME/.cache/rex-e2e}"
 mkdir -p "$TMPDIR"
 rex version
-bash tests/amber-compat.sh
-bash tests/amber-readme-e2e.sh
-bash tests/rex-pigeon-status-e2e.sh
-bash tests/golden.sh
+# Without these, Ctrl-C ends the current suite and starts the next one.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+fail=0
+# Run every suite even after a failure, so one CI run shows all of them.
+for suite in amber-compat rex-action-e2e rex-pigeon-status-e2e rex-pigeon-detectors-e2e golden amber-readme-e2e; do
+  echo "== $suite"
+  bash "tests/$suite.sh" || { echo "FAILED $suite"; fail=1; }
+done
+exit "$fail"

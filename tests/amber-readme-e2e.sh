@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Follows the README's "With Amber" section on an isolated Rex server: Amber's own installer, the
+# verbatim Lua snippet, then the actions and binaries it promises.
+# Needs the network, and tests the PUBLISHED rex-status release that the snippet's version range
+# selects, not this checkout (tests/amber-compat.sh and tests/rex-action-e2e.sh cover the checkout).
 if [[ ${1:-} != --fixture ]]; then
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   exec python3 -I "$here/isolated-rex.py" bash "$here/amber-readme-e2e.sh" --fixture "$@"
@@ -17,11 +21,30 @@ export REX_SERVER="unix://$REX_TEST_SOCKET"
 
 # Install Amber via its official installer into the throwaway $HOME.
 # Redirect stdout so [ -t 1 ] is false and the installer runs non-interactively.
-curl -fsSL https://raw.githubusercontent.com/rawnly/amber/main/install.sh -o "$HOME/install-amber.sh"
-sh "$HOME/install-amber.sh" </dev/null >/dev/null
-
 AMBER_HOME="$HOME/.local/share/rex/amber"
 AMBER_BIN="$AMBER_HOME/bin/amber"
+# Bound and retry every transfer, including the curl and git calls inside the installer.
+printf 'connect-timeout = 10\nmax-time = 60\nretry = 2\n' > "$HOME/.curlrc"
+export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=15
+
+# retry COMMAND...: three attempts, for upstream network failures only.
+retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    "$@" && return 0
+    echo "Attempt $attempt of 3 failed: $*" >&2
+    sleep "$attempt"
+  done
+  return 1
+}
+install_amber() {
+  # The installer refuses an existing directory, so a failed attempt must not leave one.
+  rm -rf -- "$HOME/.local/share/rex/amber"
+  curl -fsSL https://raw.githubusercontent.com/rawnly/amber/main/install.sh -o "$HOME/install-amber.sh" &&
+    sh "$HOME/install-amber.sh" </dev/null >/dev/null &&
+    test -x "$AMBER_BIN"  # the installer only warns when this download fails
+}
+retry install_amber || { echo "Could not install Amber from upstream" >&2; exit 1; }
 test -f "$AMBER_HOME/amber.lua" || { echo "Missing $AMBER_HOME/amber.lua" >&2; exit 1; }
 test -x "$AMBER_BIN" || { echo "Missing $AMBER_BIN" >&2; exit 1; }
 export PATH="$AMBER_HOME/bin:$PATH"
@@ -61,7 +84,7 @@ check_out=$(rex config check 2>&1) || {
   echo "$check_out" >&2
   exit 1
 }
-if echo "$check_out" | grep -qE "module amber not found|attempt to index a non-table object\(nil\)"; then
+if grep -qE "module amber not found|attempt to index a non-table object\(nil\)" <<<"$check_out"; then
   echo "Unexpected error in rex config check:" >&2
   echo "$check_out" >&2
   exit 1
@@ -80,21 +103,22 @@ PY
 
 # 2. Reload config, install plugins via Amber, and verify plugin list + registered actions.
 rex config reload
-amber install --plain </dev/null
+install_plugins() { amber install --plain </dev/null; }
+retry install_plugins || { echo "amber install failed" >&2; exit 1; }
 
 list_out=$(amber list --plain </dev/null)
 echo "$list_out"
-if echo "$list_out" | grep -q "No plugins declared"; then
+if grep -q "No plugins declared" <<<"$list_out"; then
   echo "amber list reported 'No plugins declared'" >&2
   exit 1
 fi
-if ! echo "$list_out" | grep -q "andrew-bierman/rex-status"; then
+if ! grep -q "andrew-bierman/rex-status" <<<"$list_out"; then
   echo "amber list did not show andrew-bierman/rex-status" >&2
   exit 1
 fi
 
 actions_out=$(rex actions)
-if ! echo "$actions_out" | grep -q "rex_status_info"; then
+if ! grep -q "rex_status_info" <<<"$actions_out"; then
   echo "rex actions did not include rex_status_info:" >&2
   echo "$actions_out" >&2
   exit 1

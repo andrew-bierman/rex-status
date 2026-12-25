@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
+# The plugin-health and board-starved detectors of bin/rex-pigeon-status against real Rex servers.
+# Hermetic: the plugin under test is this checkout, and `gh` is a fake with fixed answers, so
+# neither your init.lua, your plugins nor your GitHub login affect the result.
 set -euo pipefail
 if [[ ${1:-} != --fixture ]]; then
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-  REAL_GH=$(command -v gh || true)
-  if [[ "$REAL_GH" == */mise/shims/* ]]; then
-    FOUND_GH=$(find "$HOME/.local/share/mise/installs/gh" -maxdepth 4 -type f -name gh 2>/dev/null | head -1 || true)
-    if [[ -n "$FOUND_GH" ]]; then
-      REAL_GH="$FOUND_GH"
-    fi
-  fi
-  exec python3 -I "$here/isolated-rex.py" bash "$here/rex-pigeon-detectors-e2e.sh" --fixture "$HOME" "$REAL_GH" "$@"
+  # The health check starts its own disposable server, so it needs the CLI without the fixture shim.
+  real_rex=$(command -v rex) || { echo "rex not found on PATH" >&2; exit 2; }
+  exec python3 -I "$here/isolated-rex.py" bash "$here/rex-pigeon-detectors-e2e.sh" --fixture "$real_rex" "$@"
 fi
 if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
       $(command -v rex) != "$HOME/bin/rex" ]]; then
@@ -17,10 +15,8 @@ if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
   exit 2
 fi
 shift
-REAL_HOME="${1:?missing real home}"
-REAL_GH="${2:?missing real gh}"
-shift 2
-REAL_REX=$(PATH="$REAL_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" command -v rex)
+REAL_REX="${1:?missing real rex}"
+shift
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="$HOME/detectors-e2e"
@@ -32,37 +28,37 @@ chmod 600 "$SECRET_FILE"
 
 ln -sf "$ROOT/bin/rex-pigeon-status" "$HOME/.local/bin/rex-pigeon-status"
 
-# Build an isolated init.lua from the host's live ~/.config/rex/init.lua (if present).
-python3 -I - "$REAL_HOME" "$HOME/.config/rex/init.lua" <<'PY'
-import pathlib
-import sys
+# A healthy config: this checkout's Lua plugin.
+cat > "$HOME/.config/rex/init.lua" <<LUA
+package.path = "$ROOT/lua/?.lua;$ROOT/lua/?/init.lua;" .. package.path
+require("rex_status").setup({}, { dir = "$ROOT", module_dir = "$ROOT" })
+LUA
 
-real_home = pathlib.Path(sys.argv[1])
-init_lua = pathlib.Path(sys.argv[2])
-real_init = real_home / ".config" / "rex" / "init.lua"
+# Fixed GitHub answers. worked: 1 issue, covered by a working Rex session. backlog: 5 issues, of which
+# one is labelled blocked and one has an open pull request; the project board adds issue 6.
+cat > "$WORK/gh" <<'GH'
+#!/bin/sh
+case "$1 $2 $4" in
+  "issue list example/worked") echo '[{"number":1,"labels":[]}]' ;;
+  "issue list example/backlog") echo '[{"number":1,"labels":[]},{"number":2,"labels":[{"name":"bug"}]},{"number":3,"labels":[{"name":"blocked"}]},{"number":4,"labels":[]},{"number":5,"labels":[]}]' ;;
+  "issue list example/empty") echo '[]' ;;
+  "pr list example/backlog") echo '[{"closingIssuesReferences":[{"number":4}]}]' ;;
+  "pr list "*) echo '[]' ;;
+  "project item-list "*) echo '{"items":[{"status":"Todo","content":{"type":"Issue","repository":"example/backlog","number":6}},{"status":"Done","content":{"type":"Issue","repository":"example/empty","number":7}}]}' ;;
+  *) echo "fake gh: unhandled: $*" >&2; exit 99 ;;
+esac
+GH
+chmod +x "$WORK/gh"
 
-if real_init.is_file():
-    content = real_init.read_text(encoding="utf-8", errors="replace")
-    content = content.replace('os.getenv("HOME")', repr(str(real_home)))
-    content = content.replace("os.getenv('HOME')", repr(str(real_home)))
-    init_lua.write_text(content, encoding="utf-8")
-else:
-    init_lua.write_text("-- No host init.lua; clean init.lua\n", encoding="utf-8")
-PY
-
-mkdir -p "$WORK/atuin-cfg"
-printf 'auto_sync = false\nupdate_check = false\n' > "$WORK/atuin-cfg/config.toml"
-export ATUIN_CONFIG_DIR="$WORK/atuin-cfg"
-
-python3 -I - "$ROOT" "$WORK" "$SECRET_FILE" "$STATE_DIR" "$REAL_HOME" "$REAL_REX" "$REAL_GH" <<'PY'
+python3 -I - "$ROOT" "$WORK" "$SECRET_FILE" "$STATE_DIR" "$REAL_REX" <<'PY'
 import hashlib
 import hmac
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -70,9 +66,8 @@ root = Path(sys.argv[1])
 work = Path(sys.argv[2])
 secret_file = Path(sys.argv[3])
 state_dir = Path(sys.argv[4])
-real_home = Path(sys.argv[5])
-real_rex = sys.argv[6]
-real_gh = sys.argv[7]
+real_rex = sys.argv[5]
+gh_bin = work / "gh"
 secret = secret_file.read_text().strip()
 bin_path = root / "bin" / "rex-pigeon-status"
 deliveries = []
@@ -102,10 +97,6 @@ thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True
 thread.start()
 url = f"http://127.0.0.1:{server.server_port}/api/sources/proj_test/rex-session-status"
 env = dict(os.environ, REX_PIGEON_DISABLE_QUOTAS="1")
-# Ensure gh finds its config when HOME is isolated.
-gh_cfg = real_home / ".config" / "gh"
-if gh_cfg.is_dir():
-    env["GH_CONFIG_DIR"] = str(gh_cfg)
 
 
 def run_emitter(*extra):
@@ -135,11 +126,30 @@ def run_emitter(*extra):
         raise RuntimeError(f"rex-pigeon-status failed ({proc.returncode}): {proc.stderr}")
 
 
+def detector_state():
+    return json.loads((state_dir / "pigeon-detectors-state.json").read_text(encoding="utf-8"))
+
+
+def rex_json(*args):
+    return json.loads(subprocess.check_output(["rex", *args], text=True, timeout=10))
+
+
+def wait_working(sid, bid):
+    deadline = time.monotonic() + 10
+    call = json.dumps({"block_id": bid, "args": {}})
+    while time.monotonic() < deadline:
+        doc = rex_json("api", "call", "-s", sid, "com.superlogical.terminal.program_status", call)
+        if any(r.get("state") == "working" for r in doc.get("records") or []):
+            return
+        time.sleep(0.1)
+    raise RuntimeError("The fixture session never reported working")
+
+
 try:
     init_lua = Path.home() / ".config" / "rex" / "init.lua"
     bin_dir = Path.home() / ".local" / "bin"
 
-    # 1. Real installed plugins healthy check -> zero rex.plugins.unhealthy events.
+    # 1. Healthy plugin -> the check runs and emits no rex.plugins.unhealthy event.
     run_emitter(
         "--disable-board-starved",
         "--plugins-check-interval", "0",
@@ -149,6 +159,8 @@ try:
     )
     unhealthy_1 = [d for d in deliveries if d["kind"] == "rex.plugins.unhealthy"]
     assert unhealthy_1 == [], f"Expected healthy plugins, got: {unhealthy_1}"
+    health = detector_state()["plugins_health"]
+    assert health["last_checked_at"] > 0 and health["failing_set"] == [], f"Health check did not run: {health}"
 
     # 2. Inject a deliberately broken Lua plugin -> must emit rex.plugins.unhealthy.
     broken_dir = Path.home() / ".config" / "rex" / "plugins" / "rex-broken"
@@ -167,8 +179,9 @@ try:
     )
     unhealthy_2 = [d for d in deliveries if d["kind"] == "rex.plugins.unhealthy"]
     assert len(unhealthy_2) == 1, f"Expected 1 rex.plugins.unhealthy, got {unhealthy_2}"
-    failing_names = [f["plugin"] for f in unhealthy_2[0]["failing_plugins"]]
-    assert "rex-broken" in failing_names, f"Expected rex-broken in {unhealthy_2[0]}"
+    # rex-status may be listed as well: Rex drops every action when the config fails to load.
+    errors = {f["plugin"]: f["error"] for f in unhealthy_2[0]["failing_plugins"]}
+    assert "deliberate plugin boom" in errors.get("rex-broken", ""), f"Expected rex-broken in {unhealthy_2[0]}"
 
     # 3. Repeat within reminder interval -> debounced.
     run_emitter(
@@ -182,50 +195,48 @@ try:
     unhealthy_3 = [d for d in deliveries if d["kind"] == "rex.plugins.unhealthy"]
     assert len(unhealthy_3) == 1, f"Expected debounce, got {len(unhealthy_3)} events"
 
-    # 4. Real GitHub backlog vs isolated Rex server -> must emit rex.board.starved.
-    gh_bin = real_gh
-    assert gh_bin, "gh CLI required for real board.starved E2E"
-    probe = subprocess.run(
-        [gh_bin, "repo", "view", "andrew-bierman/rex-status", "--json", "name"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert probe.returncode == 0, f"gh not authenticated in E2E: {probe.stderr}"
-
-    run_emitter(
+    # 4. Backlog in two repos, one of them worked on in a real Rex session -> rex.board.starved for the other.
+    board_args = (
         "--disable-plugins-health",
-        "--gh-bin", gh_bin,
-        "--board-repo", "andrew-bierman/shale",
-        "--board-repo", "andrew-bierman/cirque",
-        "--board-repo", "andrew-bierman/talus",
-        "--board-repo", "andrew-bierman/pigeon",
-        "--board-repo", "andrew-bierman/rex-status",
+        "--gh-bin", str(gh_bin),
+        "--board-repo", "example/worked",
+        "--board-repo", "example/backlog",
+        "--board-repo", "example/empty",
         "--board-debounce", "1800",
     )
-    starved_1 = [d for d in deliveries if d["kind"] == "rex.board.starved"]
-    assert len(starved_1) == 1, f"Expected 1 rex.board.starved, got {starved_1}"
-    assert starved_1[0]["starved_repos"], f"Empty starved_repos: {starved_1[0]}"
-    assert starved_1[0]["open_issue_counts"], f"Empty open_issue_counts: {starved_1[0]}"
+    report_working = "printf '\\033]7501;state=working:app=claude-code\\033\\\\'; exec sleep 120"
+    sid = rex_json("session", "new", "fix worked", "--keep-open", "--json", "--cwd", str(work), "--", "sh", "-c", report_working)["session_id"]
+    try:
+        bid = rex_json("block", "ls", "-s", sid, "--json")["blocks"][0]["block_id"]
+        wait_working(sid, bid)
+        run_emitter(*board_args)
+        starved_1 = [d for d in deliveries if d["kind"] == "rex.board.starved"]
+        assert len(starved_1) == 1, f"Expected 1 rex.board.starved, got {starved_1}"
+        seen = {k: starved_1[0][k] for k in ("starved_repos", "open_issue_counts", "idle_pane_count", "reason")}
+        assert seen == {
+            "starved_repos": ["example/backlog"],
+            "open_issue_counts": {"example/backlog": 4, "example/worked": 1},
+            "idle_pane_count": 0,
+            "reason": "unworked_backlog",
+        }, f"Unexpected rex.board.starved: {starved_1[0]}"
 
-    # Repeat within debounce -> no second emission.
-    run_emitter(
-        "--disable-plugins-health",
-        "--gh-bin", gh_bin,
-        "--board-repo", "andrew-bierman/shale",
-        "--board-repo", "andrew-bierman/cirque",
-        "--board-repo", "andrew-bierman/talus",
-        "--board-repo", "andrew-bierman/pigeon",
-        "--board-repo", "andrew-bierman/rex-status",
-        "--board-debounce", "1800",
+        # Repeat within debounce -> no second emission.
+        run_emitter(*board_args)
+        starved_2 = [d for d in deliveries if d["kind"] == "rex.board.starved"]
+        assert len(starved_2) == 1, f"Expected debounce for board.starved, got {len(starved_2)}"
+    finally:
+        subprocess.run(["rex", "session", "kill", sid], check=True, timeout=10)
+
+    # 5. The session is gone -> the repo it covered is starved too, which is news despite the debounce.
+    run_emitter(*board_args)
+    starved_3 = [d for d in deliveries if d["kind"] == "rex.board.starved"]
+    assert [d["starved_repos"] for d in starved_3[1:]] == [["example/backlog", "example/worked"]], (
+        f"Expected example/worked to become starved, got {starved_3[1:]}"
     )
-    starved_2 = [d for d in deliveries if d["kind"] == "rex.board.starved"]
-    assert len(starved_2) == 1, f"Expected debounce for board.starved, got {len(starved_2)}"
 
     print("SAMPLE_PLUGINS_UNHEALTHY=" + json.dumps(unhealthy_2[0], separators=(",", ":"), sort_keys=True))
     print("SAMPLE_BOARD_STARVED=" + json.dumps(starved_1[0], separators=(",", ":"), sort_keys=True))
-    print("PASS rex-pigeon-detectors E2E (real Rex + real plugins + real GitHub)")
+    print("PASS rex-pigeon-detectors E2E (real Rex, this checkout's plugin, fake gh)")
 finally:
     server.shutdown()
     server.server_close()

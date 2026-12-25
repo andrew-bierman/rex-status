@@ -15,17 +15,17 @@ TMPDIR = "{{env.HOME}}/.cache/rex-status/tmp"
 XDG_CACHE_HOME = "{{env.HOME}}/.cache/rex-status/xdg-cache"
 
 [tasks.test]
-description = "Run every test: preset replay, shell wrappers, ci-wait, rex-omni and the Rex golden harness"
+description = "Run every test: preset replay, shell wrappers, ci-wait, rex-omni, Pigeon and the real-Rex suites"
 run = "tests/run-all.sh"
 
 [tasks.check]
 description = "Fast static checks, no Rex needed: syntax and hygiene guards"
 run = """
 set -e
-for f in shell/*.bash shell/install-shims.sh tests/*.sh bin/ci-wait; do bash -n "$f"; done
+for f in shell/*.bash shell/install-shims.sh scripts/e2e tests/*.sh tests/scenarios/*.sh bin/ci-wait; do bash -n "$f"; done
 sh -n shell/install.sh
 fish --no-execute shell/rex-status.fish
-python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(path).read_bytes(), path, "exec") for path in sys.argv[1:]]' bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status tests/rex-omni.py tests/rex-pigeon-status.py
+python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(path).read_bytes(), path, "exec") for path in sys.argv[1:]]' bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status tests/*.py
 tests/hygiene.sh
 """
 
@@ -60,3 +60,23 @@ run = "tests/rex-omni.py"
 [tasks."test:pigeon-status"]
 description = "Schema-allowlist and signed-webhook tests for bin/rex-pigeon-status"
 run = "tests/rex-pigeon-status.py"
+
+[tasks."test:e2e"]
+description = "Every real-Rex suite on disposable servers, as CI runs them"
+run = "scripts/e2e"
+
+[tasks."test:action"]
+description = "Runs the plugin's rex_status_info action on a disposable Rex server"
+run = "bash tests/rex-action-e2e.sh"
+
+[tasks."test:pigeon-e2e"]
+description = "bin/rex-pigeon-status session events from a disposable Rex server"
+run = "tests/rex-pigeon-status-e2e.sh"
+
+[tasks."test:pigeon-detectors"]
+description = "bin/rex-pigeon-status plugin and board detectors on a disposable Rex server"
+run = "tests/rex-pigeon-detectors-e2e.sh"
+
+[tasks."test:amber-readme"]
+description = "README Amber install on a disposable Rex server (network; tests the published plugin)"
+run = "tests/amber-readme-e2e.sh"

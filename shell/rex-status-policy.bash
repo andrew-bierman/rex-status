@@ -11,11 +11,21 @@ _rex_status_valid_command_name() {
 
 # Does this option take a separate value for this command? (so it is not mistaken
 # for the subcommand: `git -C dir push`, `docker -H host build`, `pnpm --filter web build`)
+# `nix --option NAME VALUE` takes two; _rex_status_wants handles the second.
 _rex_status_takes_value() {
   case "$1:$2" in
-    git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace) return 0 ;;
-    docker:-H | docker:--host | docker:--context | docker:-c | docker:--config | docker:--log-level | docker:-l) return 0 ;;
-    npm:--prefix | npm:-w | npm:--workspace | pnpm:--filter | pnpm:-F | pnpm:-C | pnpm:--dir | bun:--cwd | bun:--filter) return 0 ;;
+    git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace | git:--config-env | git:--attr-source) return 0 ;;
+    docker:-H | docker:--host | docker:--context | docker:-c | docker:--config | docker:--log-level | docker:-l | docker:--tlscacert | docker:--tlscert | docker:--tlskey | docker:--builder) return 0 ;;
+    npm:--prefix | npm:-C | npm:-w | npm:--workspace | npm:--registry | npm:--loglevel | npm:--cache | npm:--userconfig | npm:--globalconfig) return 0 ;;
+    npm:--script-shell | npm:--omit | npm:--include | npm:--tag | npm:--node-options | npm:--otp) return 0 ;;
+    pnpm:--filter | pnpm:--filter-prod | pnpm:-F | pnpm:-C | pnpm:--dir | pnpm:--loglevel | pnpm:--reporter | pnpm:--registry | pnpm:--store-dir) return 0 ;;
+    pnpm:--lockfile-dir | pnpm:--modules-dir | pnpm:--virtual-store-dir | pnpm:--network-concurrency | pnpm:--child-concurrency) return 0 ;;
+    pnpm:--node-linker | pnpm:--package-import-method) return 0 ;;
+    bun:--cwd | bun:--filter | bun:-F) return 0 ;;
+    cargo:--color | cargo:--config | cargo:-Z | cargo:-C) return 0 ;;
+    nix:--option | nix:--experimental-features | nix:--extra-experimental-features | nix:--log-format | nix:--store | nix:--system) return 0 ;;
+    nix:-j | nix:--max-jobs | nix:--cores | nix:--builders | nix:--access-tokens | nix:--substituters | nix:--extra-substituters) return 0 ;;
+    nix:--trusted-public-keys | nix:--extra-trusted-public-keys) return 0 ;;
   esac
   return 1
 }
@@ -26,11 +36,12 @@ _rex_status_wants() {
   local cmd=$1 a sub= sub2= skip=0 n=0
   shift
   for a in "$@"; do
-    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); continue; fi
     case $a in
       --) break ;;
       -*)
         if _rex_status_takes_value "$cmd" "$a"; then skip=1; fi
+        if [ "$cmd:$a" = nix:--option ]; then skip=2; fi
         continue
         ;;
       +*) if [ "$cmd" = cargo ] && [ "$n" = 0 ]; then continue; fi ;; # cargo +nightly build

@@ -11,7 +11,7 @@ jobs:
       unit: ${{ steps.unit.outcome }}
       e2e: ${{ steps.e2e.outcome }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -19,18 +19,37 @@ jobs:
       - name: Unpack verified Bellwether v0.1.2 into runner scratch space
         run: |
           asset=bellwether-cli-x86_64-unknown-linux-gnu
-          curl --fail --silent --show-error --location "https://github.com/bscott/bellwether/releases/download/v0.1.2/$asset.tar.gz" -o "$RUNNER_TEMP/$asset.tar.gz"
+          curl -fsSL --retry 3 --max-time 120 "https://github.com/bscott/bellwether/releases/download/v0.1.2/$asset.tar.gz" -o "$RUNNER_TEMP/$asset.tar.gz"
           echo "e19785ea58e3c895f1fc44a65c5b74919dcc854cf3717353be0c8d2e7d8ac735  $RUNNER_TEMP/$asset.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$asset.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$asset" >> "$GITHUB_PATH"
-      - name: Hygiene, fake GitHub and loopback fixtures
-        id: unit
+      # The unit step sets REX_STATUS_REQUIRE_SHELLS, so tests/shell.sh fails if either is missing.
+      - name: Install Zsh and verified Fish 4.9.3
         run: |
-          test_home=$(mktemp -d "$RUNNER_TEMP/rex-status.XXXXXXXX")
-          env -i HOME="$test_home" TMPDIR="$test_home" PATH="$PATH" LC_ALL=C bash -es <<'BASH'
-            for fixture in tests/*.sh bin/ci-wait shell/rex-status.bash; do bash -n "$fixture"; done
+          sudo apt-get update && sudo apt-get install -y zsh
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 120 https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz -o fish.tar.xz
+          echo '8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095  fish.tar.xz' | sha256sum -c -
+          mkdir fish-bin
+          tar -xJf fish.tar.xz -C fish-bin fish
+          echo "$RUNNER_TEMP/fish-bin" >> "$GITHUB_PATH"
+          zsh --version
+          fish-bin/fish --version
+      - name: Hygiene, shell wrappers, presets, fake GitHub and loopback fixtures
+        id: unit
+        timeout-minutes: 10
+        run: |
+          # Keep this short: tests bind Unix sockets below it, and their paths are limited to 107 bytes.
+          test_home=$(mktemp -d "$RUNNER_TEMP/rs.XXXXXX")
+          env -i HOME="$test_home" TMPDIR="$test_home" PATH="$PATH" LC_ALL=C REX_STATUS_REQUIRE_SHELLS="zsh fish" bash -e /dev/fd/3 3<<'BASH' </dev/null
+            for fixture in scripts/e2e tests/*.sh tests/scenarios/*.sh bin/ci-wait shell/*.bash shell/install-shims.sh; do bash -n "$fixture"; done
             sh -n shell/install.sh
+            zsh -n shell/rex-status.zsh
+            fish --no-execute shell/rex-status.fish
             bash tests/hygiene.sh
+            python3 -I tests/isolated-rex-test.py
+            bash tests/shell.sh
+            bash tests/presets.sh
             bash tests/ci-wait.sh
             python3 -I tests/rex-omni.py
             python3 -I tests/rex-pigeon-status.py
@@ -43,12 +62,22 @@ jobs:
           mkdir rex-bin
           tar -xzf rex.tar.gz -C rex-bin rex
           echo "$RUNNER_TEMP/rex-bin" >> "$GITHUB_PATH"
-      - name: Install Zsh
-        run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Exercise isolated Rex commands
         id: e2e
         timeout-minutes: 8
+        env:
+          REX_STATUS_ARTIFACT_DIR: ${{ runner.temp }}/rex-fixture-logs
         run: scripts/e2e
+      # Server logs, screens and events of the disposable sessions. The fixture starts them with a
+      # fixed environment, so no runner token or variable can appear in them.
+      - name: Keep fixture logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rex-fixture-logs
+          path: ${{ runner.temp }}/rex-fixture-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   factory-proof:
     if: always()

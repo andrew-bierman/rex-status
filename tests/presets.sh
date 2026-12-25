@@ -13,11 +13,26 @@ RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}/presets
 export TMPDIR=${TMPDIR:-$HOME/.cache/rex-status/tmp}
 UPDATE=0 filters=()
 for a in "$@"; do if [ "$a" = --update ]; then UPDATE=1; else filters+=("$a"); fi; done
-command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)" >&2; exit 2; }
+# Missing tools exit 2 before any replay. No real pytest, docker, etc. is needed.
+missing=
+for tool in bellwether python3; do command -v "$tool" >/dev/null || missing="$missing $tool"; done
+[ -z "$missing" ] || { echo "tests/presets.sh: missing required tools:$missing" >&2; exit 2; }
+bellwether --version >/dev/null 2>&1 || { echo "tests/presets.sh: bellwether is on PATH but does not run" >&2; exit 2; }
 
 rm -rf "$RUN"; mkdir -p "$RUN/bin" "$RUN/xdg/bellwether" "$ROOT/tests/golden/presets"
 cp "$ROOT/presets/presets.toml" "$RUN/xdg/bellwether/presets.toml"
 # bellwether rejects a malformed presets file before running anything, so this is also a syntax check.
+
+# Short captures kept inline. docker 29.9.2 `build --progress=plain` pads the step number once a
+# stage has ten steps, and prefixes the platform in a multi-platform build. pnpm 10.23.0 draws the
+# default answer after "(Y/n)" and moves the cursor back over it.
+mkdir -p "$RUN/fixtures"
+printf '%s\r\n' '#1 [internal] load build definition from Dockerfile' '#4 [ 1/11] COPY f /f1' \
+  '#5 [ 2/11] COPY f /f2' '#13 [10/11] COPY f /f10' '#14 [11/11] COPY f /f11' >"$RUN/fixtures/docker-padded.raw"
+printf '%s\r\n' '#4 [linux/arm64  1/11] COPY f /f1' '#5 [linux/arm/v7 builder  2/11] COPY f /f2' \
+  '#14 [linux/arm/v7 builder 11/11] COPY f /f11' >"$RUN/fixtures/docker-platform.raw"
+printf '\033[?25l\033[36m?\033[39m \033[1mThe modules directories will be removed and reinstalled from scratch. Proceed?\033[22m \033[2m(Y/n)\033[22m \033[2m\342\200\243\033[22m \033[36mtrue\033[39m\033[4D\007\033[?25h' \
+  >"$RUN/fixtures/pnpm-modules-prompt.raw"
 
 fmt() { python3 -I -c '
 import json, sys
@@ -36,7 +51,7 @@ for line in sys.stdin:
 # replay: run the current $fixture/$cmd/$opts through bellwether into $RUN/$name.txt
 replay() {
   # shellcheck disable=SC2086
-  XDG_CONFIG_HOME=$RUN/xdg bellwether run --pty --stdout -- "$RUN/bin/$cmd" "$ROOT/tests/fixtures/$fixture" $opts </dev/null 2>"$RUN/$name.err" |
+  XDG_CONFIG_HOME=$RUN/xdg bellwether run --pty --stdout -- "$RUN/bin/$cmd" "$source" $opts </dev/null 2>"$RUN/$name.err" |
     bellwether decode | fmt >"$RUN/$name.txt"
 }
 
@@ -59,6 +74,9 @@ while IFS=$'\t' read -r -u 3 fixture cmd opts mode; do
     [ $hit = 1 ] || continue
   fi
   ln -sf "$ROOT/tests/replay.py" "$RUN/bin/$cmd"
+  source=$ROOT/tests/fixtures/$fixture
+  [ -f "$source" ] || source=$RUN/fixtures/$fixture
+  [ -f "$source" ] || { echo "FAIL $name: no fixture"; fail=1; ran=$((ran + 1)); continue; }
   golden=$ROOT/tests/golden/presets/$name.txt
   replay
   # Replay timing sits near bellwether's 200 ms progress throttle and 150 ms prompt-stability

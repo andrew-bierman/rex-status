@@ -4,6 +4,7 @@
 # pty log. Covers: TTY gating, BELLWETHER=0 opt-out, exit codes, fatal signals, the subcommand
 # allowlist, nesting ids (BELLWETHER_PARENT_ID), and install.sh not touching rc files.
 # bash always; fish and zsh when installed (mise provides both).
+# Requires bellwether, python3 and util-linux script(1).
 #
 #   tests/shell.sh
 set -u
@@ -11,7 +12,15 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUN=${REX_STATUS_RUN_DIR:-$HOME/.cache/rex-status/golden-run}/shell
 export TMPDIR=${TMPDIR:-$HOME/.cache/rex-status/tmp}
 rm -rf "$RUN"; mkdir -p "$RUN"
-command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)" >&2; exit 2; }
+# Missing tools exit 2 before any test runs. zsh and fish are optional and print SKIP, unless
+# REX_STATUS_REQUIRE_SHELLS names them (CI: REX_STATUS_REQUIRE_SHELLS="zsh fish").
+missing=
+for tool in bellwether python3 script ${REX_STATUS_REQUIRE_SHELLS-}; do
+  command -v "$tool" >/dev/null || missing="$missing $tool"
+done
+[ -z "$missing" ] || { echo "tests/shell.sh: missing required tools:$missing" >&2; exit 2; }
+bellwether --version >/dev/null 2>&1 || { echo "tests/shell.sh: bellwether is on PATH but does not run" >&2; exit 2; }
+script --version 2>/dev/null | grep -q util-linux || { echo "tests/shell.sh: needs script(1) from util-linux" >&2; exit 2; }
 export PATH="$ROOT/tests/fake-bin:$PATH"
 unset BELLWETHER BELLWETHER_PARENT_ID REX_STATUS REX_STATUS_COMMANDS BASH_ENV ENV
 
@@ -41,7 +50,8 @@ run_in() {
     fish) inner=$(printf 'fish --no-config -c %q' "source '$ROOT/shell/rex-status.fish'; $cmd") ;;
     zsh) inner=$(printf 'zsh -f -c %q' "source '$ROOT/shell/rex-status.zsh'; $cmd") ;;
   esac
-  SHELL=/bin/sh PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
+  # %q writes multi-line commands as $'...', which script(1) cannot pass to dash (/bin/sh on Ubuntu).
+  SHELL=/bin/bash PATH="${EXTRA_PATH:+$EXTRA_PATH:}$PATH" script -qefc "$inner" "$LOG" </dev/null >/dev/null 2>&1
   RC=$?
 }
 
@@ -121,6 +131,22 @@ for k in "${shells[@]}"; do
   else bad "$k: inherited REX_STATUS_COMMANDS" "stdout: $out" "stderr: $err"; fi
 done
 
+# Tabs and newlines separate names too, and an empty variable means the default list.
+for k in "${shells[@]}"; do
+  S=$ROOT/shell/rex-status.$k
+  case $k in
+    bash) cmd=". '$S'; for n in make pytest git; do declare -F -- \"\$n\" >/dev/null && printf 1 || printf 0; done"; sh=(bash --noprofile --norc -c "$cmd") ;;
+    zsh) cmd="source '$S'; for n in make pytest git; do printf %s \${+functions[\$n]}; done"; sh=(zsh -f -c "$cmd") ;;
+    fish) cmd="source '$S'; for n in make pytest git; functions -q -- \$n; and printf 1; or printf 0; end"; sh=(fish --no-config -c "$cmd") ;;
+  esac
+  out=$(REX_STATUS_COMMANDS=$'make\n\tpytest\n' "${sh[@]}" 2>&1)
+  if [ "$out" = 110 ]; then ok "$k: REX_STATUS_COMMANDS is split on tabs and newlines"
+  else bad "$k: tab/newline-separated REX_STATUS_COMMANDS" "$out"; fi
+  out=$(REX_STATUS_COMMANDS='' "${sh[@]}" 2>&1)
+  if [ "$out" = 111 ]; then ok "$k: empty REX_STATUS_COMMANDS uses the default list"
+  else bad "$k: empty REX_STATUS_COMMANDS" "$out"; fi
+done
+
 if command -v zsh >/dev/null; then
   check "ksharrays: wrapped command still reports" zsh 'setopt ksharrays; make ok' 0 "working
 done"
@@ -148,7 +174,17 @@ for k in "${shells[@]}"; do
     "0 pnpm --filter web build" "0 pnpm -F web run build" "1 pnpm --filter build dev" \
     "0 npm --workspace web run build" "1 npm --prefix build run dev" "0 bun --cwd app test" \
     "0 git --git-dir .git push" "1 git --work-tree push log" "0 cargo +nightly build" "1 cargo +nightly new x" \
-    "0 tofu plan" "1 tofu fmt"; do
+    "0 tofu plan" "1 tofu fmt" "0 terraform -chdir=infra plan" "1 terraform -chdir=plan fmt" \
+    "0 git --config-env http.extraHeader=H push" "0 git --attr-source HEAD fetch" "1 git --config-env push log" \
+    "0 docker --tlscacert ca.pem --tlscert cert.pem --tlskey key.pem build ." "1 docker --tlskey build ps" \
+    "0 docker buildx --builder ci build ." "1 docker buildx --builder build ls" \
+    "0 cargo --color never build" "0 cargo --config net.offline=true test" "0 cargo -Z unstable-options -C dir build" \
+    "1 cargo --color build tree" \
+    "0 npm -C web install" "0 npm --registry http://x ci" "0 npm --loglevel error run build" "1 npm -C build run dev" \
+    "0 pnpm --filter-prod web build" "0 pnpm --reporter append-only install" "0 pnpm --store-dir s install" \
+    "1 pnpm --reporter build dev" "0 bun -F web build" "1 bun -F build dev" \
+    "0 nix --extra-experimental-features nix-command build .#x" "0 nix --option cores 2 build .#x" \
+    "0 nix -j 4 --log-format raw build" "1 nix --option build flake eval x"; do
     exp=${row%% *}; rest=${row#* }
     # shellcheck disable=SC2086
     want "$k" "$exp" $rest
@@ -162,8 +198,38 @@ before=$(cd "$fakehome" && find . -type f -exec sha256sum {} + | sort)
 out=$(HOME=$fakehome XDG_CONFIG_HOME= SHELL=/usr/bin/bash "$ROOT/shell/install.sh"; for s in zsh fish; do HOME=$fakehome XDG_CONFIG_HOME= "$ROOT/shell/install.sh" $s; done)
 after=$(cd "$fakehome" && find . -type f -exec sha256sum {} + | sort)
 if [ "$before" = "$after" ]; then ok "install.sh leaves rc files and config untouched"; else bad "install.sh modified files"; fi
-case $out in *'source "'*"/shell/rex-status.bash"*"rex-status.zsh"*"rex-status.fish"*) ok "install.sh prints a source line for each shell" ;; *) bad "install.sh output missing source lines" "$out" ;; esac
+case $out in *"source '"*"/shell/rex-status.bash'"*"rex-status.zsh"*"rex-status.fish"*) ok "install.sh prints a source line for each shell" ;; *) bad "install.sh output missing source lines" "$out" ;; esac
 if HOME=$fakehome "$ROOT/shell/install.sh" tcsh >/dev/null 2>&1; then bad "install.sh accepted an unknown shell"; else ok "install.sh rejects an unknown shell"; fi
+
+# The printed lines must work as pasted, whatever the checkout path contains.
+odd="$RUN/a b\$HOME\`echo x\`\"q'r\\\\s\\t!u"
+mkdir -p "$odd" "$RUN/cdpath/shell"
+cp -R "$ROOT/shell" "$ROOT/presets" "$odd/"
+for k in "${shells[@]}"; do
+  case $k in
+    bash) sh=(bash --noprofile --norc -c); probe='declare -F make >/dev/null && echo defined' ;;
+    zsh) sh=(zsh -f -c); probe='(( ${+functions[make]} )) && echo defined' ;;
+    fish) sh=(fish --no-config -c); probe='functions -q make; and echo defined' ;;
+  esac
+  HOME=$fakehome XDG_CONFIG_HOME="$odd/$k-config" "$odd/shell/install.sh" "$k" >"$RUN/odd.$k"
+  out=$("${sh[@]}" "$(grep '^    source ' "$RUN/odd.$k")
+$probe" 2>&1)
+  if [ "$out" = defined ]; then ok "$k: install.sh source line survives special characters in the path"
+  else bad "$k: install.sh source line with special characters" "$out"; fi
+  out=$("${sh[@]}" "$(grep -E '^    (mkdir|cp) ' "$RUN/odd.$k")" 2>&1)
+  if cmp -s "$ROOT/presets/presets.toml" "$odd/$k-config/bellwether/presets.toml"; then
+    ok "$k: install.sh preset commands survive special characters in the path"
+  else bad "$k: install.sh preset commands with special characters" "$out"; fi
+done
+out=$(cd "$ROOT" && CDPATH="$RUN/cdpath" HOME=$fakehome sh shell/install.sh bash)
+case $out in *"source '$ROOT/shell/rex-status.bash'"*) ok "install.sh ignores an exported CDPATH" ;; *) bad "install.sh with CDPATH" "$out" ;; esac
+
+# A checkout below /home/user must not hide a leaked home path (/home/user is the placeholder).
+mkdir -p "$RUN/home/user/repo/tests/golden" "$RUN/home/user/repo/tests/fixtures"
+printf 'ok /home/user/x\n' >"$RUN/home/user/repo/tests/golden/a"
+if "$ROOT/tests/hygiene.sh" "$RUN/home/user/repo" >/dev/null; then ok "hygiene: placeholder home is accepted"; else bad "hygiene: placeholder home rejected"; fi
+printf '/home/user/x /home/someone/y\n' >"$RUN/home/user/repo/tests/golden/a"
+if "$ROOT/tests/hygiene.sh" "$RUN/home/user/repo" >/dev/null; then bad "hygiene: leaked home path was missed"; else ok "hygiene: leaked home path is found"; fi
 
 if python3 -I "$ROOT/tests/zsh-pty.py" "$RUN"; then
   if command -v zsh >/dev/null; then ok "interactive Zsh completion"; fi
@@ -224,6 +290,12 @@ for invalid in '.' '..' 'make tool/path' 'make *'; do
     ok "shims: invalid allowlist '$invalid' rejected before claiming"
   fi
 done
+
+if REX_STATUS_COMMANDS=make "$INSTALL" "$RUN/co:lon" >"$RUN/colon.log" 2>&1 || [ -e "$RUN/co:lon" ]; then
+  bad "shims: installed below a path that PATH cannot hold" "$(cat "$RUN/colon.log")"
+else
+  ok "shims: a destination containing ':' is rejected"
+fi
 
 # A filename longer than the filesystem permits fails after staging make.
 printf -v overlong '%0256d' 0

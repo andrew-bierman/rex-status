@@ -708,6 +708,35 @@ else:
             self.assertEqual(res_again.returncode, 0, res_again.stderr)
         self.assertEqual(len(self.server.deliveries), delivered)
 
+    def test_unreadable_block_beside_a_shell_is_not_an_exit(self):
+        # The harness pane's queries fail for one poll (timeout) while a plain shell pane in the
+        # same session answers. The shell must not make the session look exited.
+        self.write_fixture(ps_state="working", fg_name="claude")
+        doc = json.loads(self.fixture_file.read_text(encoding="utf-8"))
+        (sid,) = doc["blocks"]
+        (harness_bid,) = doc["capture"]
+        shell_bid = "block:01a251fd-26a8-7ad5-bfb2-08c4840dc405"
+        shell = {"pid": 7, "name": "zsh"}
+        doc["blocks"][sid].append({"block_id": shell_bid, "creator_name": "com.superlogical.terminal"})
+        doc["com.superlogical.terminal.program_status"][shell_bid] = {"records": []}
+        doc["com.superlogical.terminal.process"][shell_bid] = {
+            "foreground": shell, "child": shell, "last_exit": None,
+        }
+        self.fixture_file.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(self.run_emitter().returncode, 0)
+        kinds = [json.loads(d["raw"])["kind"] for d in self.server.deliveries]
+        self.assertEqual(kinds, ["rex.session.working", "rex.session.heartbeat"])
+
+        broken = json.loads(json.dumps(doc))
+        for method in ("program_status", "process"):
+            # The fake exits nonzero for a block it has no answer for.
+            del broken[f"com.superlogical.terminal.{method}"][harness_bid]
+        for step in (broken, doc):
+            self.fixture_file.write_text(json.dumps(step), encoding="utf-8")
+            res = self.run_emitter()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(self.server.deliveries), 2, self.server.deliveries[2:])
+
     def test_never_tracked_exited_shell_is_not_reported(self):
         self.write_fixture(ps_state="idle", last_exit=0)
         res = self.run_emitter()
@@ -1331,6 +1360,45 @@ class UntrustedInputTests(unittest.TestCase):
         self.assertEqual(MOD.load_sessions([]), {})
 
 
+    def test_load_sessions_drops_entries_that_would_fail_the_heartbeat_schema(self):
+        stamp = "2026-12-16T17:30:00Z"
+        good = {"harness": "codex", "state": "limit_hit", "state_changed_at": stamp,
+                "observed_at": stamp, "reset_at": stamp}
+        loaded = {"session:ok": good}
+        for field in ("state_changed_at", "observed_at", "reset_at"):
+            for value in (None, 1797538000, "yesterday"):
+                loaded[f"session:{field}-{type(value).__name__}"] = dict(good, **{field: value})
+        state = {"sessions": MOD.load_sessions(loaded)}
+        self.assertEqual(state["sessions"], {"session:ok": good})
+
+    def test_quota_reset_is_the_last_exhausted_window(self):
+        # Both windows are spent: work resumes when the later one resets.
+        now = 1797538000
+        soon, late = MOD.utc_iso(now + 3600), MOD.utc_iso(now + 3 * 86400)
+        outputs = {
+            "usagebar": {"providers": [{
+                "ProviderID": "claude",
+                "Primary": {"usedPercentage": 104, "resetsAt": soon},
+                "Secondary": {"usedPercentage": 100, "resetsAt": late},
+            }]},
+            "codexbar": [{"provider": "claude", "usage": {
+                "primary": {"usedPercent": 104, "resetsAt": soon},
+                "secondary": {"usedPercent": 100, "resetsAt": late},
+            }}],
+        }
+        for tool, doc in outputs.items():
+            with self.subTest(tool=tool), mock.patch.object(
+                MOD.shutil, "which", lambda name, tool=tool: name if name == tool else None
+            ), mock.patch.object(
+                MOD.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0, json.dumps(doc), ""),
+            ):
+                self.assertEqual(
+                    MOD.quota_limit_for_harness("claude-code", MOD.collect_quotas(now), now),
+                    (True, late),
+                )
+
+
 class BoardStarvedAndPluginsSchemaTests(unittest.TestCase):
     def test_valid_and_invalid_board_starved(self):
         ev = {
@@ -1614,6 +1682,136 @@ elif args[:2] == ["api", "call"]:
         )
         self.assertEqual(evs4, [])
         self.assertFalse(det_state["board_starved"]["is_starved"])
+
+
+class BoardStarvedFailureTests(unittest.TestCase):
+    """A failed gh or Rex query is unknown, not an empty backlog or an empty board."""
+
+    NOW = 1797538000
+    SHALE, CIRQUE, REX = "andrew-bierman/shale", "andrew-bierman/cirque", "andrew-bierman/rex-new"
+    SID = "session:01a27b2c-9a8d-7e6a-a7c3-765343b30101"
+    BID = "block:01a27b2c-9a8e-7189-b78d-de84ba100101"
+
+    def setUp(self):
+        self.failing = set()
+        self.issues = {self.SHALE: [1], self.CIRQUE: [2], self.REX: [3]}
+        self.linked = {}
+        self.project = []
+        self.cwd = "/nonexistent/unrelated"
+        self.label = "worker"
+        self.det_state = {}
+        for name, fake in (("_run_cmd_json", self.gh), ("run_rex_json", self.rex)):
+            patcher = mock.patch.object(MOD, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def gh(self, cmd, **_):
+        call = " ".join(cmd[1:3])
+        repo = cmd[cmd.index("-R") + 1] if "-R" in cmd else ""
+        if call in self.failing or (call, repo) in self.failing:
+            return None
+        if call == "repo list":
+            return [{"nameWithOwner": self.REX, "isArchived": False}]
+        if call == "issue list":
+            return [{"number": n, "labels": []} for n in self.issues.get(repo, [])]
+        if call == "pr list":
+            refs = [{"number": n} for n in self.linked.get(repo, [])]
+            return [{"closingIssuesReferences": refs}]
+        return {"items": self.project}
+
+    def rex(self, _bin, *args):
+        call = args[4] if args[0] == "api" else " ".join(args[:2])
+        call = call.rsplit(".", 1)[-1]
+        if call in self.failing:
+            return None
+        return {
+            "ls --json": {"sessions": [{"session_id": self.SID, "label": self.label}]},
+            "block ls": {"blocks": [{"block_id": self.BID}]},
+            "program_status": {"records": [{"state": "working", "app": "codex"}]},
+            "process": {"foreground": {"pid": 1, "name": "login", "cwd": self.cwd}},
+        }[call]
+
+    def poll(self, at=0, *, discover=False, project=0):
+        return MOD.evaluate_board_starved(
+            "rex", "gh", self.det_state, {}, "omarchy", self.NOW + at,
+            repos=[self.SHALE, self.CIRQUE], discover_rex=discover,
+            cache_ttl_s=0, project_number=project,
+        )
+
+    def test_one_failed_repo_keeps_its_last_count(self):
+        self.assertEqual(self.poll()[0]["starved_repos"], [self.CIRQUE, self.SHALE])
+        for at, call in ((60, "issue list"), (180, "pr list")):
+            with self.subTest(call=call):
+                self.failing = {(call, self.SHALE)}
+                self.assertEqual(self.poll(at), [])
+                self.assertEqual(self.det_state["board_cache"]["counts"], {self.SHALE: 1, self.CIRQUE: 1})
+                # Recovery is not a newly starved repo, so the debounce still holds.
+                self.failing = set()
+                self.assertEqual(self.poll(at + 60), [])
+
+    def test_failed_pr_lookup_does_not_report_issues_that_have_a_pr(self):
+        self.issues = {self.SHALE: [1]}
+        self.linked = {self.SHALE: [1]}
+        self.assertEqual(self.poll(), [])
+        self.failing = {("pr list", self.SHALE)}
+        self.assertEqual(self.poll(60), [])
+        self.det_state.clear()
+        self.assertEqual(self.poll(120), [])
+
+    def test_failed_discovery_keeps_known_rex_repos(self):
+        self.assertIn(self.REX, self.poll(discover=True)[0]["starved_repos"])
+        self.failing = {"repo list"}
+        self.assertEqual(self.poll(60, discover=True), [])
+        self.assertIn(self.REX, self.det_state["board_starved"]["last_repos"])
+        self.failing = set()
+        self.assertEqual(self.poll(120, discover=True), [])
+
+    def test_project_does_not_readd_an_issue_that_has_a_pr(self):
+        self.issues = {self.SHALE: [1]}
+        self.linked = {self.SHALE: [1]}
+        self.project = [{"status": "In progress", "content": {
+            "type": "Issue", "repository": self.SHALE, "number": 1,
+        }}]
+        self.assertEqual(self.poll(project=5), [])
+        # Without the PR lookup the project board must not bring the issue back either.
+        self.failing = {("pr list", self.SHALE)}
+        self.assertEqual(self.poll(60, project=5), [])
+
+    def test_count_of_a_repo_that_keeps_failing_expires(self):
+        self.issues = {self.SHALE: [1]}
+        self.assertEqual(self.poll()[0]["starved_repos"], [self.SHALE])
+        self.failing = {("issue list", self.SHALE)}
+        for hour in range(1, 24):
+            self.poll(hour * 3600)
+        self.assertEqual(self.det_state["board_cache"]["counts"], {self.SHALE: 1})
+        self.poll(26 * 3600)
+        self.assertEqual(self.poll(27 * 3600), [])
+        self.assertEqual(self.det_state["board_cache"]["counts"], {})
+
+    def test_block_that_stays_unreadable_does_not_silence_the_board(self):
+        # The session label names shale, so the unreadable pane is assumed to work on it.
+        self.label = "shale worker"
+        self.failing = {"program_status"}
+        for at in (0, 60, 120):
+            self.assertEqual(self.poll(at), [])
+        self.assertEqual(self.poll(180)[0]["starved_repos"], [self.CIRQUE])
+        # One readable poll starts the count again.
+        self.failing = set()
+        self.poll(240)
+        self.failing = {"program_status"}
+        self.issues[self.REX] = [3]
+        self.assertEqual(self.poll(300 + MOD.DEFAULT_BOARD_DEBOUNCE_S), [])
+
+    def test_unreadable_rex_is_not_an_empty_board(self):
+        # The status record says the pane is working, its cwd says on which repos.
+        self.cwd = "/nonexistent/shale/cirque"
+        self.assertEqual(self.poll(), [])
+        for call in ("ls --json", "block ls", "program_status", "process"):
+            with self.subTest(call=call):
+                self.failing = {call}
+                self.det_state["block_idle_since"] = {"block:idle": self.NOW - 10}
+                self.assertEqual(self.poll(60), [])
+                self.assertEqual(self.det_state["block_idle_since"], {"block:idle": self.NOW - 10})
 
 
 class PluginsUnhealthyDetectorTests(unittest.TestCase):
