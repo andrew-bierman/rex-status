@@ -25,7 +25,7 @@ command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)"
 export PATH="$ROOT/tests/fake-bin:$PATH" REX_STATUS_EMIT_ARGS=--stdout FAKE_GH_LOG=$RUN/gh.log
 unset BELLWETHER REX_STATUS_BELLWETHER FAKE_GH_CONCLUSION FAKE_GH_CONCLUSION_EXIT \
   FAKE_GH_WATCH_EXIT FAKE_GH_WATCH_GATE FAKE_GH_WATCH_SLEEP FAKE_GH_WATCH_TIMEOUT \
-  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR
+  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR FAKE_GH_LIST_EXIT FAKE_GH_LIST_EMPTY
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
@@ -304,7 +304,8 @@ PY
     exec "$CW" run --repo other/repo
 ) >"$gate/out" 2>"$gate/err" &
 wrapper_pid=$!
-if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 170; then
+# Four 3 s poll intervals precede the fifth query; leave room for a loaded machine.
+if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 300; then
   read -r query_pid query_child <"$gate/jobs/5.ready"
   ready_reports=$(bellwether decode <"$gate/out")
   if ! grep -F '"progress"' <<<"$ready_reports" >/dev/null &&
@@ -353,7 +354,8 @@ PY
     stop_wrapper
   fi
 else
-  bad "unavailable job snapshots did not reach the timeout fixture"
+  bad "unavailable job snapshots did not reach the timeout fixture" \
+    "polls: $(cat "$gate/jobs/count" 2>/dev/null)" "$(cat "$gate/err" 2>/dev/null)"
   stop_wrapper
 fi
 
@@ -442,6 +444,89 @@ if ! grep -E 'gh (run view .*--json jobs|pr .*--json jobs)' "$RUN/no-jobs.log" >
   ok "PR mode, reporting opt-out and missing reporting dependencies never query jobs"
 else
   bad "unexpected PR or opt-out jobs queries" "$(cat "$RUN/no-jobs.log")"
+fi
+
+# Usage errors exit 2 with a message, before anything is watched or reported.
+usage_error() { # name want_stderr args...
+  local name=$1 want=$2 rc
+  shift 2
+  FAKE_GH_LOG="$RUN/usage.log" "$CW" "$@" >"$RUN/out" 2>"$RUN/err"; rc=$?
+  if [ "$rc" = 2 ] && grep -Fq -- "$want" "$RUN/err" && [ ! -s "$RUN/out" ] && [ ! -e "$RUN/usage.log" ]; then
+    ok "$name"
+  else
+    bad "$name" "rc=$rc" "$(cat "$RUN/err")"
+  fi
+}
+usage_error "-R without a value: usage error" "ci-wait: -R needs OWNER/REPO" run -R
+usage_error "--repo with an empty value: usage error" "ci-wait: --repo needs OWNER/REPO" --repo ''
+usage_error "unknown option: usage error" "ci-wait: unknown option --nope" --nope
+if "$CW" --help >"$RUN/out" 2>"$RUN/err" && grep -q '^  ci-wait pr ' "$RUN/out" && [ ! -s "$RUN/err" ]; then
+  ok "--help prints the header usage"
+else
+  bad "--help" "$(cat "$RUN/out" "$RUN/err")"
+fi
+
+# Every spelling of the repository option reaches gh, alongside the local branch.
+git init -q "$RUN/branch-repo" && git -C "$RUN/branch-repo" checkout -q -b topic-branch || exit 2
+for form in "-R other/repo" "--repo other/repo" "--repo=other/repo" ""; do
+  # shellcheck disable=SC2086
+  (cd "$RUN/branch-repo" && FAKE_GH_LOG="$RUN/branch.log" "$CW" $form) >"$RUN/out" 2>"$RUN/err"; rc=$?
+  list=$(grep '^gh run list' "$RUN/branch.log")
+  rm -f -- "$RUN/branch.log"
+  if [ -n "$form" ]; then want_list="gh run list -R other/repo --branch topic-branch --limit 1 --json databaseId --jq .[0].databaseId"
+  else want_list="gh run list --branch topic-branch --limit 1 --json databaseId --jq .[0].databaseId"; fi
+  if [ "$rc" = 0 ] && [ "$list" = "$want_list" ]; then ok "run lookup scope: '${form:-local checkout}'"
+  else bad "run lookup scope: '${form:-local checkout}'" "rc=$rc" "got:  $list" "want: $want_list"; fi
+done
+
+# A failed lookup is reported as gh's failure, not as "no workflow run".
+FAKE_GH_LIST_EXIT=4 "$CW" run >"$RUN/out" 2>"$RUN/err"; rc=$?
+if [ "$rc" = 1 ] && grep -Fq 'ci-wait: gh run list failed (exit 4)' "$RUN/err" &&
+  grep -Fq 'gh auth login' "$RUN/err" && ! grep -Fq 'no workflow run found' "$RUN/err" && [ ! -s "$RUN/out" ]; then
+  ok "gh run list failure: gh's message is shown, exit 1, nothing reported"
+else
+  bad "gh run list failure" "rc=$rc" "$(cat "$RUN/err")"
+fi
+FAKE_GH_LIST_EMPTY=1 "$CW" run >"$RUN/out" 2>"$RUN/err"; rc=$?
+if [ "$rc" = 1 ] && grep -Fq 'ci-wait: no workflow run found' "$RUN/err" && [ ! -s "$RUN/out" ]; then
+  ok "no run found: exit 1, nothing reported"
+else
+  bad "no run found" "rc=$rc" "$(cat "$RUN/err")"
+fi
+
+# ci-wait killed outright cannot stop its job reporter; the reporter must notice and exit
+# instead of polling gh forever.
+gate=$RUN/orphan
+mkdir -p -- "$gate/jobs" || exit 2
+printf '{"jobs":[{"databaseId":11,"name":"build","status":"in_progress","conclusion":""}]}\n' >"$gate/jobs/current.json"
+FAKE_GH_JOBS_DIR="$gate/jobs" FAKE_GH_WATCH_GATE="$gate" "$CW" "${target[@]}" >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate" && wait_for_file "$gate/jobs/reporter.pid" 100; then
+  read -r reporter_pid <"$gate/jobs/reporter.pid"
+  kill -KILL "$wrapper_pid" 2>/dev/null
+  wait "$wrapper_pid" 2>/dev/null
+  wrapper_pid=
+  for ((i = 0; i < 160; i++)); do
+    kill -0 "$reporter_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$reporter_pid" 2>/dev/null; then
+    bad "job reporter outlived a killed ci-wait" "reporter pid=$reporter_pid"
+    kill -TERM "$reporter_pid" 2>/dev/null
+  else
+    ok "job reporter exits when ci-wait is killed"
+  fi
+  : >"$gate/release"
+else
+  bad "orphan reporter fixture" "$(cat "$gate/err")"
+  stop_wrapper
+fi
+
+if python3 -I "$ROOT/bin/ci-wait-jobs" >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && grep -Fq 'started by ci-wait' "$RUN/err" && ! grep -Fq Traceback "$RUN/err"; then
+  ok "ci-wait-jobs run directly: one-line usage error"
+else
+  bad "ci-wait-jobs run directly" "rc=$rc" "$(cat "$RUN/err")"
 fi
 
 echo "$pass passed, $fail failed"

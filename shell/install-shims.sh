@@ -7,6 +7,14 @@ die() {
   exit 1
 }
 
+case ${1-} in
+  -h | --help)
+    printf 'usage: %s [destination]\n' "$0"
+    printf 'Installs PATH shims for REX_STATUS_COMMANDS into a new directory and prints its bin path.\n'
+    exit 0
+    ;;
+  -*) die "unknown option '$1' (usage: $0 [destination]; use ./$1 for a directory of that name)" ;;
+esac
 [ "$#" -le 1 ] || die "usage: $0 [destination]"
 case $0 in */*) here=${0%/*}/ ;; *) here=. ;; esac
 here=$(CDPATH= cd -P -- "$here" && printf '%s.' "$PWD")

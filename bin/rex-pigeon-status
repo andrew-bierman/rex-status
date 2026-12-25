@@ -8,6 +8,7 @@ import fcntl
 import hmac
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -21,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 DEFAULT_SOURCE_URL = (
     "https://pigeon.biermancollective.com/api/sources/"
@@ -108,6 +109,10 @@ SESSION_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}$")
 PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9._/@-]{1,128}$")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Epoch seconds accepted from quota tools: after 2001, before 2100. Rejects millisecond epochs.
+MIN_EPOCH_S = 978307200
+MAX_EPOCH_S = 4102444800
 ISO_EPOCH_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$"
 )
@@ -227,6 +232,8 @@ def utc_iso(ts: float) -> str:
 def parse_iso_epoch(raw: object) -> int | None:
     """Parse an ISO-8601 timestamp (including nanoseconds / Z) on Python 3.9+."""
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if not math.isfinite(raw) or not MIN_EPOCH_S <= raw < MAX_EPOCH_S:
+            return None
         return int(raw)
     if not isinstance(raw, str):
         return None
@@ -240,6 +247,11 @@ def parse_iso_epoch(raw: object) -> int | None:
         return int(datetime.fromisoformat(f"{base}{tz}").timestamp())
     except ValueError:
         return None
+
+
+def _allowed(value: object, allowed: frozenset) -> bool:
+    """Membership test that is False, not a TypeError, for unhashable JSON values."""
+    return isinstance(value, str) and value in allowed
 
 
 def _validate_session_id(value: object) -> str:
@@ -283,9 +295,9 @@ def validate_event_payload(event: object) -> dict:
             if item_extra:
                 raise ValueError(f"Disallowed heartbeat session keys: {sorted(item_extra)}")
             _validate_session_id(item.get("session_id"))
-            if item.get("harness") not in VALID_HARNESSES:
+            if not _allowed(item.get("harness"), VALID_HARNESSES):
                 raise ValueError("Invalid harness in heartbeat")
-            if item.get("state") not in VALID_STATES:
+            if not _allowed(item.get("state"), VALID_STATES):
                 raise ValueError("Invalid state in heartbeat")
             _validate_timestamp(item.get("state_changed_at"), "state_changed_at")
             _validate_timestamp(item.get("observed_at"), "observed_at")
@@ -318,7 +330,7 @@ def validate_event_payload(event: object) -> dict:
             over = event["idle_over_threshold_count"]
             if isinstance(over, bool) or not isinstance(over, int) or over < 0:
                 raise ValueError("Invalid idle_over_threshold_count")
-        if "reason" in event and event["reason"] not in VALID_BOARD_REASONS:
+        if "reason" in event and not _allowed(event["reason"], VALID_BOARD_REASONS):
             raise ValueError("Invalid board.starved reason")
         return event
 
@@ -343,11 +355,10 @@ def validate_event_payload(event: object) -> dict:
                 not isinstance(err_msg, str)
                 or not err_msg.strip()
                 or len(err_msg) > 500
-                or "\n" in err_msg
-                or "\r" in err_msg
+                or CONTROL_CHARS_RE.search(err_msg)
             ):
                 raise ValueError("Invalid error message in failing_plugins")
-            if "check" in item and item["check"] not in VALID_PLUGIN_CHECKS:
+            if "check" in item and not _allowed(item["check"], VALID_PLUGIN_CHECKS):
                 raise ValueError("Invalid check type in failing_plugins")
         return event
 
@@ -362,10 +373,10 @@ def validate_event_payload(event: object) -> dict:
         raise ValueError("Event kind does not match state")
 
     _validate_session_id(event.get("session_id"))
-    if event.get("harness") not in VALID_HARNESSES:
+    if not _allowed(event.get("harness"), VALID_HARNESSES):
         raise ValueError("Invalid harness")
     _validate_timestamp(event.get("state_changed_at"), "state_changed_at")
-    if "previous_state" in event and event["previous_state"] not in VALID_STATES:
+    if "previous_state" in event and not _allowed(event["previous_state"], VALID_STATES):
         raise ValueError("Invalid previous_state")
     if "reset_at" in event:
         _validate_timestamp(event["reset_at"], "reset_at")
@@ -437,9 +448,11 @@ def extract_process_harness(proc_doc: dict | None) -> tuple[str | None, bool, bo
     return found_harness, is_bare_shell, has_last_exit, fg_is_harness
 
 
-def sanitize_host(raw: str | None) -> str:
+def sanitize_host(raw: object) -> str:
     """Normalize a host label to an allowlisted short hostname."""
-    candidate = (raw or socket.gethostname()).strip().split(".")[0]
+    if not isinstance(raw, str) or not raw.strip():
+        raw = socket.gethostname()
+    candidate = raw.strip().split(".")[0]
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", candidate).strip(".-")
     if not cleaned or not HOST_RE.fullmatch(cleaned):
         return "rex-host"
@@ -488,6 +501,10 @@ def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
     return "\n".join(lines)
 
 
+def _is_percentage(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
     """Read local usagebar/codexbar quotas if available. Returns {provider: (used_pct, reset_epoch)}."""
     quotas: dict[str, tuple[float, int]] = {}
@@ -502,7 +519,8 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 doc = json.loads(proc.stdout)
-                for row in doc.get("providers") or []:
+                providers = doc.get("providers") if isinstance(doc, dict) else None
+                for row in providers if isinstance(providers, list) else []:
                     if not isinstance(row, dict):
                         continue
                     pid = str(row.get("ProviderID") or "").lower()
@@ -515,7 +533,7 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
                             continue
                         used = win.get("usedPercentage")
                         reset = parse_iso_epoch(win.get("resetsAt"))
-                        if isinstance(used, (int, float)) and reset is not None and reset > now:
+                        if _is_percentage(used) and reset is not None and reset > now:
                             if best is None or used > best[0]:
                                 best = (float(used), reset)
                     if best is not None:
@@ -546,7 +564,7 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
                                 continue
                             used = win.get("usedPercent")
                             reset = parse_iso_epoch(win.get("resetsAt"))
-                            if isinstance(used, (int, float)) and reset is not None and reset > now:
+                            if _is_percentage(used) and reset is not None and reset > now:
                                 if pid not in quotas or used > quotas[pid][0]:
                                     quotas[pid] = (float(used), reset)
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -845,6 +863,11 @@ def evaluate_once(
         harness, observed_state, reset_at = inspected
         prev_state = prev.get("state") if isinstance(prev, dict) else None
 
+        # An exited entry is dropped below once reported, so an untracked session that
+        # still looks exited (a bare shell left open) has nothing new to say.
+        if prev_state is None and observed_state == "exited":
+            continue
+
         if prev_state == "limit_hit" and observed_state in ("working", "idle"):
             event = validate_event_payload(
                 {
@@ -910,7 +933,7 @@ def evaluate_once(
                 "kind": "rex.session.exited",
                 "host": host,
                 "session_id": sid,
-                "harness": prev.get("harness", "unknown"),
+                "harness": prev["harness"] if _allowed(prev.get("harness"), VALID_HARNESSES) else "unknown",
                 "state": "exited",
                 "observed_at": now_iso,
                 "state_changed_at": now_iso,
@@ -1530,7 +1553,7 @@ def evaluate_board_starved(
 
 def _sanitize_error_text(raw: str, max_len: int = 400) -> str:
     """Normalize an error string into a single bounded line."""
-    cleaned = re.sub(r"[\r\n\t]+", " ", raw or "").strip()
+    cleaned = CONTROL_CHARS_RE.sub(" ", raw or "").strip()
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     if not cleaned:
         return "unknown error"
@@ -2016,6 +2039,16 @@ def evaluate_plugins_health(
     return [event]
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    """Surface 3xx as HTTPError: a followed redirect turns the signed POST into a bare GET."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = build_opener(_NoRedirect)
+
+
 def post_signed_event(source_url: str, secret: str, event: dict) -> str:
     """Sign and POST one validated event to Pigeon. Returns 'delivered' | 'drop' | 'retry'."""
     body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -2031,7 +2064,7 @@ def post_signed_event(source_url: str, secret: str, event: dict) -> str:
         },
     )
     try:
-        with urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
+        with _OPENER.open(req, timeout=HTTP_TIMEOUT_S) as resp:
             if resp.status in (200, 202):
                 return "delivered"
             return "retry"
@@ -2058,14 +2091,50 @@ def post_signed_event(source_url: str, secret: str, event: dict) -> str:
 
 
 def load_config(config_path: Path) -> dict:
-    """Load optional JSON config if present."""
+    """Load optional JSON config if present. An unusable file is reported, then ignored."""
     if not config_path.is_file():
         return {}
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        print(
+            f"rex-pigeon-status: ignoring unreadable config {config_path}: {type(err).__name__}",
+            file=sys.stderr,
+        )
         return {}
+    if not isinstance(data, dict):
+        print(f"rex-pigeon-status: ignoring config {config_path}: not a JSON object", file=sys.stderr)
+        return {}
+    return data
+
+
+def _cfg_int(cfg: dict, key: str, default: int) -> int:
+    """Read a non-negative integer setting; a mistyped value is reported and the default used."""
+    raw = cfg.get(key, default)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    print(f"rex-pigeon-status: ignoring invalid config value for {key}; using {default}", file=sys.stderr)
+    return default
+
+
+def _cfg_str(cfg: dict, key: str) -> str | None:
+    raw = cfg.get(key)
+    return raw if isinstance(raw, str) and raw else None
+
+
+def load_sessions(raw: object) -> dict:
+    """Keep only well-formed tracked sessions, so one bad entry cannot wedge every later run."""
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        sid: entry
+        for sid, entry in raw.items()
+        if isinstance(sid, str)
+        and SESSION_ID_RE.fullmatch(sid)
+        and isinstance(entry, dict)
+        and _allowed(entry.get("harness"), VALID_HARNESSES)
+        and _allowed(entry.get("state"), VALID_STATES)
+    }
 
 
 def load_secret(secret_path: Path) -> str | None:
@@ -2133,6 +2202,9 @@ def main(argv: list[str] | None = None) -> int:
     xdg_state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 
     config_path = Path(args.config or xdg_config / "rex-status" / "pigeon.json").expanduser()
+    if args.config and not config_path.is_file():
+        print(f"rex-pigeon-status: config file not found: {config_path}", file=sys.stderr)
+        return 2
     cfg = load_config(config_path)
 
     source_url = (
@@ -2149,13 +2221,13 @@ def main(argv: list[str] | None = None) -> int:
     secret_path = Path(
         args.secret_file
         or os.environ.get("REX_PIGEON_SECRET_FILE")
-        or cfg.get("secret_file")
+        or _cfg_str(cfg, "secret_file")
         or xdg_config / "rex-status" / "signing-secret"
     ).expanduser()
     state_dir = Path(
         args.state_dir
         or os.environ.get("REX_PIGEON_STATE_DIR")
-        or cfg.get("state_dir")
+        or _cfg_str(cfg, "state_dir")
         or xdg_state / "rex-status"
     ).expanduser()
     host = sanitize_host(
@@ -2164,7 +2236,7 @@ def main(argv: list[str] | None = None) -> int:
     heartbeat_interval = (
         args.heartbeat_interval
         if args.heartbeat_interval is not None
-        else int(cfg.get("heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL))
+        else _cfg_int(cfg, "heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL)
     )
     raw_watch = args.watch if args.watch is not None else cfg.get("watch_sessions")
     if isinstance(raw_watch, list):
@@ -2179,17 +2251,25 @@ def main(argv: list[str] | None = None) -> int:
     rex_bin = (
         args.rex_bin
         or os.environ.get("REX_PIGEON_REX_BIN")
-        or cfg.get("rex_bin")
+        or _cfg_str(cfg, "rex_bin")
         or shutil.which("rex")
         or "rex"
     )
+    if shutil.which(str(rex_bin)) is None:
+        # Every later query would fail quietly and the run would look healthy forever.
+        print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
+        return 1
 
     secret: str | None = None
     if not args.dry_run:
         try:
             secret = load_secret(secret_path)
-        except (PermissionError, ValueError, UnicodeDecodeError) as err:
-            print(f"rex-pigeon-status: {type(err).__name__}", file=sys.stderr)
+        except UnicodeDecodeError:
+            # The decode error text quotes bytes of the secret.
+            print(f"rex-pigeon-status: signing secret in {secret_path} is not UTF-8", file=sys.stderr)
+            return 1
+        except (OSError, ValueError) as err:
+            print(f"rex-pigeon-status: {err}", file=sys.stderr)
             return 1
         if secret is None:
             print("rex-pigeon-status: waiting for Pigeon signing secret", file=sys.stderr)
@@ -2212,8 +2292,7 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError):
                 loaded = None
         state = loaded if isinstance(loaded, dict) else {}
-        if not isinstance(state.get("sessions"), dict):
-            state["sessions"] = {}
+        state["sessions"] = load_sessions(state.get("sessions"))
         if not isinstance(state.get("pending"), list):
             state["pending"] = []
         if not isinstance(state.get("last_heartbeat_at"), (int, float)):
@@ -2258,19 +2337,19 @@ def main(argv: list[str] | None = None) -> int:
             idle_threshold_s = (
                 args.board_idle_threshold
                 if args.board_idle_threshold is not None
-                else int(board_cfg.get("idle_threshold_s", DEFAULT_BOARD_IDLE_THRESHOLD_S))
+                else _cfg_int(board_cfg, "idle_threshold_s", DEFAULT_BOARD_IDLE_THRESHOLD_S)
             )
             board_debounce_s = (
                 args.board_debounce
                 if args.board_debounce is not None
-                else int(board_cfg.get("debounce_s", DEFAULT_BOARD_DEBOUNCE_S))
+                else _cfg_int(board_cfg, "debounce_s", DEFAULT_BOARD_DEBOUNCE_S)
             )
             board_cache_ttl_s = (
                 args.board_cache_ttl
                 if args.board_cache_ttl is not None
-                else int(board_cfg.get("cache_ttl_s", DEFAULT_BOARD_CACHE_TTL_S))
+                else _cfg_int(board_cfg, "cache_ttl_s", DEFAULT_BOARD_CACHE_TTL_S)
             )
-            project_number = int(board_cfg.get("project_number", DEFAULT_PROJECT_NUMBER))
+            project_number = _cfg_int(board_cfg, "project_number", DEFAULT_PROJECT_NUMBER)
             project_owner = str(board_cfg.get("project_owner") or DEFAULT_BOARD_OWNER)
             try:
                 new_events.extend(
@@ -2305,29 +2384,29 @@ def main(argv: list[str] | None = None) -> int:
             init_lua_path = Path(
                 args.plugins_init_lua
                 or os.environ.get("REX_PIGEON_PLUGINS_INIT_LUA")
-                or plugins_cfg.get("init_lua")
+                or _cfg_str(plugins_cfg, "init_lua")
                 or xdg_config / "rex" / "init.lua"
             ).expanduser()
             bin_dir = Path(
                 args.plugins_bin_dir
                 or os.environ.get("REX_PIGEON_PLUGINS_BIN_DIR")
-                or plugins_cfg.get("bin_dir")
+                or _cfg_str(plugins_cfg, "bin_dir")
                 or Path.home() / ".local" / "bin"
             ).expanduser()
             cache_dir = Path(
-                plugins_cfg.get("cache_dir") or xdg_cache / "rex-status" / "plugin-health"
+                _cfg_str(plugins_cfg, "cache_dir") or xdg_cache / "rex-status" / "plugin-health"
             ).expanduser()
             check_interval_s = (
                 args.plugins_check_interval
                 if args.plugins_check_interval is not None
-                else int(plugins_cfg.get("check_interval_s", DEFAULT_PLUGINS_CHECK_INTERVAL_S))
+                else _cfg_int(plugins_cfg, "check_interval_s", DEFAULT_PLUGINS_CHECK_INTERVAL_S)
             )
             reminder_interval_s = (
                 args.plugins_reminder_interval
                 if args.plugins_reminder_interval is not None
-                else int(plugins_cfg.get("reminder_interval_s", DEFAULT_PLUGINS_REMINDER_INTERVAL_S))
+                else _cfg_int(plugins_cfg, "reminder_interval_s", DEFAULT_PLUGINS_REMINDER_INTERVAL_S)
             )
-            timeout_s = int(plugins_cfg.get("timeout_s", DEFAULT_PLUGINS_TIMEOUT_S))
+            timeout_s = _cfg_int(plugins_cfg, "timeout_s", DEFAULT_PLUGINS_TIMEOUT_S)
             extra_cli = plugins_cfg.get("cli_plugins")
             extra_cli_list = (
                 [str(x) for x in extra_cli if isinstance(x, str) and x]
@@ -2379,7 +2458,7 @@ def main(argv: list[str] | None = None) -> int:
         for ev in list(pending):
             try:
                 validate_event_payload(ev)
-            except ValueError as err:
+            except (ValueError, TypeError) as err:
                 print(f"rex-pigeon-status: schema rejection: {err}", file=sys.stderr)
                 pending.remove(ev)
                 save_state(state_path, state)
@@ -2395,5 +2474,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if delivery_ok else 1
 
 
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    # SystemExit unwinds through the finally blocks that stop the isolated Rex server
+    # and remove its scratch directory; the default action would skip them.
+    sys.exit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGHUP, _exit_on_signal)
     raise SystemExit(main())

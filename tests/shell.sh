@@ -106,6 +106,28 @@ lazy" ]; then ok "$k: alias does not break sourcing, existing function kept, no 
   case $err in *"syntax error"*) bad "$k: alias caused a syntax error" "$err" ;; esac
 done
 
+# REX_STATUS_COMMANDS inherited from the environment is one space-separated string in every
+# shell (fish sees a single list element), and `.` / `..` are never defined as functions.
+for k in "${shells[@]}"; do
+  S=$ROOT/shell/rex-status.$k
+  case $k in
+    bash) cmd=". '$S'; for n in make pytest . ..; do declare -F -- \"\$n\" >/dev/null && printf 1 || printf 0; done"; sh=(bash --noprofile --norc -c "$cmd") ;;
+    zsh) cmd="source '$S'; for n in make pytest . ..; do printf %s \${+functions[\$n]}; done"; sh=(zsh -f -c "$cmd") ;;
+    fish) cmd="source '$S'; for n in make pytest . ..; functions -q -- \$n; and printf 1; or printf 0; end"; sh=(fish --no-config -c "$cmd") ;;
+  esac
+  out=$(REX_STATUS_COMMANDS='. .. make pytest' "${sh[@]}" 2>"$RUN/env.err"); err=$(cat "$RUN/env.err")
+  if [ "$out" = 1100 ] && [ "$(grep -c 'invalid command name' <<<"$err")" = 2 ]; then
+    ok "$k: inherited REX_STATUS_COMMANDS is split on spaces; . and .. are rejected"
+  else bad "$k: inherited REX_STATUS_COMMANDS" "stdout: $out" "stderr: $err"; fi
+done
+
+if command -v zsh >/dev/null; then
+  check "ksharrays: wrapped command still reports" zsh 'setopt ksharrays; make ok' 0 "working
+done"
+  if grep -q 'bad output format' "$LOG"; then bad "zsh: ksharrays prints an error on every wrapped command"
+  else ok "zsh: ksharrays stays quiet"; fi
+fi
+
 # the allowlist table itself, no pty needed
 want() { # kind expect(0|1) cmd args...
   local kind=$1 exp=$2 got
@@ -122,7 +144,11 @@ for k in "${shells[@]}"; do
     "0 make" "0 make test" "0 pytest -v" "0 npm install" "0 npm i" "0 npm run build" "1 npm run dev" "1 npm config get x" \
     "0 pnpm add left-pad" "0 bun test" "0 docker build ." "0 docker buildx build ." "1 docker ps" "1 docker buildx ls" \
     "0 docker -H tcp://x build ." "0 terraform apply" "1 terraform fmt" "0 nix build .#x" "1 nix eval x" \
-    "0 git push" "0 git -C /repo push origin main" "1 git log" "1 git status" "0 cargo test" "1 cargo new x"; do
+    "0 git push" "0 git -C /repo push origin main" "1 git log" "1 git status" "0 cargo test" "1 cargo new x" \
+    "0 pnpm --filter web build" "0 pnpm -F web run build" "1 pnpm --filter build dev" \
+    "0 npm --workspace web run build" "1 npm --prefix build run dev" "0 bun --cwd app test" \
+    "0 git --git-dir .git push" "1 git --work-tree push log" "0 cargo +nightly build" "1 cargo +nightly new x" \
+    "0 tofu plan" "1 tofu fmt"; do
     exp=${row%% *}; rest=${row#* }
     # shellcheck disable=SC2086
     want "$k" "$exp" $rest
@@ -179,6 +205,15 @@ if [ "$(HOME=$fakehome XDG_DATA_HOME="$RUN/data" "$INSTALL")" = "$RUN/data/rex-s
   ok "shims: explicit opt-in, default location, custom and deduplicated links"
 else
   bad "shims: installation layout"
+fi
+
+if (cd "$RUN" && REX_STATUS_COMMANDS=make "$INSTALL" --help) >"$RUN/help.log" 2>&1 &&
+  grep -q '^usage:' "$RUN/help.log" && [ ! -e "$RUN/--help" ] &&
+  ! (cd "$RUN" && REX_STATUS_COMMANDS=make "$INSTALL" --prefix) >"$RUN/option.log" 2>&1 &&
+  [ ! -e "$RUN/--prefix" ] && grep -q "unknown option" "$RUN/option.log"; then
+  ok "shims: --help prints usage and an option is never taken as the destination"
+else
+  bad "shims: option handling" "$(cat "$RUN/help.log" "$RUN/option.log" 2>/dev/null)"
 fi
 
 for invalid in '.' '..' 'make tool/path' 'make *'; do
@@ -456,6 +491,12 @@ for k in "${shells[@]}"; do
       "functions -e make; alias make 'make fail'; source '$ROOT/shell/rex-status.fish'; make" 2 "$shim_error"
   fi
 done
+
+# A user's own cd function or alias must not break the wrapper's shim detection.
+EXTRA_PATH=$SHIMS check "cd function does not defeat the shim handoff opt-out" bash \
+  'cd() { builtin cd "$@" && ls; }; REX_STATUS=0; make ok' 0 NONE
+EXTRA_PATH=$SHIMS check "cd function does not double-wrap a managed command" bash \
+  'cd() { builtin cd "$@" && ls; }; make ok' 0 "$shim_make"
 
 EXTRA_PATH="$RUN/wrapper targets" check "cached managed link wins over a plain PATH entry" bash \
   'hash -p "$SHIMS/make" make; make' 38 "$shim_error"

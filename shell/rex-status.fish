@@ -8,7 +8,11 @@ set -q REX_STATUS_COMMANDS; or set -g REX_STATUS_COMMANDS pytest py.test make np
 
 function _rex_status_takes_value
     switch "$argv[1]:$argv[2]"
-        case 'git:-C' 'git:-c' 'docker:-H' 'docker:--host' 'docker:--context' 'docker:-c' 'docker:--config' 'docker:--log-level' 'docker:-l'
+        case 'git:-C' 'git:-c' 'git:--git-dir' 'git:--work-tree' 'git:--namespace'
+            return 0
+        case 'docker:-H' 'docker:--host' 'docker:--context' 'docker:-c' 'docker:--config' 'docker:--log-level' 'docker:-l'
+            return 0
+        case 'npm:--prefix' 'npm:-w' 'npm:--workspace' 'pnpm:--filter' 'pnpm:-F' 'pnpm:-C' 'pnpm:--dir' 'bun:--cwd' 'bun:--filter'
             return 0
     end
     return 1
@@ -33,6 +37,10 @@ function _rex_status_wants
             if _rex_status_takes_value $cmd $a
                 set skip 1
             end
+            continue
+        end
+        # cargo +nightly build
+        if test $cmd = cargo; and test $n = 0; and string match -q -- '+*' $a
             continue
         end
         set n (math $n + 1)
@@ -63,7 +71,7 @@ function _rex_status_wants
                 case buildx
                     test "$sub2" = build; and return 0
             end
-        case terraform
+        case terraform tofu
             contains -- $sub apply plan init destroy; and return 0
         case nix
             contains -- $sub build flake; and return 0
@@ -112,8 +120,9 @@ end
 # Names are validated; an existing function or alias of the same name is kept (source this
 # file BEFORE lazy-loaders).
 if test "$REX_STATUS" != 0
-    for c in $REX_STATUS_COMMANDS
-        if not string match -qr '^[A-Za-z0-9._+-]+$' -- $c
+    # An inherited environment variable is one space-separated element; a fish list is many.
+    for c in (string split -n ' ' -- $REX_STATUS_COMMANDS)
+        if contains -- $c . ..; or not string match -qr '^[A-Za-z0-9._+-]+$' -- $c
             echo "rex-status: ignoring invalid command name '$c'" >&2
             continue
         end
