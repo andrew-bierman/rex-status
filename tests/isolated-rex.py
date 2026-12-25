@@ -11,19 +11,83 @@ import sys
 import tempfile
 import time
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def signal_group(process, signum):
+    """Signal every member of the process group; False when none is left."""
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # macOS: only zombies are left
+        return False
+    return True
+
 
 def stop(process):
-    if process.poll() is None:
-        os.killpg(process.pid, signal.SIGTERM)
+    # The leader may have exited already and left background children in its group.
+    signal_group(process, signal.SIGTERM)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        process.poll()
+        if not signal_group(process, 0):
+            return
+        time.sleep(0.05)
+    signal_group(process, signal.SIGKILL)
+    process.wait()
+
+
+def kill_escaped(root):
+    """Kill processes that left the fixture's process groups (setsid). Linux only.
+
+    Everything the fixture or its server starts inherits the unique REX_TEST_SOCKET.
+    """
+    marker = os.fsencode(f"REX_TEST_SOCKET={root / 'rex.sock'}")
+    for entry in Path("/proc").glob("[0-9]*"):
         try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            if marker not in (entry / "environ").read_bytes().split(b"\0"):
+                continue
+            name = (entry / "comm").read_text().strip()
+            os.kill(int(entry.name), signal.SIGKILL)
+        except OSError:
+            continue
+        print(f"Killed leftover fixture process {entry.name} ({name})", file=sys.stderr)
+
+
+def ignore_signals():
+    # Cleanup is bounded; a (second) signal must not cut it short.
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
 
 
 def interrupted(signum, _frame):
+    ignore_signals()
     raise SystemExit(128 + signum)
+
+
+def fixture_timeout():
+    raw = os.environ.get("REX_STATUS_FIXTURE_TIMEOUT") or "180"
+    if not raw.isdecimal() or int(raw) == 0:
+        raise SystemExit(f"REX_STATUS_FIXTURE_TIMEOUT must be a positive number of seconds: {raw!r}")
+    return int(raw)
+
+
+def save_artifacts(root):
+    """Keep the server log and the golden runs of a failed fixture when a directory is given."""
+    target = os.environ.get("REX_STATUS_ARTIFACT_DIR")
+    if not target:
+        return
+    try:
+        directory = Path(target).expanduser() / root.name
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copy(root / "rex.log", directory)
+        runs = root / ".cache/rex-status/golden-run"
+        if runs.is_dir():
+            shutil.copytree(runs, directory / "golden-run", ignore=shutil.ignore_patterns("shims", "xdg"))
+        print(f"Saved fixture logs in {directory}", file=sys.stderr)
+    except (OSError, shutil.Error) as exc:
+        print(f"Cannot save fixture logs: {exc}", file=sys.stderr)
 
 
 def scratch_directory():
@@ -42,7 +106,7 @@ def scratch_directory():
         ) from exc
 
 
-def run(root, binary, fixture):
+def run(root, binary, fixture, timeout):
     socket_path = root / "rex.sock"
     # sockaddr_un.sun_path also needs room for the terminating NUL.
     socket_limit = 107 if sys.platform.startswith("linux") else 103
@@ -87,6 +151,7 @@ def run(root, binary, fixture):
             raise RuntimeError("Rex did not refuse the missing fixture endpoint")
 
     require_unreachable()
+    status = None
     with (root / "rex.log").open("w+") as log:
         server = subprocess.Popen(
             [binary, "--autostart=false", "server", "run", "--listen", endpoint,
@@ -113,30 +178,43 @@ def run(root, binary, fixture):
                 fixture, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
             )
             try:
-                status = process.wait(timeout=180)
+                status = process.wait(timeout=timeout)
             finally:
                 stop(process)
-            if json.loads(request("session", "ls", "--json").stdout)["sessions"]:
+            if status:
+                print(f"The smoke fixture failed with status {status}", file=sys.stderr)
+            elif json.loads(request("session", "ls", "--json").stdout)["sessions"]:
                 raise RuntimeError("The smoke fixture left sessions behind")
-        except (RuntimeError, subprocess.SubprocessError):
-            log.seek(0)
-            print(log.read(), file=sys.stderr, end="")
-            raise
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"Timed out after {exc.timeout:g} s: {shlex.join(exc.cmd)}") from None
+        except subprocess.CalledProcessError as exc:
+            raise SystemExit(f"{shlex.join(exc.cmd)} exited {exc.returncode}: {exc.stderr}") from None
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from None
         finally:
+            ignore_signals()
             stop(server)
+            kill_escaped(root)
+            if status != 0 or sys.exc_info()[0]:
+                log.seek(0)
+                print(f"--- Rex server log\n{log.read()}---", file=sys.stderr)
+                save_artifacts(root)
     require_unreachable()
     shim_result = subprocess.run([str(shim), "whoami"], env=env, capture_output=True)
     if shim_result.returncode != 4:
         raise RuntimeError("The fixture Rex shim did not refuse the stopped server")
+    if status:
+        return 128 - status if status < 0 else status
     print(f"Verified empty fixture session lists and shutdown of {endpoint}", flush=True)
     return status
 
 
 if __name__ == "__main__":
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for signum in STOP_SIGNALS:
         signal.signal(signum, interrupted)
     rex = shutil.which("rex")
     if rex is None:
         raise SystemExit("Rex is required on PATH (verified with preview.25 / API 24)")
+    limit = fixture_timeout()
     with scratch_directory() as tmp:
-        raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:]))
+        raise SystemExit(run(Path(tmp), os.path.abspath(rex), sys.argv[1:], limit))

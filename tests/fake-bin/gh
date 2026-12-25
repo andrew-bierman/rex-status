@@ -4,11 +4,13 @@
 # fails that lookup without output. FAKE_GH_WATCH_EXIT controls the watch result.
 # FAKE_GH_WATCH_SLEEP sets the ungated delay. FAKE_GH_LOG records calls.
 # FAKE_GH_WATCH_GATE is a fresh case directory for ready and release files.
-# FAKE_GH_WATCH_TIMEOUT bounds the gate (seconds, default 15).
+# FAKE_GH_WATCH_TIMEOUT bounds the gate (seconds, default 90).
 # FAKE_GH_JOBS_DIR supplies sequential N.json, N.fail, or N.hold responses.
 # A current.json snapshot in that directory can be replaced between polls.
 # A nonzero FAKE_GH_LIST_EXIT fails `run list` with a message on stderr;
 # FAKE_GH_LIST_EMPTY=1 makes it succeed without finding a run.
+# FAKE_GH_WORKFLOW sets the workflow name. FAKE_GH_HOLD="run list" (or "pr checks --json")
+# blocks that call until it is signalled, after creating FAKE_GH_HOLD_READY.
 echo "gh $*" >> "${FAKE_GH_LOG:-/dev/null}"
 conc=${FAKE_GH_CONCLUSION:-success}
 
@@ -46,7 +48,7 @@ jobs_response() {
 }
 
 wait_for_release() {
-  local gate=$1 watch_timeout=${FAKE_GH_WATCH_TIMEOUT:-15}
+  local gate=$1 watch_timeout=${FAKE_GH_WATCH_TIMEOUT:-90}
   if ! [[ $watch_timeout =~ ^[1-9][0-9]*$ ]]; then
     echo "fake gh: watch timeout must be a positive integer" >&2
     exit 2
@@ -64,6 +66,13 @@ wait_for_release() {
   done
 }
 
+held="$1 $2"
+case "$*" in "pr checks"*--json*) held="pr checks --json" ;; esac
+if [ "${FAKE_GH_HOLD:-}" = "$held" ]; then
+  : >"$FAKE_GH_HOLD_READY"
+  exec sleep 10
+fi
+
 case "$1 $2" in
   "run list")
     if [ "${FAKE_GH_LIST_EXIT:-0}" != 0 ]; then
@@ -73,7 +82,7 @@ case "$1 $2" in
     [ -n "${FAKE_GH_LIST_EMPTY:-}" ] || echo 4242 ;;
   "run view")
     case "$*" in
-      *workflowName*) printf 'Build & Test / Linux\t%s\n' "${FAKE_GH_TITLE:-Add feature}" ;;
+      *workflowName*) printf '%s\t%s\n' "${FAKE_GH_WORKFLOW:-Build & Test / Linux}" "${FAKE_GH_TITLE:-Add feature}" ;;
       *conclusion*)
         if [ "${FAKE_GH_CONCLUSION_EXIT:-0}" != 0 ]; then
           exit "$FAKE_GH_CONCLUSION_EXIT"

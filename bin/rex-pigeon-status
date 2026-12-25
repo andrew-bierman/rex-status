@@ -144,6 +144,10 @@ DEFAULT_BLOCKED_LABELS = frozenset(
 DEFAULT_BOARD_IDLE_THRESHOLD_S = 1800
 DEFAULT_BOARD_DEBOUNCE_S = 1800
 DEFAULT_BOARD_CACHE_TTL_S = 600
+# How long a repo gh cannot answer for keeps its last known issue count.
+BOARD_STALE_COUNT_MAX_S = 86400
+# Consecutive polls the board check waits for an unreadable session before judging without it.
+BOARD_MAX_UNREADABLE_POLLS = 3
 DEFAULT_PROJECT_NUMBER = 5
 
 DEFAULT_PLUGINS_CHECK_INTERVAL_S = 600
@@ -534,8 +538,10 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
                         used = win.get("usedPercentage")
                         reset = parse_iso_epoch(win.get("resetsAt"))
                         if _is_percentage(used) and reset is not None and reset > now:
-                            if best is None or used > best[0]:
-                                best = (float(used), reset)
+                            # Of several exhausted windows, the last to reset ends the limit.
+                            window = (min(float(used), 100.0), reset)
+                            if best is None or window > best:
+                                best = window
                     if best is not None:
                         quotas[pid] = best
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -565,8 +571,9 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
                             used = win.get("usedPercent")
                             reset = parse_iso_epoch(win.get("resetsAt"))
                             if _is_percentage(used) and reset is not None and reset > now:
-                                if pid not in quotas or used > quotas[pid][0]:
-                                    quotas[pid] = (float(used), reset)
+                                window = (min(float(used), 100.0), reset)
+                                if pid not in quotas or window > quotas[pid]:
+                                    quotas[pid] = window
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
     return quotas
@@ -796,7 +803,11 @@ def inspect_session(
     if not results:
         return None
 
-    return max(results, key=lambda r: (STATE_PRIORITY.get(r[1], -1), 1 if r[2] else 0))
+    best = max(results, key=lambda r: (STATE_PRIORITY.get(r[1], -1), 1 if r[2] else 0))
+    if best[1] == "exited" and len(results) < len(term_blocks):
+        # A block that could not be read may hold the harness; decide on a later poll.
+        return None
+    return best
 
 
 def session_matches_watch(session_id: str, watch: list[str]) -> bool:
@@ -1050,8 +1061,12 @@ def discover_portfolio_repos(
     base_repos: list[str] | tuple[str, ...],
     *,
     discover_rex: bool = True,
+    det_state: dict | None = None,
 ) -> list[str]:
-    """Build deduplicated portfolio repo list, optionally discovering active rex-* repos."""
+    """Build deduplicated portfolio repo list, optionally discovering active rex-* repos.
+
+    The last discovery is kept in det_state and reused when gh fails.
+    """
     by_key: dict[str, str] = {}
     for repo in base_repos:
         slug = _parse_github_repo_slug(repo)
@@ -1072,13 +1087,26 @@ def discover_portfolio_repos(
             ],
             timeout=8,
         )
+        found: list[str] = []
         if isinstance(rows, list):
             for row in rows:
                 if not isinstance(row, dict) or row.get("isArchived"):
                     continue
                 slug = _parse_github_repo_slug(str(row.get("nameWithOwner") or ""))
                 if slug and slug.split("/", 1)[1].lower().startswith("rex-"):
-                    by_key.setdefault(slug.lower(), slug)
+                    found.append(slug)
+            if det_state is not None:
+                det_state["discovered_repos"] = {"owner": owner, "repos": found}
+        elif det_state is not None:
+            known = det_state.get("discovered_repos")
+            if isinstance(known, dict) and known.get("owner") == owner:
+                repos = known.get("repos")
+                for raw in repos if isinstance(repos, list) else []:
+                    slug = _parse_github_repo_slug(str(raw))
+                    if slug:
+                        found.append(slug)
+        for slug in found:
+            by_key.setdefault(slug.lower(), slug)
 
     return sorted(by_key.values(), key=str.lower)
 
@@ -1171,6 +1199,8 @@ def collect_github_backlog(
 
     canonical_by_key = {r.lower(): r for r in repos}
     issue_sets: dict[str, set[int]] = {}
+    excluded: dict[str, set[int]] = {}
+    failed_repos: list[str] = []
     any_success = False
 
     for repo in repos:
@@ -1191,8 +1221,8 @@ def collect_github_backlog(
             timeout=5,
         )
         if not isinstance(issues, list):
+            failed_repos.append(repo)
             continue
-        any_success = True
         open_nums: set[int] = set()
         for issue in issues:
             if not isinstance(issue, dict):
@@ -1206,6 +1236,7 @@ def collect_github_backlog(
                 for lbl in raw_labels
             }
             if label_names & blocked_labels:
+                excluded.setdefault(repo, set()).add(num)
                 continue
             open_nums.add(num)
 
@@ -1226,18 +1257,23 @@ def collect_github_backlog(
                 ],
                 timeout=5,
             )
-            if isinstance(prs, list):
-                linked: set[int] = set()
-                for pr in prs:
-                    if not isinstance(pr, dict):
-                        continue
-                    refs = pr.get("closingIssuesReferences") or []
-                    if isinstance(refs, list):
-                        for ref in refs:
-                            if isinstance(ref, dict) and isinstance(ref.get("number"), int):
-                                linked.add(ref["number"])
-                open_nums -= linked
+            if not isinstance(prs, list):
+                # Without the PRs, issues already being worked on would count as backlog.
+                failed_repos.append(repo)
+                continue
+            linked: set[int] = set()
+            for pr in prs:
+                if not isinstance(pr, dict):
+                    continue
+                refs = pr.get("closingIssuesReferences") or []
+                if isinstance(refs, list):
+                    for ref in refs:
+                        if isinstance(ref, dict) and isinstance(ref.get("number"), int):
+                            linked.add(ref["number"])
+            open_nums -= linked
+            excluded.setdefault(repo, set()).update(linked)
 
+        any_success = True
         if open_nums:
             issue_sets[repo] = open_nums
 
@@ -1248,22 +1284,38 @@ def collect_github_backlog(
         if proj_issues:
             any_success = True
             for repo, nums in proj_issues.items():
-                issue_sets.setdefault(repo, set()).update(nums)
+                if repo in failed_repos:
+                    continue  # its linked PRs and blocked issues are unknown
+                issue_sets.setdefault(repo, set()).update(nums - excluded.get(repo, set()))
 
+    last_counts = cache.get("counts") if isinstance(cache, dict) else None
+    if not isinstance(last_counts, dict):
+        last_counts = {}
     if not any_success:
-        if isinstance(cache, dict) and isinstance(cache.get("counts"), dict):
-            return {
-                r: int(cache["counts"][r])
-                for r in repos
-                if isinstance(cache["counts"].get(r), int) and cache["counts"][r] > 0
-            }
-        return {}
+        return {
+            r: int(last_counts[r])
+            for r in repos
+            if isinstance(last_counts.get(r), int) and last_counts[r] > 0
+        }
 
     counts = {repo: len(nums) for repo, nums in sorted(issue_sets.items()) if nums}
+    # A repo gh could not answer for keeps its last known count instead of dropping to zero.
+    # The count expires, so a repo that was deleted or lost access does not alert forever.
+    last_failing = cache.get("failing_since") if isinstance(cache, dict) else None
+    if not isinstance(last_failing, dict):
+        last_failing = {}
+    failing_since: dict[str, int] = {}
+    for repo in failed_repos:
+        since = last_failing.get(repo)
+        failing_since[repo] = int(since) if isinstance(since, (int, float)) else int(now)
+        last = last_counts.get(repo)
+        if isinstance(last, int) and last > 0 and now - failing_since[repo] < BOARD_STALE_COUNT_MAX_S:
+            counts[repo] = last
     det_state["board_cache"] = {
         "cached_at": int(now),
         "repos": list(repos),
         "counts": counts,
+        "failing_since": failing_since,
     }
     return counts
 
@@ -1365,16 +1417,21 @@ def inspect_board_sessions(
     session_state: dict,
     now: float,
     idle_threshold_s: int,
-) -> tuple[set[str], int, int]:
-    """Inspect all Rex sessions/blocks (read-only) for working repos and idle pane counts."""
+) -> tuple[set[str], int, int] | None:
+    """Inspect all Rex sessions/blocks (read-only) for working repos and idle pane counts.
+
+    Returns None if a query failed: a worker that cannot be seen is not an absent worker. A session
+    that stays unreadable for more than BOARD_MAX_UNREADABLE_POLLS polls no longer holds back the
+    check; it then counts as working on the repos its labels (and cwd, if known) name.
+    """
     ls_doc = run_rex_json(rex_bin, "ls", "--json")
     if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
-        return set(), 0, 0
+        return None
 
-    block_idle_since: dict = det_state.setdefault("block_idle_since", {})
-    if not isinstance(block_idle_since, dict):
-        block_idle_since = {}
-        det_state["block_idle_since"] = block_idle_since
+    # Work on a copy: a skipped poll must leave the idle timers alone.
+    saved_idle = det_state.get("block_idle_since")
+    block_idle_since: dict = dict(saved_idle) if isinstance(saved_idle, dict) else {}
+    unreadable = False
 
     git_cache: dict[str, tuple[str | None, str]] = {}
     working_repos: set[str] = set()
@@ -1393,6 +1450,8 @@ def inspect_board_sessions(
         blocks_doc = run_rex_json(rex_bin, "block", "ls", "-s", sid, "--json")
         blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
         if not isinstance(blocks, list):
+            unreadable = True
+            working_repos.update(map_block_to_repos(None, session_label, "", repos, git_cache))
             continue
 
         sess_entry = session_state.get(sid) if isinstance(session_state, dict) else None
@@ -1429,6 +1488,12 @@ def inspect_board_sessions(
                 "com.superlogical.terminal.process",
                 json.dumps({"block_id": bid, "args": {}}),
             )
+            if ps_doc is None or proc_doc is None:
+                unreadable = True
+                working_repos.update(
+                    map_block_to_repos(proc_doc, session_label, block_label, repos, git_cache)
+                )
+                continue
 
             ps_state: str | None = None
             records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
@@ -1453,8 +1518,18 @@ def inspect_board_sessions(
                 if (now - since) >= idle_threshold_s:
                     idle_over_threshold_count += 1
 
+    if unreadable:
+        polls = det_state.get("board_unreadable_polls")
+        polls = polls + 1 if isinstance(polls, int) else 1
+        det_state["board_unreadable_polls"] = polls
+        if polls <= BOARD_MAX_UNREADABLE_POLLS:
+            return None
+    else:
+        det_state.pop("board_unreadable_polls", None)
+
     for stale_bid in [k for k in block_idle_since if k not in seen_blocks]:
         del block_idle_since[stale_bid]
+    det_state["block_idle_since"] = block_idle_since
 
     return working_repos, idle_pane_count, idle_over_threshold_count
 
@@ -1477,7 +1552,7 @@ def evaluate_board_starved(
 ) -> list[dict]:
     """Evaluate portfolio backlog vs Rex workers and emit debounced rex.board.starved."""
     portfolio = discover_portfolio_repos(
-        gh_bin, project_owner, repos, discover_rex=discover_rex
+        gh_bin, project_owner, repos, discover_rex=discover_rex, det_state=det_state
     )
     if not portfolio:
         return []
@@ -1491,9 +1566,13 @@ def evaluate_board_starved(
         project_number=project_number,
         project_owner=project_owner,
     )
-    working_repos, idle_pane_count, idle_over_threshold_count = inspect_board_sessions(
+    board = inspect_board_sessions(
         rex_bin, portfolio, det_state, session_state, now, idle_threshold_s
     )
+    if board is None:
+        print("rex-pigeon-status: board_starved skipped: a Rex query failed", file=sys.stderr)
+        return []
+    working_repos, idle_pane_count, idle_over_threshold_count = board
 
     board_state = det_state.setdefault("board_starved", {})
     if not isinstance(board_state, dict):
@@ -2134,6 +2213,11 @@ def load_sessions(raw: object) -> dict:
         and isinstance(entry, dict)
         and _allowed(entry.get("harness"), VALID_HARNESSES)
         and _allowed(entry.get("state"), VALID_STATES)
+        and all(
+            isinstance(entry[field], str) and TIMESTAMP_RE.fullmatch(entry[field])
+            for field in ("state_changed_at", "observed_at", "reset_at")
+            if field in entry
+        )
     }
 
 
