@@ -2,7 +2,7 @@
 -- and CLI tools (bin/ci-wait, bin/rex-omni).
 local M = {}
 
-M.version = "0.0.0"
+M.version = "0.2.3"
 
 local VALID_SHELLS = { bash = true, zsh = true, fish = true }
 
