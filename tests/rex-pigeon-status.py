@@ -708,6 +708,125 @@ else:
             self.assertEqual(res_again.returncode, 0, res_again.stderr)
         self.assertEqual(len(self.server.deliveries), delivered)
 
+    def write_two_block_fixture(self, *, b1_status, b1_process, b2_status, b2_process):
+        """One session, two blocks. A None document makes that RPC exit nonzero."""
+        sid = "session:01a1dcc6-8b3e-7cf8-ba05-7b1a070d02b8"
+        b1, b2 = "block:one", "block:two"
+        rpc = {
+            "com.superlogical.terminal.program_status": {b1: b1_status, b2: b2_status},
+            "com.superlogical.terminal.process": {b1: b1_process, b2: b2_process},
+        }
+        doc = {
+            "sessions": [{"session_id": sid}],
+            "blocks": {sid: [{"block_id": b1}, {"block_id": b2}]},
+            "capture": {},
+        }
+        for method, by_block in rpc.items():
+            doc[method] = {bid: d for bid, d in by_block.items() if d is not None}
+        self.fixture_file.write_text(json.dumps(doc), encoding="utf-8")
+
+    def delivered_kinds(self):
+        return [json.loads(d["raw"])["kind"] for d in self.server.deliveries]
+
+    def test_malformed_tracked_timestamps_do_not_wedge_every_run(self):
+        sid = "session:01a1dcc6-8b3e-7cf8-ba05-7b1a070d02b8"
+        good = "2026-12-16T17:00:00Z"
+        self.state_dir.mkdir(parents=True)
+        self.write_fixture(ps_state="working")
+        for field, bad in (("state_changed_at", None), ("state_changed_at", "yesterday")):
+            with self.subTest(field=field, bad=bad):
+                entry = {"harness": "claude-code", "state": "working", "state_changed_at": good, field: bad}
+                (self.state_dir / "pigeon-state.json").write_text(
+                    json.dumps({"last_heartbeat_at": 0, "sessions": {sid: entry}, "pending": []}),
+                    encoding="utf-8",
+                )
+                res = self.run_emitter()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(self.delivered_kinds()[-1], "rex.session.heartbeat")
+
+    def test_unreadable_block_does_not_report_the_session_exited(self):
+        claude = {"foreground": {"pid": 2, "name": "claude"}, "child": {"pid": 1, "name": "zsh"}}
+        shell = {"foreground": {"pid": 9, "name": "zsh"}, "child": {"pid": 9, "name": "zsh"}}
+        working = {"records": [{"state": "working", "app": "claude-code"}]}
+        self.write_two_block_fixture(
+            b1_status=working, b1_process=claude, b2_status={"records": []}, b2_process=shell
+        )
+        self.assertEqual(self.run_emitter().returncode, 0)
+        before = self.delivered_kinds()
+        self.assertEqual(before, ["rex.session.working", "rex.session.heartbeat"])
+
+        # Both queries for the harness block fail while the plain shell beside it answers.
+        self.write_two_block_fixture(
+            b1_status=None, b1_process=None, b2_status={"records": []}, b2_process=shell
+        )
+        res = self.run_emitter()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.delivered_kinds(), before)
+
+        # Once it answers again, a real exit is still reported.
+        self.write_two_block_fixture(
+            b1_status={"records": []}, b1_process=shell, b2_status={"records": []}, b2_process=shell
+        )
+        self.assertEqual(self.run_emitter().returncode, 0)
+        self.assertEqual(self.delivered_kinds(), [*before, "rex.session.exited"])
+
+    def test_failed_program_status_query_does_not_flap_a_tracked_session(self):
+        claude = {"foreground": {"pid": 2, "name": "claude"}, "child": {"pid": 1, "name": "zsh"}}
+        shell = {"foreground": {"pid": 9, "name": "zsh"}, "child": {"pid": 9, "name": "zsh"}}
+        for msg, first in (("", "rex.session.idle"), ("Usage limit reached", "rex.session.limit_hit")):
+            with self.subTest(first=first):
+                self.server.deliveries.clear()
+                state_file = self.state_dir / "pigeon-state.json"
+                state_file.unlink(missing_ok=True)
+                self.write_two_block_fixture(
+                    b1_status={"records": [{"state": "idle", "app": "claude-code", "msg": msg}]},
+                    b1_process=claude, b2_status={"records": []}, b2_process=shell,
+                )
+                self.assertEqual(self.run_emitter().returncode, 0)
+                before = self.delivered_kinds()
+                self.assertEqual(before, [first, "rex.session.heartbeat"])
+                self.write_two_block_fixture(
+                    b1_status=None, b1_process=claude, b2_status={"records": []}, b2_process=shell
+                )
+                self.assertEqual(self.run_emitter().returncode, 0)
+                self.assertEqual(self.delivered_kinds(), before)
+
+    def test_unparseable_source_url_is_a_usage_error(self):
+        self.write_fixture(ps_state="working")
+        for url in ("http://[::1/x", "http://127.0.0.1:port/x", "https://:443/x", "http://127.0.0.1/\u00e9"):
+            with self.subTest(url=url):
+                res = self.run_emitter("--source-url", url)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertEqual(res.stderr, "rex-pigeon-status: invalid source URL\n")
+
+    def test_detector_event_survives_a_failed_state_write(self):
+        self.write_fixture(present=False)
+        bin_dir = self.root / "plugin-bin"
+        bin_dir.mkdir()
+        broken = bin_dir / "rex-omni"
+        broken.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        broken.chmod(0o700)
+        argv = [
+            "--rex-bin", str(self.fake_rex), "--source-url", self.url,
+            "--secret-file", str(self.secret_file), "--state-dir", str(self.state_dir),
+            "--host", "mbp", "--disable-board-starved",
+            "--plugins-bin-dir", str(bin_dir), "--plugins-init-lua", str(self.root / "none.lua"),
+        ]
+        env = {
+            "PATH": os.environ["PATH"], "HOME": str(self.root),
+            "XDG_CONFIG_HOME": str(self.root / "xdg-config"), "REX_PIGEON_DISABLE_QUOTAS": "1",
+        }
+        blocker = self.state_dir / "pigeon-state.new"
+        blocker.mkdir(parents=True)
+        run = [sys.executable, "-I", str(BIN), *argv]
+        first = subprocess.run(run, env=env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(first.returncode, 0)
+        blocker.rmdir()
+        # The debounce record must not claim an alert that was never queued.
+        second = subprocess.run(run, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("rex.plugins.unhealthy", self.delivered_kinds())
+
     def test_never_tracked_exited_shell_is_not_reported(self):
         self.write_fixture(ps_state="idle", last_exit=0)
         res = self.run_emitter()
@@ -974,7 +1093,7 @@ else:
         (self.state_dir / "pigeon-state.json").write_text(
             json.dumps(
                 {
-                    "last_heartbeat_at": 9999999999,
+                    "last_heartbeat_at": int(time.time()),
                     "pending": [],
                     "sessions": {
                         sid_agy: {
@@ -1358,6 +1477,68 @@ class UntrustedInputTests(unittest.TestCase):
         )
         self.assertEqual(MOD.load_sessions([]), {})
 
+    def test_load_sessions_drops_only_the_malformed_timestamps(self):
+        good = "2026-12-16T17:00:00Z"
+        entry = {"harness": "codex", "state": "limit_hit", "observed_at": good}
+        bad = dict(entry, state_changed_at=5, reset_at="soon")
+        self.assertEqual(MOD.load_sessions({"session:a": bad}), {"session:a": entry})
+
+
+class ClockStepTests(unittest.TestCase):
+    """A timestamp saved while the clock ran ahead must not mute anything until time catches up."""
+
+    NOW = 1797538000
+    AHEAD = NOW + 90 * 86400
+
+    def test_heartbeat(self):
+        state = {"sessions": {}, "last_heartbeat_at": self.AHEAD}
+        with mock.patch.object(MOD, "run_rex_json", return_value={"sessions": []}):
+            events = MOD.evaluate_once("rex", state, "mbp", self.NOW)
+        self.assertEqual([e["kind"] for e in events], ["rex.session.heartbeat"])
+        self.assertEqual(state["last_heartbeat_at"], self.NOW)
+
+    def test_plugin_checks_and_reminders(self):
+        failure = {"plugin": "rex-omni", "error": "boom", "check": "cli"}
+        det_state = {
+            "plugins_health": {
+                "last_checked_at": self.AHEAD,
+                "last_emitted_at": self.AHEAD,
+                "failing_set": [["rex-omni", "boom"]],
+            }
+        }
+        with mock.patch.object(MOD, "run_plugin_health_checks", return_value=[failure]):
+            events = MOD.evaluate_plugins_health(
+                "rex", det_state, "mbp", self.NOW,
+                init_lua_path=Path("x"), bin_dir=Path("x"), cache_dir=Path("x"),
+            )
+        self.assertEqual(len(events), 1)
+
+    def test_board_cache_reminder_and_idle_timer(self):
+        repo = "o/shale"
+        det_state = {
+            "board_cache": {"cached_at": self.AHEAD, "repos": [repo], "counts": {repo: 9}},
+            "board_starved": {"is_starved": True, "last_repos": [repo], "last_emitted_at": self.AHEAD},
+            "block_idle_since": {"block:one": self.AHEAD},
+        }
+
+        def gh(cmd, **_):
+            return [{"number": 1, "labels": []}] if cmd[1] == "issue" else []
+
+        def rex(_bin, *args):
+            if args[0] == "ls":
+                return {"sessions": [{"session_id": "session:a"}]}
+            if args[0] == "block":
+                return {"blocks": [{"block_id": "block:one"}]}
+            return {}
+
+        with mock.patch.object(MOD, "_run_cmd_json", gh), mock.patch.object(MOD, "run_rex_json", rex):
+            events = MOD.evaluate_board_starved(
+                "rex", "gh", det_state, {}, "mbp", self.NOW, repos=[repo], discover_rex=False
+            )
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["open_issue_counts"], {repo: 1})
+        self.assertEqual(det_state["block_idle_since"], {"block:one": self.NOW})
+
 
 class BoardStarvedAndPluginsSchemaTests(unittest.TestCase):
     def test_valid_and_invalid_board_starved(self):
@@ -1441,6 +1622,58 @@ class BoardStarvedDetectorTests(unittest.TestCase):
             matched_lbl,
             {"andrew-bierman/PackRat---The-Ultimate-Travel-App", "andrew-bierman/cirque"},
         )
+
+    def test_unreachable_rex_is_not_reported_as_a_starved_board(self):
+        repo = "o/shale"
+        gh = lambda cmd, **_: [{"number": 1, "labels": []}] if cmd[1] == "issue" else []
+        det_state = {"block_idle_since": {"block:one": 5}}
+        with mock.patch.object(MOD, "_run_cmd_json", gh), mock.patch.object(
+            MOD, "run_rex_json", return_value=None
+        ):
+            events = MOD.evaluate_board_starved(
+                "rex", "gh", det_state, {}, "mbp", 1797538000, repos=[repo], discover_rex=False
+            )
+        self.assertEqual(events, [])
+        self.assertEqual(det_state["block_idle_since"], {"block:one": 5})
+
+    def test_project_board_does_not_restore_blocked_or_in_review_issues(self):
+        repo = "o/shale"
+
+        def gh(cmd, **_):
+            if cmd[1] == "issue":
+                return [
+                    {"number": 1, "labels": []},
+                    {"number": 2, "labels": [{"name": "blocked"}]},
+                    {"number": 3, "labels": []},
+                ]
+            if cmd[1] == "pr":
+                return [{"closingIssuesReferences": [{"number": 3}]}]
+            return {
+                "items": [
+                    {"status": "Ready", "content": {"type": "Issue", "repository": repo, "number": n}}
+                    for n in (1, 2, 3, 4)
+                ]
+            }
+
+        with mock.patch.object(MOD, "_run_cmd_json", gh):
+            counts = MOD.collect_github_backlog("gh", [repo], {}, 1797538000)
+        self.assertEqual(counts, {repo: 2})  # 1 and 4
+
+    def test_one_failed_issue_query_keeps_that_repos_last_known_count(self):
+        now = 1797538000
+        det_state = {
+            "board_cache": {"cached_at": now - 9999, "repos": ["o/a", "o/b"], "counts": {"o/a": 4, "o/b": 7}}
+        }
+
+        def gh(cmd, **_):
+            if cmd[1] == "issue":
+                return None if "o/a" in cmd else []
+            return []
+
+        with mock.patch.object(MOD, "_run_cmd_json", gh):
+            counts = MOD.collect_github_backlog("gh", ["o/a", "o/b"], det_state, now)
+        self.assertEqual(counts, {"o/a": 4})
+        self.assertEqual(det_state["board_cache"]["counts"], {"o/a": 4})
 
     def test_backlog_filtering_debounce_and_clear(self):
         fake_gh = self.root / "gh"
@@ -1808,6 +2041,28 @@ elif "actions" in args:
         )
         lua_plugins2, _ = MOD.discover_installed_plugins(init_lua, bin_dir)
         self.assertEqual([p["name"] for p in lua_plugins2], ["rex-atuin"])
+
+    def test_discovery_ignores_commented_out_lua(self):
+        init_lua = self.root / "init.lua"
+        init_lua.write_text(
+            '--[[ parked\n'
+            'dofile("/p/rex-ledger/init.lua")\n'
+            'require("rex-fleet").setup{}\n'
+            ']]\n'
+            '--[==[\nrequire("rex-chat") ]]\n]==] require("rex-status").setup{}\n'
+            '---[[ a line comment, not a block\n'
+            'dofile("/my--dir/rex-atuin/init.lua").setup({\n'
+            '  -- atuin_bin = "/old/atuin",\n'
+            '  atuin_bin = "/opt/a--b/atuin", -- current\n'
+            '})\n',
+            encoding="utf-8",
+        )
+        lua_plugins, _ = MOD.discover_installed_plugins(init_lua, self.root / "no-bin")
+        self.assertEqual(
+            lua_plugins,
+            [{"name": "rex-atuin", "atuin_bin": "/opt/a--b/atuin"}, {"name": "rex-status"}],
+        )
+
 
 
 if __name__ == "__main__":
