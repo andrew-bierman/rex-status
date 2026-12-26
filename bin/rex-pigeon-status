@@ -2156,8 +2156,16 @@ def load_secret(secret_path: Path) -> str | None:
 def save_state(state_path: Path, state: dict) -> None:
     """Atomically persist metadata-only state."""
     staging = state_path.with_suffix(".new")
-    staging.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(staging, 0o600)
+    # Create it private from the start: write-then-chmod leaves a window (and a leftover
+    # world-readable file if the write fails) under a permissive umask.
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+    os.chmod(staging, 0o600)  # a pre-existing staging file keeps its old mode otherwise
     staging.replace(state_path)
 
 

@@ -1208,6 +1208,34 @@ else:
         self.assertIn("reset_at", ev)
 
 
+class StateFilePermissionTests(unittest.TestCase):
+    def test_save_state_is_private_before_any_chmod(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            path = Path(tmp) / "state.json"
+            old_umask = os.umask(0o022)
+            try:
+                # Without the later chmod, the file must already be owner-only.
+                with mock.patch.object(MOD.os, "chmod", lambda *a, **k: None):
+                    MOD.save_state(path, {"sessions": {}})
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(path.read_text()), {"sessions": {}})
+
+    def test_save_state_tightens_a_stale_staging_file_and_cleans_up_on_failure(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            path = Path(tmp) / "state.json"
+            stale = path.with_suffix(".new")
+            stale.write_text("old")
+            os.chmod(stale, 0o644)
+            MOD.save_state(path, {"a": 1})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(TypeError):
+                MOD.save_state(path, {"a": object()})
+            self.assertFalse(stale.exists())
+            self.assertEqual(json.loads(path.read_text()), {"a": 1})
+
+
 class UntrustedInputTests(unittest.TestCase):
     def test_parse_iso_epoch_rejects_non_finite_and_out_of_range_numbers(self):
         self.assertEqual(MOD.parse_iso_epoch(1798000500), 1798000500)
