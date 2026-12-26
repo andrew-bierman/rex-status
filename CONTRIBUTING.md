@@ -14,7 +14,7 @@ mise run test:golden                     # golden harness: starts a disposable R
 
 Run `bash tests/golden.sh` with Rex, Python 3.9+, Bellwether 0.1.2 and Zsh on PATH. It starts its own Rex server in a temporary directory with a private Unix socket, empty configuration and restore disabled.
 
-Release checks run the fake GitHub and loopback HTTP suites on pull requests and pushes to main. The live Rex golden check is a separate local gate.
+On pull requests and pushes to `main`, Release checks run the hygiene, fake GitHub and loopback HTTP suites, then [scripts/e2e](scripts/e2e): the Amber checks and the golden harness against a disposable Rex server. The shell wrapper and preset suites (`mise run test:shell`, `mise run test:presets`) run only on your machine.
 
 # Releasing
 
