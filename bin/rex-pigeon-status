@@ -249,6 +249,13 @@ def parse_iso_epoch(raw: object) -> int | None:
         return None
 
 
+def _elapsed(now: float, since: object) -> float:
+    """Seconds since a saved timestamp; infinite if it is unusable or, after a clock step, ahead of now."""
+    if not isinstance(since, (int, float)) or not since <= now:
+        return math.inf
+    return now - since
+
+
 def _allowed(value: object, allowed: frozenset) -> bool:
     """Membership test that is False, not a TypeError, for unhashable JSON values."""
     return isinstance(value, str) and value in allowed
@@ -740,6 +747,9 @@ def inspect_block(
                 ),
             )
 
+    if ps_doc is None and proc_harness is not None and previous_entry:
+        # program_status failed, so "working" would be a guess; keep the last known state.
+        return None
     return harness, base_state, None
 
 
@@ -796,7 +806,11 @@ def inspect_session(
     if not results:
         return None
 
-    return max(results, key=lambda r: (STATE_PRIORITY.get(r[1], -1), 1 if r[2] else 0))
+    best = max(results, key=lambda r: (STATE_PRIORITY.get(r[1], -1), 1 if r[2] else 0))
+    if best[1] == "exited" and len(results) < len(term_blocks):
+        # A block that could not be read may still hold the live harness.
+        return None
+    return best
 
 
 def session_matches_watch(session_id: str, watch: list[str]) -> bool:
@@ -946,8 +960,7 @@ def evaluate_once(
     for sid in [k for k, v in tracked.items() if v.get("state") == "exited"]:
         del tracked[sid]
 
-    last_hb = state.get("last_heartbeat_at", 0)
-    if not isinstance(last_hb, (int, float)) or (now - last_hb) >= heartbeat_interval:
+    if _elapsed(now, state.get("last_heartbeat_at", 0)) >= heartbeat_interval:
         hb_sessions = []
         for sid in sorted(tracked.keys()):
             entry = tracked[sid]
@@ -1150,12 +1163,10 @@ def collect_github_backlog(
     """Collect open unblocked issue counts per portfolio repo with TTL caching."""
     cache = det_state.get("board_cache")
     if isinstance(cache, dict):
-        cached_at = cache.get("cached_at", 0)
         cached_counts = cache.get("counts")
         cached_repos = cache.get("repos")
         if (
-            isinstance(cached_at, (int, float))
-            and (now - cached_at) < cache_ttl_s
+            _elapsed(now, cache.get("cached_at", 0)) < cache_ttl_s
             and isinstance(cached_counts, dict)
             and isinstance(cached_repos, list)
             and set(cached_repos) == set(repos)
@@ -1171,6 +1182,8 @@ def collect_github_backlog(
 
     canonical_by_key = {r.lower(): r for r in repos}
     issue_sets: dict[str, set[int]] = {}
+    excluded: dict[str, set[int]] = {}  # blocked, or already has an open PR
+    failed_repos: list[str] = []
     any_success = False
 
     for repo in repos:
@@ -1191,6 +1204,7 @@ def collect_github_backlog(
             timeout=5,
         )
         if not isinstance(issues, list):
+            failed_repos.append(repo)
             continue
         any_success = True
         open_nums: set[int] = set()
@@ -1206,6 +1220,7 @@ def collect_github_backlog(
                 for lbl in raw_labels
             }
             if label_names & blocked_labels:
+                excluded.setdefault(repo, set()).add(num)
                 continue
             open_nums.add(num)
 
@@ -1237,6 +1252,7 @@ def collect_github_backlog(
                             if isinstance(ref, dict) and isinstance(ref.get("number"), int):
                                 linked.add(ref["number"])
                 open_nums -= linked
+                excluded.setdefault(repo, set()).update(linked)
 
         if open_nums:
             issue_sets[repo] = open_nums
@@ -1248,7 +1264,7 @@ def collect_github_backlog(
         if proj_issues:
             any_success = True
             for repo, nums in proj_issues.items():
-                issue_sets.setdefault(repo, set()).update(nums)
+                issue_sets.setdefault(repo, set()).update(nums - excluded.get(repo, set()))
 
     if not any_success:
         if isinstance(cache, dict) and isinstance(cache.get("counts"), dict):
@@ -1260,6 +1276,12 @@ def collect_github_backlog(
         return {}
 
     counts = {repo: len(nums) for repo, nums in sorted(issue_sets.items()) if nums}
+    # One failed query must not cache that repo as empty: keep its last known count.
+    last_counts = cache.get("counts") if isinstance(cache, dict) else None
+    for repo in failed_repos:
+        last = last_counts.get(repo) if isinstance(last_counts, dict) else None
+        if isinstance(last, int) and last > counts.get(repo, 0):
+            counts[repo] = last
     det_state["board_cache"] = {
         "cached_at": int(now),
         "repos": list(repos),
@@ -1365,11 +1387,14 @@ def inspect_board_sessions(
     session_state: dict,
     now: float,
     idle_threshold_s: int,
-) -> tuple[set[str], int, int]:
-    """Inspect all Rex sessions/blocks (read-only) for working repos and idle pane counts."""
+) -> tuple[set[str], int, int] | None:
+    """Inspect all Rex sessions/blocks (read-only) for working repos and idle pane counts.
+
+    Returns None when Rex cannot be queried, which is not the same as having no workers.
+    """
     ls_doc = run_rex_json(rex_bin, "ls", "--json")
     if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
-        return set(), 0, 0
+        return None
 
     block_idle_since: dict = det_state.setdefault("block_idle_since", {})
     if not isinstance(block_idle_since, dict):
@@ -1445,7 +1470,7 @@ def inspect_board_sessions(
             else:
                 idle_pane_count += 1
                 since = block_idle_since.get(bid)
-                if not isinstance(since, (int, float)):
+                if math.isinf(_elapsed(now, since)):
                     since = int(now)
                 if sess_idle_epoch is not None and sess_idle_epoch < since:
                     since = sess_idle_epoch
@@ -1491,9 +1516,12 @@ def evaluate_board_starved(
         project_number=project_number,
         project_owner=project_owner,
     )
-    working_repos, idle_pane_count, idle_over_threshold_count = inspect_board_sessions(
+    inspected = inspect_board_sessions(
         rex_bin, portfolio, det_state, session_state, now, idle_threshold_s
     )
+    if inspected is None:
+        return []
+    working_repos, idle_pane_count, idle_over_threshold_count = inspected
 
     board_state = det_state.setdefault("board_starved", {})
     if not isinstance(board_state, dict):
@@ -1519,15 +1547,12 @@ def evaluate_board_starved(
 
     was_starved = bool(board_state.get("is_starved", False))
     prev_repos = set(board_state.get("last_repos") or [])
-    last_emitted = board_state.get("last_emitted_at", 0)
-    if not isinstance(last_emitted, (int, float)):
-        last_emitted = 0
 
     new_starved = set(starved_repos) - prev_repos
     should_emit = (
         not was_starved
         or bool(new_starved)
-        or (now - last_emitted) >= debounce_s
+        or _elapsed(now, board_state.get("last_emitted_at", 0)) >= debounce_s
     )
 
     board_state["is_starved"] = True
@@ -1560,6 +1585,18 @@ def _sanitize_error_text(raw: str, max_len: int = 400) -> str:
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3] + "..."
     return cleaned
+
+
+LUA_COMMENT_OR_STRING_RE = re.compile(
+    r"""(?P<string>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\[(?P<s>=*)\[.*?\](?P=s)\])"""
+    r"""|--\[(?P<c>=*)\[.*?(?:\](?P=c)\]|\Z)|--[^\n]*""",
+    re.DOTALL,
+)
+
+
+def _strip_lua_comments(text: str) -> str:
+    """Remove line and block comments from Lua source, leaving string literals alone."""
+    return LUA_COMMENT_OR_STRING_RE.sub(lambda m: m.group("string") or " ", text)
 
 
 def _extract_lua_call_args(text: str, func_name: str) -> list[str]:
@@ -1612,9 +1649,8 @@ def discover_installed_plugins(
         except OSError:
             text = ""
 
-        stripped_lines = [
-            re.sub(r"--.*$", "", raw_line).strip() for raw_line in text.splitlines()
-        ]
+        text = _strip_lua_comments(text)
+        stripped_lines = [line.strip() for line in text.splitlines()]
         stripped_text = "\n".join(line for line in stripped_lines if line)
 
         for dofile_args in _extract_lua_call_args(stripped_text, "dofile"):
@@ -1637,7 +1673,7 @@ def discover_installed_plugins(
 
         atuin_line_match = re.search(r"atuin_bin\s*=\s*(.+)", text)
         if "rex-atuin" in lua_plugins and atuin_line_match:
-            rhs = re.sub(r"--.*$", "", atuin_line_match.group(1)).split(",")[0].split("}")[0]
+            rhs = atuin_line_match.group(1).split(",")[0].split("}")[0]
             rhs = re.sub(
                 r"""os\.getenv\(\s*["']HOME["']\s*\)""",
                 repr(str(Path.home())),
@@ -1995,8 +2031,7 @@ def evaluate_plugins_health(
         p_state = {}
         det_state["plugins_health"] = p_state
 
-    last_checked = p_state.get("last_checked_at", 0)
-    if isinstance(last_checked, (int, float)) and (now - last_checked) < check_interval_s:
+    if _elapsed(now, p_state.get("last_checked_at", 0)) < check_interval_s:
         return []
 
     p_state["last_checked_at"] = int(now)
@@ -2015,13 +2050,10 @@ def evaluate_plugins_health(
 
     current_sig = [[f["plugin"], f["error"]] for f in failures]
     prev_sig = p_state.get("failing_set") or []
-    last_emitted = p_state.get("last_emitted_at", 0)
-    if not isinstance(last_emitted, (int, float)):
-        last_emitted = 0
 
     should_emit = (
         current_sig != prev_sig
-        or (now - last_emitted) >= reminder_interval_s
+        or _elapsed(now, p_state.get("last_emitted_at", 0)) >= reminder_interval_s
     )
     p_state["failing_set"] = current_sig
     if not should_emit:
@@ -2122,12 +2154,21 @@ def _cfg_str(cfg: dict, key: str) -> str | None:
     return raw if isinstance(raw, str) and raw else None
 
 
+def _drop_bad_timestamps(entry: dict) -> dict:
+    return {
+        key: value
+        for key, value in entry.items()
+        if key not in ("state_changed_at", "observed_at", "reset_at")
+        or (isinstance(value, str) and TIMESTAMP_RE.fullmatch(value))
+    }
+
+
 def load_sessions(raw: object) -> dict:
     """Keep only well-formed tracked sessions, so one bad entry cannot wedge every later run."""
     if not isinstance(raw, dict):
         return {}
     return {
-        sid: entry
+        sid: _drop_bad_timestamps(entry)
         for sid, entry in raw.items()
         if isinstance(sid, str)
         and SESSION_ID_RE.fullmatch(sid)
@@ -2167,6 +2208,17 @@ def save_state(state_path: Path, state: dict) -> None:
         raise
     os.chmod(staging, 0o600)  # a pre-existing staging file keeps its old mode otherwise
     staging.replace(state_path)
+
+
+def is_valid_source_url(url: str) -> bool:
+    """Whether url can be requested at all; urlsplit and .port raise ValueError on malformed parts."""
+    try:
+        parts = urlsplit(url)
+        return bool(
+            parts.scheme in ("http", "https") and parts.hostname and parts.port != 0 and url.isascii()
+        )
+    except ValueError:
+        return False
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -2221,8 +2273,7 @@ def main(argv: list[str] | None = None) -> int:
         or cfg.get("source_url")
         or DEFAULT_SOURCE_URL
     )
-    parsed_url = urlsplit(str(source_url))
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+    if not is_valid_source_url(str(source_url)):
         print("rex-pigeon-status: invalid source URL", file=sys.stderr)
         return 2
 
@@ -2452,14 +2503,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(ev, separators=(",", ":"), sort_keys=True))
             return 0
 
-        if det_dirty:
-            save_detector_state(state_dir, det_state)
-
         pending: list[dict] = state["pending"]
         pending.extend(new_events)
         if len(pending) > MAX_PENDING_EVENTS:
             del pending[: len(pending) - MAX_PENDING_EVENTS]
         save_state(state_path, state)
+        # Only after the events are queued: the debounce record says they were emitted.
+        if det_dirty:
+            save_detector_state(state_dir, det_state)
 
         assert secret is not None
         delivery_ok = True

@@ -110,6 +110,8 @@ if [ "$mode" = run ]; then
     gh_err=$(mktemp) || exit 1
     target=$(gh run list ${repo[@]+"${repo[@]}"} ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>"$gh_err")
     list_rc=$?
+    # Ctrl-C also ends gh. Nothing has been reported yet, so there is no record to set idle.
+    [ -z "$cancelled" ] || { rm -f -- "$gh_err"; exit "$cancelled"; }
     # A failed lookup (auth, network, rate limit) is not "no run": show what gh said.
     [ "$list_rc" = 0 ] || { echo "ci-wait: gh run list failed (exit $list_rc)" >&2; cat "$gh_err" >&2; }
     rm -f -- "$gh_err"
@@ -142,5 +144,6 @@ watch gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --watch
 rc=$?
 [ -n "$cancelled" ] && finish_cancelled
 summary=$(gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --json bucket --jq '[.[].bucket] | group_by(.) | map("\(length) \(.[0])") | join(", ")' 2>/dev/null)
+[ -n "$cancelled" ] && finish_cancelled
 if [ "$rc" = 0 ]; then emit done "PR ${num:-?}: ${summary:-checks passed}"; else emit error "PR ${num:-?}: ${summary:-checks failed} (exit $rc)"; fi
 exit "$rc"

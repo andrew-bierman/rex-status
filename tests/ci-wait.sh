@@ -25,7 +25,8 @@ command -v bellwether >/dev/null || { echo "bellwether not found (run via mise)"
 export PATH="$ROOT/tests/fake-bin:$PATH" REX_STATUS_EMIT_ARGS=--stdout FAKE_GH_LOG=$RUN/gh.log
 unset BELLWETHER REX_STATUS_BELLWETHER FAKE_GH_CONCLUSION FAKE_GH_CONCLUSION_EXIT \
   FAKE_GH_WATCH_EXIT FAKE_GH_WATCH_GATE FAKE_GH_WATCH_SLEEP FAKE_GH_WATCH_TIMEOUT \
-  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR FAKE_GH_LIST_EXIT FAKE_GH_LIST_EMPTY
+  FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR FAKE_GH_LIST_EXIT FAKE_GH_LIST_EMPTY \
+  FAKE_GH_LIST_GATE FAKE_GH_SUMMARY_GATE
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
@@ -492,6 +493,41 @@ if [ "$rc" = 1 ] && grep -Fq 'ci-wait: no workflow run found' "$RUN/err" && [ ! 
   ok "no run found: exit 1, nothing reported"
 else
   bad "no run found" "rc=$rc" "$(cat "$RUN/err")"
+fi
+
+# A signal during the lookups around the watch still means cancelled, not failed or passed.
+gate=$RUN/list-signal
+mkdir -- "$gate" || exit 2
+FAKE_GH_LIST_GATE="$gate" FAKE_GH_LIST_EXIT=130 "$CW" run >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate"; then
+  kill -TERM "$wrapper_pid"
+  : >"$gate/release"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  if [ "$rc" = 143 ] && [ ! -s "$gate/out" ] && [ ! -s "$gate/err" ]; then
+    ok "SIGTERM during the run lookup: exit 143, no failure message"
+  else
+    bad "SIGTERM during the run lookup" "rc=$rc (want 143)" "$(cat "$gate/err")"
+  fi
+else
+  stop_wrapper
+fi
+
+gate=$RUN/summary-signal
+mkdir -- "$gate" || exit 2
+FAKE_GH_SUMMARY_GATE="$gate" "$CW" pr >"$gate/out" 2>"$gate/err" &
+wrapper_pid=$!
+if wait_ready "$gate"; then
+  kill -TERM "$wrapper_pid"
+  : >"$gate/release"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  check_result "SIGTERM during the PR summary: idle, exit 143" 143 \
+"working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
+idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI" "$rc" <"$gate/out"
+else
+  stop_wrapper
 fi
 
 # ci-wait killed outright cannot stop its job reporter; the reporter must notice and exit
