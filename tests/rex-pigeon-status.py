@@ -1636,6 +1636,67 @@ class BoardStarvedDetectorTests(unittest.TestCase):
         self.assertEqual(events, [])
         self.assertEqual(det_state["block_idle_since"], {"block:one": 5})
 
+    def test_git_output_that_is_not_utf8_does_not_abort_repo_mapping(self):
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if 'get-url' in sys.argv:\n"
+            "    sys.stdout.buffer.write(b'https://github.com/o/shale.git\\n')\n"
+            "else:\n"
+            "    sys.stdout.buffer.write(b'caf\\xe9-branch\\n')\n",
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o755)
+        work = self.root / "work"
+        work.mkdir()
+        with mock.patch.dict(os.environ, {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}):
+            origin, branch = MOD._git_info_for_cwd(str(work), {})
+        self.assertEqual(origin, "o/shale")
+        self.assertTrue(branch.startswith("caf") and branch.endswith("-branch"))
+
+    def _board_rex(self, block_ls_fails=(), both_rpcs_fail=()):
+        def run(_rex, *args):
+            if args[:1] == ("ls",):
+                return {"sessions": [{"session_id": "s1"}, {"session_id": "s2"}]}
+            if args[:2] == ("block", "ls"):
+                sid = args[args.index("-s") + 1]
+                if sid in block_ls_fails:
+                    return None
+                return {"blocks": [{"block_id": f"b-{sid}"}]}
+            if args[:1] == ("api",):
+                block = json.loads(args[-1])["block_id"]
+                if block in both_rpcs_fail:
+                    return None
+                return {"records": [{"state": "idle"}]} if args[-2].endswith("program_status") else {}
+            return None
+
+        return run
+
+    def test_failed_block_listing_keeps_idle_timers_of_that_session(self):
+        now = 1797538000
+        since = {"b-s1": now - 5000, "b-s2": now - 5000, "b-gone": now - 5000}
+        det_state = {"block_idle_since": dict(since)}
+        with mock.patch.object(MOD, "run_rex_json", self._board_rex(block_ls_fails=("s2",))):
+            MOD.inspect_board_sessions("rex", [], det_state, {}, now, 1800)
+        # b-s2 belongs to the session that could not be listed; b-gone cannot be told apart
+        # from it, so nothing is dropped until a complete listing.
+        self.assertEqual(det_state["block_idle_since"], since)
+        with mock.patch.object(MOD, "run_rex_json", self._board_rex()):
+            _, idle, over = MOD.inspect_board_sessions("rex", [], det_state, {}, now, 1800)
+        self.assertEqual((idle, over), (2, 2))
+        self.assertEqual(set(det_state["block_idle_since"]), {"b-s1", "b-s2"})
+
+    def test_block_with_both_rpcs_failing_is_not_counted_idle_or_reset(self):
+        now = 1797538000
+        det_state = {"block_idle_since": {"b-s1": now - 5000}}
+        with mock.patch.object(MOD, "run_rex_json", self._board_rex(both_rpcs_fail=("b-s1",))):
+            _, idle, over = MOD.inspect_board_sessions("rex", [], det_state, {}, now, 1800)
+        self.assertEqual((idle, over), (1, 0))  # only b-s2, which has no timer yet
+        self.assertEqual(det_state["block_idle_since"]["b-s1"], now - 5000)
+
     def test_project_board_does_not_restore_blocked_or_in_review_issues(self):
         repo = "o/shale"
 
@@ -2011,6 +2072,40 @@ elif "actions" in args:
             [],
         )
         self.assertEqual(det_state["plugins_health"]["failing_set"], [])
+
+    def test_config_check_json_of_unexpected_shape_does_not_abort_the_check(self):
+        init_lua = self.root / "init.lua"
+        init_lua.write_text('require("rex-markdown").setup{}\n', encoding="utf-8")
+        fake_rex = self.root / "fake-rex-odd"
+        fake_rex.write_text(
+            f"""#!{sys.executable}
+import pathlib, socket, sys, time
+args = sys.argv[1:]
+if "server" in args and "run" in args:
+    ep = args[args.index("--listen") + 1]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(pathlib.Path(ep.removeprefix("unix://"))))
+    s.listen(5)
+    while True:
+        time.sleep(0.2)
+elif "config" in args and "check" in args:
+    print(CHECK_OUTPUT)
+elif "actions" in args:
+    print("md_open")
+""".replace("CHECK_OUTPUT", "OUT"),
+            encoding="utf-8",
+        )
+        fake_rex.chmod(0o700)
+        lua_plugins = [{"name": "rex-markdown"}]
+        for out in ('"[]"', '"\\"text\\""', '"{\\"actions\\": 5, \\"diagnostics\\": 7}"'):
+            src = fake_rex.read_text(encoding="utf-8")
+            fake_rex.write_text(src.replace("OUT", out), encoding="utf-8")
+            with self.subTest(out=out):
+                failures = MOD._check_lua_plugins_isolated(
+                    str(fake_rex), init_lua, lua_plugins, self.root / "cache", 5
+                )
+                self.assertEqual(failures, [])
+            fake_rex.write_text(src, encoding="utf-8")
 
     def test_discovery_dofile_nested_parens_os_getenv(self):
         init_lua = self.root / "init.lua"

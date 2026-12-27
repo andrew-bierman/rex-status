@@ -1313,6 +1313,7 @@ def _git_info_for_cwd(cwd: str, git_cache: dict[str, tuple[str | None, str]]) ->
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=2,
             )
             if rem.returncode == 0:
@@ -1325,6 +1326,7 @@ def _git_info_for_cwd(cwd: str, git_cache: dict[str, tuple[str | None, str]]) ->
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=2,
             )
             if br.returncode == 0:
@@ -1406,6 +1408,8 @@ def inspect_board_sessions(
     idle_pane_count = 0
     idle_over_threshold_count = 0
     seen_blocks: set[str] = set()
+    # A session whose blocks could not be listed still owns idle timers we cannot attribute.
+    listing_complete = True
 
     for row in ls_doc["sessions"]:
         if not isinstance(row, dict):
@@ -1418,6 +1422,7 @@ def inspect_board_sessions(
         blocks_doc = run_rex_json(rex_bin, "block", "ls", "-s", sid, "--json")
         blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
         if not isinstance(blocks, list):
+            listing_complete = False
             continue
 
         sess_entry = session_state.get(sid) if isinstance(session_state, dict) else None
@@ -1459,6 +1464,10 @@ def inspect_board_sessions(
             records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
             if isinstance(records, list) and records:
                 ps_state, _, _, _, _ = fold_program_status(records)
+            if ps_doc is None and proc_doc is None:
+                # Both queries failed: the pane is neither known working nor known idle, so
+                # keep its idle timer as it was rather than guessing.
+                continue
             proc_harness, _, _, _ = extract_process_harness(proc_doc)
 
             is_working = ps_state == "working" or (proc_harness is not None and ps_state is None)
@@ -1478,8 +1487,9 @@ def inspect_board_sessions(
                 if (now - since) >= idle_threshold_s:
                     idle_over_threshold_count += 1
 
-    for stale_bid in [k for k in block_idle_since if k not in seen_blocks]:
-        del block_idle_since[stale_bid]
+    if listing_complete:
+        for stale_bid in [k for k in block_idle_since if k not in seen_blocks]:
+            del block_idle_since[stale_bid]
 
     return working_repos, idle_pane_count, idle_over_threshold_count
 
@@ -1856,11 +1866,15 @@ def _check_lua_plugins_isolated(
                 if check_proc.stdout.strip():
                     try:
                         check_doc = json.loads(check_proc.stdout)
-                        for act in check_doc.get("actions") or []:
+                        if not isinstance(check_doc, dict):
+                            # Valid JSON of another shape (list, string) is not a report.
+                            check_doc = {}
+                        acts = check_doc.get("actions")
+                        for act in acts if isinstance(acts, list) else []:
                             if isinstance(act, dict) and isinstance(act.get("name"), str):
                                 check_action_names.append(act["name"])
-                        diags = check_doc.get("diagnostics") or []
-                        for diag in diags:
+                        diags = check_doc.get("diagnostics")
+                        for diag in diags if isinstance(diags, list) else []:
                             if not isinstance(diag, dict):
                                 continue
                             msg = _sanitize_error_text(str(diag.get("message") or "config error"))
