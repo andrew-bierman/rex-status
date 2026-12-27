@@ -11,7 +11,9 @@ ROOT=$(cd "${1:-$(dirname "$0")/..}" && pwd)
 fail=0
 bad() { fail=1; echo "FAIL $1"; shift; for l in "$@"; do echo "     $l"; done; }
 
-leaks=$(grep -rnE '/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+' "$ROOT/tests/golden" "$ROOT/tests/fixtures" 2>/dev/null | grep -vE '/home/user([/ ]|$)')
+# -o judges each path on its own, so neither a placeholder on the same line nor a checkout under
+# /home/user hides a leak.
+leaks=$(cd "$ROOT" && grep -rnoE '/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+' tests/golden tests/fixtures 2>/dev/null | grep -v ':/home/user$')
 if [ -n "$leaks" ]; then
   bad "home path in committed test output" "$leaks" \
     "normalize it in tests/normalize.py (as <ROOT>) and regenerate: tests/golden.sh --update" \

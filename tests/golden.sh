@@ -31,7 +31,11 @@ for a in "$@"; do
       ;;
   esac
 done
+fail=0
 if [ ${#names[@]} -eq 0 ]; then
+  for f in "$ROOT"/tests/golden/*.txt; do
+    [ -f "$ROOT/tests/scenarios/$(basename "$f" .txt).sh" ] || { echo "FAIL $(basename "$f"): golden file without a scenario"; fail=1; }
+  done
   for f in "$ROOT"/tests/scenarios/*.sh; do names+=("$(basename "$f" .sh)"); done
 fi
 
@@ -176,7 +180,15 @@ run_scenario() {
     bad=1
   fi
 
-  [ "$bad" = 1 ] && { echo "FAIL $name: incomplete run; golden file not compared or updated"; return 1; }
+  if [ "$bad" = 1 ]; then
+    echo "FAIL $name: incomplete run; golden file not compared or updated"
+    echo "--- $name: reports so far"
+    REX_STATUS_ROOT="$ROOT" python3 -I "$ROOT/tests/normalize.py" "$EV" --name "$name"
+    echo "--- $name: screen, shell statuses and stderr"
+    cat "$dir/screen.txt" "$dir/rc.log" "$dir"/*.err 2>/dev/null
+    echo "---"
+    return 1
+  fi
   REX_STATUS_ROOT="$ROOT" python3 -I "$ROOT/tests/normalize.py" "$EV" \
     ${live_snapshots[@]+"${live_snapshots[@]}"} --snapshot "$dir/snapshot.json" --rc "$rc" --name "$name" --slow-state "$SCENARIO_SLOW_STATE" \
     >"$dir/actual.txt" || return 1
@@ -188,6 +200,5 @@ run_scenario() {
   if diff -u "$golden" "$dir/actual.txt" >"$dir/diff.txt"; then echo "PASS $name"; else echo "FAIL $name"; cat "$dir/diff.txt"; return 1; fi
 }
 
-fail=0
 for n in "${names[@]}"; do run_scenario "$n" || fail=1; done
 exit $fail

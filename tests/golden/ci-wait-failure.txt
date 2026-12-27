@@ -1,0 +1,33 @@
+# scenario: ci-wait-failure
+# columns: id, state, progress, kind, app, msg   ('-' = absent)
+## events (rex events -s SESSION --json, program_status_* only)
+(root)	done	-	-	terminal	Seeded terminal root
+ci/Build-Test-Linux	working	-	-	ci	Build & Test / Linux: Add feature
+ci/Build-Test-Linux	working	33	-	ci	Build & Test / Linux: Add feature (1/3 jobs completed)
+ci/Build-Test-Linux/101	done	-	-	ci	Lint: success
+ci/Build-Test-Linux/102	working	-	-	ci	Test: in_progress
+ci/Build-Test-Linux/103	idle	-	-	ci	Package: queued
+ci/Build-Test-Linux	working	66	-	ci	Build & Test / Linux: Add feature (2/3 jobs completed)
+ci/Build-Test-Linux/102	done	-	-	ci	Test: success
+ci/Build-Test-Linux/103	working	-	-	ci	Package: in_progress
+(removed)	ci/Build-Test-Linux/101	-	-	-	clear
+(removed)	ci/Build-Test-Linux/102	-	-	-	clear
+(removed)	ci/Build-Test-Linux/103	-	-	-	clear
+ci/Build-Test-Linux	error	-	-	ci	Build & Test / Linux: failure
+## live snapshot (before-job-update)
+(root)	done	-	-	terminal	Seeded terminal root
+ci/Build-Test-Linux	working	33	-	ci	Build & Test / Linux: Add feature (1/3 jobs completed)
+ci/Build-Test-Linux/101	done	-	-	ci	Lint: success
+ci/Build-Test-Linux/102	working	-	-	ci	Test: in_progress
+ci/Build-Test-Linux/103	idle	-	-	ci	Package: queued
+## live snapshot (after-job-update)
+(root)	done	-	-	terminal	Seeded terminal root
+ci/Build-Test-Linux	working	66	-	ci	Build & Test / Linux: Add feature (2/3 jobs completed)
+ci/Build-Test-Linux/101	done	-	-	ci	Lint: success
+ci/Build-Test-Linux/102	done	-	-	ci	Test: success
+ci/Build-Test-Linux/103	working	-	-	ci	Package: in_progress
+## snapshot (rex block call program_status, after the run)
+(root)	done	-	-	terminal	Seeded terminal root
+ci/Build-Test-Linux	error	-	-	ci	Build & Test / Linux: failure
+## exit status of the wrapped command
+rc=1

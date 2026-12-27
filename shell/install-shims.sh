@@ -41,6 +41,7 @@ command -p mkdir -p -- "$parent"
 parent=$(CDPATH= cd -P -- "$parent" && printf '%s.' "$PWD")
 parent=${parent%.}
 destination=${parent%/}/$leaf
+case $destination in *:*) die "'$destination' contains ':', which PATH cannot hold; choose another destination" ;; esac
 
 # Claim the destination before creating any files in it. Publish bin in one
 # rename after its payload and all links are ready.

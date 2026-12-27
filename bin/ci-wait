@@ -42,7 +42,7 @@ emit() {
   local state=$1 msg=$2
   shift 2
   # shellcheck disable=SC2086
-  "$BW" emit "$state" --app ci --id "$ID" --msg "$msg" "$@" ${REX_STATUS_EMIT_ARGS:-} 2>/dev/null || true
+  "$BW" emit "$state" --app ci --id "$ID" --msg="$msg" "$@" ${REX_STATUS_EMIT_ARGS:-} 2>/dev/null || true
 }
 
 # A record id segment is [A-Za-z0-9_.+-]{1,32}.

@@ -195,7 +195,7 @@ class JobReporter:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            self.emit("clear", self.child_id(job_id), timeout=min(remaining, 0.2), cleaning=True)
+            self.emit("clear", self.child_id(job_id), timeout=min(remaining, EMIT_TIMEOUT), cleaning=True)
 
 
 def main():
