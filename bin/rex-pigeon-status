@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import hmac
 import http.client
 import json
@@ -145,6 +146,35 @@ DEFAULT_BOARD_IDLE_THRESHOLD_S = 1800
 DEFAULT_BOARD_DEBOUNCE_S = 1800
 DEFAULT_BOARD_CACHE_TTL_S = 600
 DEFAULT_PROJECT_NUMBER = 5
+DEFAULT_TRIAGE_STALE_DAYS = 2
+DEFAULT_AWAY_MIN_SECONDS = 300
+TRIAGE_BUCKET_ORDER = {"needs_you": 0, "working": 1, "quiet": 2}
+DEFAULT_BRANCHES = frozenset({"main", "master", "develop"})
+WORKTREE_PATH_RE = re.compile(r"(?:^|/)([^/]+)\.worktrees/([^/]+)(?:/|$)")
+ASK_INTERROGATIVE_WORDS = frozenset(
+    {"when", "once", "which", "what", "whether", "how", "where", "who"}
+)
+ASK_LEAD_VERBS = ("tell me", "let me know", "reply", "say")
+RECAP_NEXT_PATTERNS = (
+    re.compile(r"\bNext[:,]\s*"),
+    re.compile(r";\s*next[:,]\s*", re.IGNORECASE),
+    re.compile(r"\bNext is\s+"),
+    re.compile(r"\bNext step is\s+"),
+    re.compile(r"\bNext step:\s+"),
+    re.compile(r"\b[Yy]our next step is\s+"),
+    re.compile(r"\b[Tt]he next step is yours:\s+"),
+    re.compile(r"\b[Tt]he next step is\s+"),
+)
+CHROME_LINE_RE = re.compile(
+    r"^(?:\s*$"
+    r"|\s*[─╌═━]{10,}\s*$"
+    r"|\s*[❯>$%]\s*$"
+    r"|\s*(?:esc to interrupt|bypass permissions|\?\s+for shortcuts|shift\+tab to cycle).*)$",
+    re.IGNORECASE,
+)
+RULE_CHAR = "─"
+DASHES_CHAR = "╌"
+POINTER_CHAR = "❯"
 
 DEFAULT_PLUGINS_CHECK_INTERVAL_S = 600
 DEFAULT_PLUGINS_REMINDER_INTERVAL_S = 1800
@@ -466,8 +496,8 @@ def sanitize_host(raw: object) -> str:
     return cleaned[:64]
 
 
-def run_rex(rex_bin: str, *args: str) -> str | None:
-    """Run a non-autostarting Rex CLI query; return stdout or None if unavailable."""
+def run_rex_result(rex_bin: str, *args: str) -> tuple[int, str, str]:
+    """Run a non-autostarting Rex CLI command and return (returncode, stdout, stderr)."""
     try:
         proc = subprocess.run(
             [rex_bin, "--autostart=false", *args],
@@ -477,11 +507,23 @@ def run_rex(rex_bin: str, *args: str) -> str | None:
             errors="replace",
             timeout=REX_TIMEOUT_S,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return -1, "", str(err)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def run_rex(rex_bin: str, *args: str) -> str | None:
+    """Run a non-autostarting Rex CLI query; return stdout or None if unavailable."""
+    rc, out, _ = run_rex_result(rex_bin, *args)
+    if rc != 0:
         return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
+    return out
+
+
+def _is_method_not_found(err_text: str) -> bool:
+    """True only when Rex explicitly reports an unknown RPC method (safe 1.0 fallback)."""
+    lower = (err_text or "").lower()
+    return "method_not_found" in lower or "method not found" in lower
 
 
 def run_rex_json(rex_bin: str, *args: str) -> dict | None:
@@ -1338,6 +1380,145 @@ def _git_info_for_cwd(cwd: str, git_cache: dict[str, tuple[str | None, str]]) ->
     return result
 
 
+def _read_git_head_branch(git_dir: Path, cwd: str) -> tuple[str | None, bool]:
+    """Read current branch from <git_dir>/HEAD. Returns (branch_or_None, head_known)."""
+    head_path = git_dir / "HEAD"
+    try:
+        head = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, False
+    if head == "ref: refs/heads/.invalid":
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+        try:
+            proc = subprocess.run(
+                ["git", "-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip(), True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None, True
+    prefix = "ref: refs/heads/"
+    if head.startswith(prefix):
+        branch = head[len(prefix) :].strip()
+        return (branch or None), True
+    return None, True
+
+
+def resolve_worktree_repo(
+    cwd: str, git_cache: dict[str, tuple[str | None, str]] | None = None
+) -> dict:
+    """Resolve a working directory or git worktree path back to canonical repo + branch.
+
+    Handles both '<repo>.worktrees/<branch>' path conventions and real git worktrees
+    ('.git' file -> 'gitdir:' -> 'commondir'), including bare-repo and nested worktrees.
+    """
+    cleaned_cwd = (cwd or "").strip()
+    if not cleaned_cwd:
+        return {"repo": None, "repo_slug": None, "branch": None, "is_worktree": False}
+
+    trimmed = cleaned_cwd.rstrip("/") or "/"
+    path_repo: str | None = None
+    path_branch: str | None = None
+    is_worktree = False
+
+    wt_match = WORKTREE_PATH_RE.search(trimmed)
+    if wt_match:
+        path_repo = wt_match.group(1)
+        path_branch = wt_match.group(2)
+        is_worktree = True
+
+    git_repo: str | None = None
+    git_branch: str | None = None
+    head_known = False
+    origin_slug: str | None = None
+
+    if os.path.isdir(cleaned_cwd):
+        cur = Path(cleaned_cwd)
+        top: Path | None = None
+        while True:
+            if (cur / ".git").exists():
+                top = cur
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+        if top is not None:
+            dot_git = top / ".git"
+            git_dir: Path | None = None
+            if dot_git.is_file():
+                try:
+                    raw_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    raw_line = []
+                if raw_line and raw_line[0].startswith("gitdir:"):
+                    target = raw_line[0][len("gitdir:") :].strip()
+                    if target:
+                        resolved_target = Path(target)
+                        if not resolved_target.is_absolute():
+                            resolved_target = Path(os.path.normpath(str(top / resolved_target)))
+                        git_dir = resolved_target
+            elif dot_git.is_dir():
+                git_dir = dot_git
+
+            if git_dir is not None:
+                git_branch, head_known = _read_git_head_branch(git_dir, cleaned_cwd)
+                common_file = git_dir / "commondir"
+                if common_file.is_file():
+                    is_worktree = True
+                    common_dir: Path | None = None
+                    try:
+                        raw_common = common_file.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).strip()
+                    except OSError:
+                        raw_common = ""
+                    if raw_common:
+                        candidate = Path(raw_common)
+                        if not candidate.is_absolute():
+                            candidate = Path(os.path.normpath(str(git_dir / candidate)))
+                        common_dir = candidate
+                    elif "/worktrees/" in str(git_dir):
+                        common_dir = Path(str(git_dir).split("/worktrees/", 1)[0])
+                    if common_dir is not None:
+                        base_name = common_dir.name
+                        if base_name.startswith("."):
+                            git_repo = common_dir.parent.name or None
+                        else:
+                            git_repo = (
+                                base_name[:-4] if base_name.endswith(".git") else base_name
+                            ) or None
+                elif head_known:
+                    git_repo = top.name or None
+
+        cache = git_cache if git_cache is not None else {}
+        origin_slug, cached_branch = _git_info_for_cwd(cleaned_cwd, cache)
+        if not head_known and cached_branch and cached_branch != "HEAD":
+            git_branch = cached_branch
+            head_known = True
+
+    repo_name = (
+        git_repo
+        or path_repo
+        or (origin_slug.split("/", 1)[1] if origin_slug else None)
+        or (os.path.basename(trimmed) or None)
+    )
+    branch = git_branch if head_known else path_branch
+    return {
+        "repo": repo_name,
+        "repo_slug": origin_slug,
+        "branch": branch or None,
+        "is_worktree": is_worktree,
+    }
+
+
 def map_block_to_repos(
     proc_doc: dict | None,
     session_label: str,
@@ -1345,7 +1526,7 @@ def map_block_to_repos(
     repos: list[str],
     git_cache: dict[str, tuple[str | None, str]],
 ) -> set[str]:
-    """Map a Rex block to portfolio repo(s) via cwd/git remote/branch or session/block labels."""
+    """Map a Rex block to portfolio repo(s) via cwd/git worktree/remote/branch or labels."""
     canonical_by_key = {r.lower(): r for r in repos}
     matched: set[str] = set()
 
@@ -1366,11 +1547,18 @@ def map_block_to_repos(
         if cwd in seen_cwds:
             continue
         seen_cwds.add(cwd)
-        origin_slug, branch = _git_info_for_cwd(cwd, git_cache)
+        wt = resolve_worktree_repo(cwd, git_cache)
+        origin_slug = wt["repo_slug"]
+        branch = wt["branch"] or ""
+        resolved_repo = wt["repo"] or ""
         if origin_slug and origin_slug.lower() in canonical_by_key:
             matched.add(canonical_by_key[origin_slug.lower()])
         for repo in repos:
-            if _text_matches_repo(cwd, repo) or (branch and _text_matches_repo(branch, repo)):
+            if (
+                _text_matches_repo(cwd, repo)
+                or (resolved_repo and _text_matches_repo(resolved_repo, repo))
+                or (branch and _text_matches_repo(branch, repo))
+            ):
                 matched.add(repo)
 
     for label in (session_label, block_label):
@@ -2235,12 +2423,1200 @@ def is_valid_source_url(url: str) -> bool:
         return False
 
 
+def _strip_inline_markdown(text: str) -> str:
+    """Drop inline code/bold markers for plain matching while preserving words."""
+    return text.replace("`", "").replace("**", "")
+
+
+def _clean_inline(text: object) -> str:
+    """Collapse control chars and whitespace to single spaces."""
+    if text is None:
+        return ""
+    return re.sub(r"\s+", " ", CONTROL_CHARS_RE.sub(" ", str(text))).strip()
+
+
+def _first_sentence(text: str) -> tuple[str, str]:
+    """Split after the first sentence without breaking on e.g., i.e., vs., or decimals."""
+    pos = 0
+    while pos < len(text):
+        m = re.search(r'[.!?]["\')]*\s+', text[pos:])
+        if not m:
+            return text.strip(), ""
+        end_punct = pos + m.start() + 1
+        end_gap = pos + m.end()
+        before = text[:end_punct]
+        if not re.search(r"(?:e\.g\.|i\.e\.|\bvs\.)$", before, re.IGNORECASE):
+            return _clean_inline(text[:end_gap]), _clean_inline(text[end_gap:])
+        pos = end_gap
+    return text.strip(), ""
+
+
+def is_user_next_step(step: str) -> bool:
+    """True when a recap next step belongs to the user rather than the agent."""
+    s = _strip_inline_markdown(step).strip().lower()
+    if not s:
+        return False
+    if re.match(r"^(?:i |i'|wait|nothing|none|the agent\b|claude )", s):
+        return False
+    if s.startswith("it ") and not s.startswith("it needs"):
+        return False
+    return True
+
+
+def _wants_user_word(s: str) -> bool:
+    """Match implicit asks ('tell me which...', 'say go and I'll...') while ignoring offers."""
+    if s.startswith("if ") or " if you tell me" in s or " will tell me" in s:
+        return False
+    for verb in ASK_LEAD_VERBS:
+        m = re.search(rf"\b{re.escape(verb)} (.*)", s)
+        if not m:
+            continue
+        rest = m.group(1)
+        word_m = re.match(r"([a-z]+)", rest)
+        if not word_m:
+            continue
+        word = word_m.group(1)
+        if word == "if":
+            continue
+        if "and i'll " in rest or (word in ASK_INTERROGATIVE_WORDS and verb not in ("reply", "say")):
+            return True
+    return False
+
+
+def _waits_for_user(s: str) -> bool:
+    """Match 'still waiting on you' / 'is waiting for your approval', not descriptive prose."""
+    m = re.search(r"^(.*?)waiting (on|for) your?\b", s)
+    if not m:
+        return False
+    before = m.group(1)
+    if before == "":
+        return True
+    prev_m = re.search(r"([a-z']+) $", before)
+    verb = prev_m.group(1) if prev_m else ""
+    return verb in ("still", "is", "are") or verb.endswith("'s")
+
+
+def sentence_asks_user(sentence: str) -> bool:
+    """Return True if a sentence explicitly or implicitly asks the user to respond/act."""
+    s = _strip_inline_markdown(sentence).lower().replace("’", "'").lstrip(" \t•-*+")
+    if not s:
+        return False
+    if re.search(r'\?["\')]*$', s):
+        return True
+    if _wants_user_word(s):
+        return True
+    if s.startswith("if you agree") or s.startswith("if you're happy with"):
+        return True
+    if _waits_for_user(s):
+        return True
+    if re.search(r"\bquestions?\b.*\bstill (?:open|stands?)\b", s):
+        return True
+    return False
+
+
+def split_recap_step(text: str) -> tuple[str, str | None]:
+    """Split a recap into (summary, next_step) or find an embedded asking sentence."""
+    cleaned = re.sub(r"\s*\(turn off recaps in /config\)\s*$", "", _clean_inline(text))
+    step: str | None = None
+    what = cleaned
+    m = None
+    for pat in RECAP_NEXT_PATTERNS:
+        m = pat.search(cleaned)
+        if m:
+            break
+    if not m:
+        m = re.search(r"\bNext (?=I )", cleaned)
+    if m:
+        what = _clean_inline(cleaned[: m.start()])
+        raw_step = cleaned[m.end() :].strip()
+        raw_step = re.sub(r"^to\s+", "", raw_step)
+        if raw_step:
+            step = raw_step[0].upper() + raw_step[1:]
+    else:
+        rest = cleaned
+        while rest:
+            sent, rest = _first_sentence(rest)
+            if sentence_asks_user(sent):
+                step = sent
+    return what, step
+
+
+def detect_ask_in_text(text: str) -> tuple[str, str] | None:
+    """Inspect recent message or terminal tail for a question, implicit ask, or '! command'.
+
+    Returns (reason, ask_text) where reason is 'question', 'ask', or 'bang_command', or None.
+    """
+    if not text or not text.strip():
+        return None
+
+    raw_lines = [line.rstrip() for line in text.splitlines()]
+    while raw_lines and CHROME_LINE_RE.match(raw_lines[-1]):
+        raw_lines.pop()
+    if not raw_lines:
+        return None
+
+    blocks: list[str | dict] = []
+    in_code: list[str] | None = None
+    for line in raw_lines:
+        if re.match(r"^\s*```", line):
+            if in_code is None:
+                in_code = []
+                blocks.append({"code": in_code})
+            else:
+                in_code = None
+            continue
+        if in_code is not None:
+            in_code.append(CONTROL_CHARS_RE.sub("", line.replace("\t", "  ")))
+            continue
+        if re.match(r"^\s*---+\s*$", line):
+            continue
+        stripped = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line).replace("~~", "")
+        stripped = re.sub(r"^\s*>\s*", "", stripped)
+        heading_m = re.match(r"^\s*#+\s+(.*)", stripped)
+        if heading_m:
+            stripped = f"**{_strip_inline_markdown(heading_m.group(1)).strip()}**"
+        stripped = _clean_inline(re.sub(r"^\s*[-*+]\s+", "• ", stripped))
+        if stripped or (blocks and blocks[-1] != ""):
+            blocks.append(stripped)
+    while blocks and blocks[-1] == "":
+        blocks.pop()
+    if not blocks:
+        return None
+
+    start_idx = max(0, len(blocks) - 4)
+    question: str | None = None
+    question_at = -1
+    marked = False
+    for idx in range(start_idx, len(blocks)):
+        item = blocks[idx]
+        if not isinstance(item, str) or not item:
+            continue
+        # Standalone '! command' lines are handled below rather than as prose sentences.
+        if re.match(r"^(?:•\s*)?!\s+\S", item):
+            continue
+        rest = item
+        while rest:
+            sent, rest = _first_sentence(rest)
+            plain_sent = _strip_inline_markdown(sent)
+            is_qmark = bool(re.search(r'\?["\')]*$', plain_sent))
+            if is_qmark or (not marked and sentence_asks_user(sent)):
+                question = sent
+                question_at = idx
+                marked = is_qmark
+
+    if question is not None:
+        plain_q = _strip_inline_markdown(question)
+        is_lead = (not marked) and bool(re.search(r"(?::|\byou)$", plain_q, re.IGNORECASE))
+        if is_lead and question_at + 1 < len(blocks):
+            nxt_idx = question_at + 2 if blocks[question_at + 1] == "" and question_at + 2 < len(blocks) else question_at + 1
+            nxt = blocks[nxt_idx]
+            if isinstance(nxt, str) and nxt:
+                question = f"{question} {re.sub(r'^•\s*', '', nxt)}"
+        question = _clean_inline(re.sub(r"^(?:•\s*|\d+\.\s+)", "", question))
+        if question.count("**") % 2 == 1:
+            question = question.replace("**", "")
+        return ("question" if marked else "ask"), question
+
+    # Check recap 'Next: ...' step on trailing text.
+    for idx in range(len(blocks) - 1, start_idx - 1, -1):
+        item = blocks[idx]
+        if isinstance(item, str) and item:
+            _, step = split_recap_step(item)
+            if step and is_user_next_step(step):
+                return "ask", step
+
+    # Check fenced or standalone '! command' asks near the tail.
+    for idx in range(start_idx, len(blocks)):
+        item = blocks[idx]
+        if isinstance(item, dict) and item.get("code"):
+            first_code = item["code"][0] if item["code"] else ""
+            cmd_m = re.match(r"^\s*(!\s+\S.*)$", first_code)
+            if cmd_m:
+                return "bang_command", f"Run `{_clean_inline(cmd_m.group(1))}`"
+        elif isinstance(item, str):
+            cmd_m = re.match(r"^(?:•\s*)?(!\s+\S.*)$", item)
+            if cmd_m:
+                return "bang_command", f"Run `{_clean_inline(cmd_m.group(1))}`"
+
+    return None
+
+
+def _only_char(line: str, ch: str) -> bool:
+    return bool(line) and all(c == ch for c in line)
+
+
+def _prompt_line_is_cut(line: str) -> bool:
+    return bool(
+        re.search(r"\d+ more line", line)
+        or "… " in line
+        or "to expand" in line
+        or line.endswith("…")
+    )
+
+
+def _prompt_footer_fits(line: str, kind: str) -> bool:
+    lower = line.lower()
+    if "esc to cancel" not in lower:
+        return False
+    if kind == "permission":
+        return "to amend" in lower or "enter to confirm" in lower
+    if kind == "question":
+        return (
+            "enter to select" in lower
+            and "to switch" not in lower
+            and "to toggle" not in lower
+        )
+    return False
+
+
+def _parse_prompt_option(line: str) -> tuple[int, int, str, bool] | None:
+    m = re.match(r"^( *)(\d+)\. +(.+)$", line)
+    if m:
+        return len(m.group(1)), int(m.group(2)), m.group(3), False
+    m = re.match(rf"^( *){POINTER_CHAR} (\d+)\. +(.+)$", line)
+    if m:
+        return len(m.group(1)) + 2, int(m.group(2)), m.group(3), True
+    return None
+
+
+def compute_prompt_hash(kind: str, updated_at: str | None, prompt_text: str) -> str:
+    """Compute a stable SHA-256 digest binding prompt kind, report timestamp, and exact text."""
+    payload = f"{kind}\n{updated_at or ''}\n{prompt_text}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_tail_hash(tail_text: str) -> str:
+    """Compute a SHA-256 digest of normalized trailing terminal lines for TOCTOU reply guards."""
+    lines = [line.rstrip() for line in (tail_text or "").splitlines()]
+    while lines and not lines[-1]:
+        lines.pop()
+    normalized = "\n".join(lines[-MAX_CAPTURE_TAIL_LINES:])
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def parse_choice_prompt(screen_text: str, kind: str) -> dict | None:
+    """Strictly parse Claude Code's numbered permission/question prompt from screen text.
+
+    Returns None whenever any part of the layout is truncated, ambiguous, or unexpected so
+    that automated choice dispatch can never approve the wrong action.
+    """
+    if kind not in ("permission", "question"):
+        return None
+    lines = [line.rstrip() for line in str(screen_text or "").splitlines()]
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines or not _prompt_footer_fits(lines[-1], kind):
+        return None
+
+    last = len(lines) - 1
+    first: int | None = None
+    for idx in range(last, -1, -1):
+        if len(lines[idx]) >= 20 and _only_char(lines[idx], RULE_CHAR):
+            first = idx
+            break
+    if first is None:
+        return None
+
+    for idx in range(first, last + 1):
+        if CONTROL_CHARS_RE.search(lines[idx]) or _prompt_line_is_cut(lines[idx]):
+            return None
+
+    options: list[dict] = []
+    column: int | None = None
+    pointed = 0
+    below: list[str] = []
+    at = last - 1
+    while at > first:
+        line = lines[at]
+        parsed_opt = _parse_prompt_option(line)
+        if parsed_opt is not None and (column is None or parsed_opt[0] == column):
+            col, n, label, is_on = parsed_opt
+            column = col
+            if (options and n != options[0]["n"] - 1) or n > 9 or n < 1:
+                return None
+            for more_line in below:
+                lead_spaces = len(more_line) - len(more_line.lstrip(" "))
+                if lead_spaces < column + 3:
+                    return None
+            if re.match(r"^\[.?.?.?\]", label):
+                return None
+            words = label.lower()
+            own = kind == "question" and bool(
+                re.match(r"^(?:type something|other|chat about)", words)
+            )
+            options.insert(
+                0,
+                {
+                    "n": n,
+                    "label": label,
+                    "more": [m.lstrip(" ") for m in below],
+                    "own": own,
+                    "selected": is_on,
+                },
+            )
+            below = []
+            if is_on:
+                pointed += 1
+            if n == 1:
+                break
+        elif line != "":
+            below.insert(0, line)
+        at -= 1
+
+    if len(options) < 2 or options[0]["n"] != 1 or pointed != 1:
+        return None
+
+    at -= 1
+    while at > first and lines[at] == "":
+        at -= 1
+    q_lines: list[str] = []
+    while at > first and lines[at] != "" and not _only_char(lines[at], DASHES_CHAR):
+        q_lines.insert(0, lines[at].lstrip(" "))
+        at -= 1
+    asked = " ".join(q_lines)
+    if not asked or (kind == "permission" and not asked.endswith("?")):
+        return None
+
+    what: list[str] = []
+    said = 0
+    for idx in range(first + 1, at + 1):
+        line = lines[idx]
+        if _only_char(line, DASHES_CHAR):
+            line = ""
+        if line != "":
+            said += 1
+        if line != "" or (what and what[-1] != ""):
+            what.append(line[1:] if line.startswith(" ") else line)
+    while what and what[-1] == "":
+        what.pop()
+
+    if said < (2 if kind == "permission" else 1):
+        return None
+    if kind == "question" and ("Submit" in what[0] or "←" in what[0]):
+        return None
+    what[0] = re.sub(r"\s{3,}ctrl\+.*$", "", what[0])
+
+    prompt_text = "\n".join(lines[first : last + 1])
+    return {
+        "kind": kind,
+        "text": prompt_text,
+        "what": what,
+        "question": asked,
+        "options": options,
+    }
+
+
+def _read_screen_text(rex_bin: str, session_id: str, block_id: str) -> str:
+    """Read current terminal text (without unwrap) for prompt parsing and TOCTOU verification."""
+    fmt_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.format",
+        json.dumps({"block_id": block_id, "args": {"trim": True}}),
+    )
+    if isinstance(fmt_doc, dict) and isinstance(fmt_doc.get("content"), str) and "id" not in fmt_doc:
+        return fmt_doc["content"]
+    out = run_rex(rex_bin, "block", "capture", "-s", session_id, "-b", block_id, "--trim")
+    return out or ""
+
+
+def _extract_root_and_background(records: list[dict]) -> tuple[dict | None, list[str]]:
+    """Separate the root OSC 7501 record from active child background tasks."""
+    root: dict | None = None
+    background: list[str] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        rec_id = rec.get("id")
+        if isinstance(rec_id, str) and rec_id:
+            if rec.get("state") == "working":
+                background.append(_clean_inline(rec.get("title") or rec.get("msg") or rec_id))
+        else:
+            root = rec
+    return root, background
+
+
+def _extract_cwd_and_pid(proc_doc: dict | None, root_record: dict | None) -> tuple[str | None, int | None]:
+    """Extract the most relevant working directory and PID for an agent pane."""
+    root_pid: int | None = None
+    if isinstance(root_record, dict):
+        owner = root_record.get("owner")
+        if isinstance(owner, dict) and isinstance(owner.get("pid"), int) and not isinstance(owner.get("pid"), bool):
+            root_pid = owner["pid"]
+
+    cwd: str | None = None
+    proc_pid: int | None = None
+    if isinstance(proc_doc, dict):
+        nodes: list[dict] = []
+        for key in ("foreground", "child"):
+            node = proc_doc.get(key)
+            if isinstance(node, dict):
+                nodes.append(node)
+        ancestors = proc_doc.get("ancestors")
+        if isinstance(ancestors, list):
+            nodes.extend(a for a in ancestors if isinstance(a, dict))
+
+        if root_pid is not None:
+            for node in nodes:
+                if node.get("pid") == root_pid and isinstance(node.get("cwd"), str) and node["cwd"]:
+                    cwd = node["cwd"]
+                    break
+        if cwd is None:
+            for node in nodes:
+                if isinstance(node.get("cwd"), str) and node["cwd"]:
+                    cwd = node["cwd"]
+                    break
+        fg = proc_doc.get("foreground")
+        if isinstance(fg, dict) and isinstance(fg.get("pid"), int) and not isinstance(fg.get("pid"), bool):
+            proc_pid = fg["pid"]
+    return cwd, (root_pid if root_pid is not None else proc_pid)
+
+
+def classify_triage_pane(
+    *,
+    state: str,
+    osc_state: str | None,
+    osc_kind: str | None,
+    ask: tuple[str, str] | None,
+    choice: dict | None,
+    background_tasks: list[str],
+    updated_epoch: int,
+    now: float,
+    stale_seconds: int,
+    is_other: bool = False,
+) -> tuple[str, str]:
+    """Classify a pane into ('needs_you'|'working'|'quiet', reason).
+
+    Precedence follows asilachev/rex-wip:
+      - non-agent tabs -> quiet
+      - active working state -> working (suppresses stale questions in scrollback)
+      - limit_hit / blocked / error -> needs_you
+      - stale (> stale_seconds without news) -> working if background tasks else quiet
+      - parsed choice or detected question/ask/! command -> needs_you
+      - active background tasks -> working
+      - otherwise -> quiet
+    """
+    if is_other:
+        return "quiet", "other"
+    if osc_state == "working":
+        return "working", "working"
+    if background_tasks and state == "working":
+        return "working", "background"
+    if state == "working":
+        return "working", "working"
+    if state == "limit_hit":
+        return "needs_you", "limit_hit"
+    if osc_state in ("blocked", "error"):
+        reason = osc_kind if isinstance(osc_kind, str) and osc_kind else osc_state
+        return "needs_you", reason
+    is_stale = updated_epoch > 0 and _elapsed(now, updated_epoch) > stale_seconds
+    if is_stale:
+        if background_tasks:
+            return "working", "background"
+        return "quiet", "stale"
+    if choice is not None:
+        return "needs_you", choice.get("kind") or "permission"
+    if ask is not None:
+        return "needs_you", ask[0]
+    if background_tasks:
+        return "working", "background"
+    return "quiet", state or "idle"
+
+
+def format_age_short(seconds: float) -> str:
+    """Format elapsed seconds compactly ('now', '12m', '3h', '2d')."""
+    if seconds < 60:
+        return "now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h"
+    return f"{int(seconds // 86400)}d"
+
+
+def load_triage_state(state_dir: Path) -> dict:
+    """Load persisted content-free triage view state from triage-state.json."""
+    path = state_dir / "triage-state.json"
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return loaded
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def save_triage_state(state_dir: Path, panes: list[dict], now: float) -> None:
+    """Persist content-free triage snapshot (no screen/label text) for away-note deltas."""
+    saved_panes: dict[str, dict] = {}
+    for pane in panes:
+        key = f"{pane['session_id']}|{pane['block_id']}"
+        saved_panes[key] = {
+            "session_id": pane["session_id"],
+            "block_id": pane["block_id"],
+            "bucket": pane["bucket"],
+            "state": pane["state"],
+            "reason": pane["reason"],
+            "harness": pane["harness"],
+            "updated_epoch": int(pane.get("updated_epoch") or 0),
+        }
+    save_state(
+        state_dir / "triage-state.json",
+        {"last_viewed_at": int(now), "panes": saved_panes},
+    )
+
+
+def compute_away_delta(
+    prev_state: dict,
+    cur_panes: list[dict],
+    now: float,
+    *,
+    away_min_seconds: int = DEFAULT_AWAY_MIN_SECONDS,
+) -> tuple[dict | None, dict | None]:
+    """Compare current panes against previous triage state to build delta & away_note."""
+    prev_ts = prev_state.get("last_viewed_at")
+    elapsed = _elapsed(now, prev_ts)
+    if math.isinf(elapsed):
+        return None, None
+
+    prev_panes = prev_state.get("panes")
+    if not isinstance(prev_panes, dict):
+        prev_panes = {}
+
+    finished: list[dict] = []
+    needs_you: list[dict] = []
+    cur_keys: set[str] = set()
+
+    for pane in cur_panes:
+        key = f"{pane['session_id']}|{pane['block_id']}"
+        cur_keys.add(key)
+        prev = prev_panes.get(key) if isinstance(prev_panes.get(key), dict) else None
+        prev_bucket = prev.get("bucket") if prev else None
+        prev_reason = prev.get("reason") if prev else None
+        prev_updated = int(prev.get("updated_epoch") or 0) if prev else 0
+        cur_updated = int(pane.get("updated_epoch") or 0)
+        is_agent = pane.get("harness") != "unknown"
+
+        summary = {
+            "session_id": pane["session_id"],
+            "block_id": pane["block_id"],
+            "harness": pane["harness"],
+            "repo": pane.get("repo"),
+            "branch": pane.get("branch"),
+            "reason": pane["reason"],
+        }
+
+        if pane["bucket"] == "needs_you":
+            entered = prev_bucket != "needs_you"
+            refreshed = cur_updated > int(prev_ts) and cur_updated > prev_updated
+            reason_changed = prev is not None and prev_reason != pane["reason"]
+            if entered or refreshed or reason_changed:
+                needs_you.append(summary)
+        elif pane["bucket"] == "quiet" and is_agent:
+            transitioned_from_work = prev_bucket == "working"
+            finished_while_away = (
+                cur_updated > int(prev_ts)
+                and (prev_bucket != "quiet" or cur_updated > prev_updated)
+            )
+            if transitioned_from_work or finished_while_away:
+                finished.append(summary)
+
+    # Also catch working agent panes that exited cleanly between views.
+    for key, prev in sorted(prev_panes.items()):
+        if key in cur_keys or not isinstance(prev, dict):
+            continue
+        if prev.get("bucket") == "working" and prev.get("harness") != "unknown":
+            sid, _, bid = key.partition("|")
+            finished.append(
+                {
+                    "session_id": prev.get("session_id") or sid,
+                    "block_id": prev.get("block_id") or bid,
+                    "harness": prev.get("harness", "unknown"),
+                    "repo": None,
+                    "branch": None,
+                    "reason": "exited",
+                }
+            )
+
+    delta = {
+        "since": utc_iso(prev_ts),
+        "elapsed_s": int(elapsed),
+        "finished_count": len(finished),
+        "needs_you_count": len(needs_you),
+        "finished": finished,
+        "needs_you": needs_you,
+    }
+
+    away_note: dict | None = None
+    if elapsed >= away_min_seconds and (finished or needs_you):
+        parts: list[str] = []
+        if finished:
+            parts.append(f"{len(finished)} finished")
+        if needs_you:
+            verb = "needs you" if len(needs_you) == 1 else "need you"
+            parts.append(f"{len(needs_you)} {verb}")
+        away_for = format_age_short(elapsed)
+        away_note = {
+            "text": ", ".join(parts),
+            "away_for": away_for,
+            "elapsed_s": int(elapsed),
+            "finished_count": len(finished),
+            "needs_you_count": len(needs_you),
+        }
+
+    return delta, away_note
+
+
+def _summarize_persisted_health(state_dir: Path) -> dict:
+    """Read already-persisted detector health signals without running slow external probes."""
+    det = load_detector_state(state_dir)
+    board = det.get("board_starved") if isinstance(det.get("board_starved"), dict) else {}
+    plugins = det.get("plugins_health") if isinstance(det.get("plugins_health"), dict) else {}
+    failing_raw = plugins.get("failing_set")
+    failing_plugins = [
+        item[0]
+        for item in (failing_raw if isinstance(failing_raw, list) else [])
+        if isinstance(item, list) and item and isinstance(item[0], str)
+    ]
+    return {
+        "board_starved": bool(board.get("is_starved", False)),
+        "starved_repos": list(board.get("last_repos") or []) if board.get("is_starved") else [],
+        "plugins_unhealthy": bool(failing_plugins),
+        "failing_plugins": failing_plugins,
+    }
+
+
+def collect_triage_snapshot(
+    rex_bin: str,
+    state_dir: Path,
+    now: float,
+    *,
+    watch_sessions: list[str] | None = None,
+    include_all_sessions: bool = False,
+    allow_capture: bool = True,
+    stale_days: int = DEFAULT_TRIAGE_STALE_DAYS,
+    away_min_seconds: int = DEFAULT_AWAY_MIN_SECONDS,
+    update_state: bool = True,
+) -> dict | None:
+    """Build an attention-sorted 3-bucket triage snapshot with worktree + away-note enrichment."""
+    ls_doc = run_rex_json(rex_bin, "ls", "--json")
+    if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
+        return None
+
+    watch = watch_sessions or []
+    stale_seconds = max(0, stale_days) * 86400
+    sessions_list = ls_doc["sessions"]
+    if not sessions_list or os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
+        quotas: dict[str, tuple[float, int]] = {}
+    else:
+        quotas = collect_quotas(now)
+
+    git_cache: dict[str, tuple[str | None, str]] = {}
+    panes: list[dict] = []
+
+    for row in sessions_list:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("session_id")
+        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+            continue
+        if not session_matches_watch(sid, watch):
+            continue
+        session_label = _clean_inline(row.get("label"))
+
+        blocks_doc = run_rex_json(rex_bin, "block", "ls", "-s", sid, "--json")
+        blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
+        if not isinstance(blocks, list):
+            continue
+
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            bid = blk.get("block_id")
+            if not isinstance(bid, str) or not bid:
+                continue
+            if blk.get("creator_name", "com.superlogical.terminal") != "com.superlogical.terminal":
+                continue
+            block_label = _clean_inline(blk.get("label"))
+
+            ps_doc = run_rex_json(
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                sid,
+                "com.superlogical.terminal.program_status",
+                json.dumps({"block_id": bid, "args": {}}),
+            )
+            proc_doc = run_rex_json(
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                sid,
+                "com.superlogical.terminal.process",
+                json.dumps({"block_id": bid, "args": {}}),
+            )
+            if ps_doc is None and proc_doc is None:
+                continue
+
+            records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+            rec_list = records if isinstance(records, list) else []
+            root_rec, background_tasks = _extract_root_and_background(rec_list)
+
+            ps_state: str | None = None
+            ps_harness: str | None = None
+            ps_limit = False
+            ps_all_done = False
+            ps_reset_in_s: int | None = None
+            if rec_list:
+                ps_state, ps_harness, ps_limit, ps_all_done, ps_reset_in_s = fold_program_status(
+                    rec_list
+                )
+
+            proc_harness, is_bare_shell, has_last_exit, fg_is_harness = extract_process_harness(
+                proc_doc
+            )
+            harness = ps_harness or proc_harness
+            if harness is None:
+                if not include_all_sessions:
+                    continue
+                harness = "unknown"
+
+            osc_state = root_rec.get("state") if isinstance(root_rec, dict) else None
+            osc_kind = root_rec.get("kind") if isinstance(root_rec, dict) else None
+            osc_updated_raw = root_rec.get("updated_at") if isinstance(root_rec, dict) else None
+            updated_epoch = parse_iso_epoch(osc_updated_raw) or 0
+            osc_msg = _clean_inline(
+                (root_rec.get("msg") or root_rec.get("title") or "")
+                if isinstance(root_rec, dict)
+                else ""
+            )
+
+            # Base Pigeon-compatible state.
+            if proc_harness is not None:
+                base_state = ps_state or "working"
+            elif is_bare_shell:
+                if ps_all_done or has_last_exit:
+                    if not include_all_sessions:
+                        continue
+                    base_state = "exited"
+                elif include_all_sessions:
+                    base_state = "idle"
+                else:
+                    continue
+            elif has_last_exit and ps_state != "working":
+                if not include_all_sessions:
+                    continue
+                base_state = "exited"
+            elif ps_state is not None:
+                base_state = ps_state
+            elif include_all_sessions:
+                base_state = "idle"
+            else:
+                continue
+
+            reset_at: str | None = None
+            state = base_state
+            if base_state != "exited":
+                quota_exhausted, quota_reset_at = quota_limit_for_harness(harness, quotas, now)
+                if quota_exhausted:
+                    state, reset_at = "limit_hit", quota_reset_at
+                elif ps_limit and ps_state != "working":
+                    state = "limit_hit"
+                    reset_at = resolve_banner_reset_at(ps_reset_in_s, quota_reset_at, None, now)
+
+            choice: dict | None = None
+            ask: tuple[str, str] | None = None
+            tail_hash: str | None = None
+
+            if allow_capture and state != "working" and state != "exited":
+                if osc_state == "blocked" and harness == "claude-code" and osc_kind in ("permission", "question"):
+                    screen = _read_screen_text(rex_bin, sid, bid)
+                    parsed = parse_choice_prompt(screen, osc_kind)
+                    if parsed is not None:
+                        choice = {
+                            "kind": parsed["kind"],
+                            "what": parsed["what"],
+                            "question": parsed["question"],
+                            "options": parsed["options"],
+                            "updated_at": osc_updated_raw,
+                            "prompt_hash": compute_prompt_hash(
+                                parsed["kind"],
+                                str(osc_updated_raw) if osc_updated_raw is not None else None,
+                                parsed["text"],
+                            ),
+                        }
+                tail = capture_tail_in_memory(rex_bin, sid, bid)
+                if tail:
+                    tail_hash = compute_tail_hash(tail)
+                    if state != "limit_hit" and (ps_state is not None or fg_is_harness) and LIMIT_RE.search(tail):
+                        state = "limit_hit"
+                        reset_at = resolve_banner_reset_at(
+                            parse_reset_in_seconds(tail), None, None, now
+                        )
+                    elif state != "limit_hit" and osc_state not in ("blocked", "error"):
+                        ask = detect_ask_in_text(osc_msg) if osc_msg else None
+                        if ask is None:
+                            ask = detect_ask_in_text(tail)
+            elif state != "working" and state != "limit_hit" and osc_state not in ("blocked", "error") and osc_msg:
+                ask = detect_ask_in_text(osc_msg)
+
+            cwd, pid = _extract_cwd_and_pid(proc_doc, root_rec)
+            wt = resolve_worktree_repo(cwd or "", git_cache)
+            is_other = harness == "unknown"
+
+            bucket, reason = classify_triage_pane(
+                state=state,
+                osc_state=osc_state if isinstance(osc_state, str) else None,
+                osc_kind=osc_kind if isinstance(osc_kind, str) else None,
+                ask=ask,
+                choice=choice,
+                background_tasks=background_tasks,
+                updated_epoch=updated_epoch,
+                now=now,
+                stale_seconds=stale_seconds,
+                is_other=is_other,
+            )
+
+            can_choose = bool(choice is not None and osc_state == "blocked")
+            can_reply = bool(
+                not is_other
+                and state != "exited"
+                and osc_state != "blocked"
+                and harness not in ("opencode",)
+            )
+
+            pane_item: dict = {
+                "session_id": sid,
+                "session_label": session_label,
+                "block_id": bid,
+                "block_label": block_label,
+                "harness": harness,
+                "pid": pid,
+                "bucket": bucket,
+                "state": state,
+                "osc_state": osc_state,
+                "reason": reason,
+                "ask": (choice["question"] if choice else (ask[1] if ask else (osc_msg if bucket == "needs_you" and osc_msg else None))),
+                "choice": choice,
+                "background_tasks": background_tasks,
+                "repo": wt["repo"],
+                "repo_slug": wt["repo_slug"],
+                "branch": wt["branch"],
+                "is_worktree": wt["is_worktree"],
+                "updated_at": osc_updated_raw if isinstance(osc_updated_raw, str) else None,
+                "updated_epoch": updated_epoch,
+                "reset_at": reset_at,
+                "tail_hash": tail_hash,
+                "can_reply": can_reply,
+                "can_choose": can_choose,
+            }
+            panes.append(pane_item)
+
+    panes.sort(
+        key=lambda p: (
+            TRIAGE_BUCKET_ORDER.get(p["bucket"], 9),
+            1 if p["harness"] == "unknown" else 0,
+            -int(p.get("updated_epoch") or 0),
+            p["session_id"],
+            p["block_id"],
+        )
+    )
+
+    counts = {
+        "needs_you": sum(1 for p in panes if p["bucket"] == "needs_you"),
+        "working": sum(1 for p in panes if p["bucket"] == "working"),
+        "quiet": sum(1 for p in panes if p["bucket"] == "quiet"),
+        "total": len(panes),
+    }
+
+    prev_triage = load_triage_state(state_dir)
+    delta, away_note = compute_away_delta(
+        prev_triage, panes, now, away_min_seconds=away_min_seconds
+    )
+    if update_state:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save_triage_state(state_dir, panes, now)
+
+    return {
+        "observed_at": utc_iso(now),
+        "counts": counts,
+        "away_note": away_note,
+        "delta": delta,
+        "health": _summarize_persisted_health(state_dir),
+        "panes": panes,
+    }
+
+
+def _format_repo_tag(pane: dict) -> str:
+    repo = pane.get("repo") or ""
+    branch = pane.get("branch") or ""
+    if repo and branch and branch not in DEFAULT_BRANCHES:
+        return f"{repo}@{branch}"
+    return repo or branch or "-"
+
+
+def format_triage_text(snapshot: dict) -> str:
+    """Render an attention-sorted 3-bucket triage snapshot as compact human-readable text."""
+    counts = snapshot["counts"]
+    lines = [
+        f"rex-status triage: {counts['needs_you']} needs you | {counts['working']} working | {counts['quiet']} quiet"
+    ]
+    away = snapshot.get("away_note")
+    if isinstance(away, dict) and away.get("text"):
+        lines.append(f"While away ({away['away_for']}): {away['text']}")
+
+    health = snapshot.get("health") or {}
+    if health.get("board_starved"):
+        repos = ", ".join(health.get("starved_repos") or [])
+        lines.append(f"Health: board starved ({repos})")
+    if health.get("plugins_unhealthy"):
+        plugins = ", ".join(health.get("failing_plugins") or [])
+        lines.append(f"Health: plugins unhealthy ({plugins})")
+
+    headings = (
+        ("needs_you", "NEEDS YOU"),
+        ("working", "WORKING"),
+        ("quiet", "QUIET"),
+    )
+    panes = snapshot.get("panes") or []
+    for bucket, title in headings:
+        group = [p for p in panes if p.get("bucket") == bucket]
+        if not group:
+            continue
+        lines.append("")
+        lines.append(f"{title} ({len(group)})")
+        for p in group:
+            tag = _format_repo_tag(p)
+            label = p.get("session_label") or p["session_id"]
+            detail = p.get("ask") or p.get("reason") or p.get("state") or ""
+            if p.get("reset_at"):
+                detail = f"limit_hit (resets {p['reset_at']})"
+            elif p.get("choice"):
+                opts = ", ".join(f"{o['n']}:{o['label']}" for o in p["choice"]["options"])
+                detail = f"{p['choice']['question']} [{opts}]"
+            elif p.get("background_tasks") and bucket == "working":
+                detail = f"background: {', '.join(p['background_tasks'])}"
+            lines.append(f"  - [{p['harness']}] {label} ({tag}) [{p['reason']}] {detail}".rstrip())
+    return "\n".join(lines) + "\n"
+
+
+def dispatch_choice(
+    rex_bin: str,
+    session_id: str,
+    block_id: str,
+    choice_n: int,
+    expected_prompt_hash: str,
+    *,
+    expected_pid: int | None = None,
+    expected_updated_at: str | None = None,
+    expected_kind: str | None = None,
+    expected_prompt_text: str | None = None,
+    only_claude_code: bool = True,
+) -> dict:
+    """Re-read target pane right before sending a numbered choice; abort if anything changed."""
+    if choice_n < 1 or choice_n > 9:
+        return {"ok": False, "result": "changed", "reason": "choice out of range 1..9"}
+
+    ps_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.program_status",
+        json.dumps({"block_id": block_id, "args": {}}),
+    )
+    records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+    root, _ = _extract_root_and_background(records if isinstance(records, list) else [])
+    if root is None:
+        return {"ok": False, "result": "gone", "reason": "no root program_status record"}
+
+    owner = root.get("owner") if isinstance(root.get("owner"), dict) else {}
+    live_pid = owner.get("pid") if isinstance(owner.get("pid"), int) else None
+    if expected_pid is not None and live_pid != expected_pid:
+        return {"ok": False, "result": "gone", "reason": "owner pid changed"}
+
+    harness = normalize_harness(root.get("effective_app")) or normalize_harness(root.get("app"))
+    if only_claude_code and harness != "claude-code":
+        return {"ok": False, "result": "changed", "reason": f"unsupported choice harness: {harness or 'unknown'}"}
+
+    if root.get("state") != "blocked":
+        return {"ok": False, "result": "changed", "reason": f"state is now {root.get('state')}"}
+
+    live_kind = root.get("kind")
+    if live_kind not in ("permission", "question"):
+        return {"ok": False, "result": "changed", "reason": f"unsupported prompt kind: {live_kind}"}
+    if expected_kind is not None and live_kind != expected_kind:
+        return {"ok": False, "result": "changed", "reason": f"prompt kind changed to {live_kind}"}
+
+    live_updated_at = root.get("updated_at")
+    if expected_updated_at is not None and live_updated_at != expected_updated_at:
+        return {"ok": False, "result": "changed", "reason": "prompt updated_at changed"}
+
+    screen = _read_screen_text(rex_bin, session_id, block_id)
+    live_choice = parse_choice_prompt(screen, live_kind)
+    if live_choice is None:
+        return {"ok": False, "result": "changed", "reason": "prompt no longer visible or parseable"}
+
+    live_hash = compute_prompt_hash(
+        live_kind,
+        str(live_updated_at) if live_updated_at is not None else None,
+        live_choice["text"],
+    )
+    if not hmac.compare_digest(live_hash, expected_prompt_hash.strip().lower()):
+        return {"ok": False, "result": "changed", "reason": "prompt changed before dispatch"}
+    if expected_prompt_text is not None and live_choice["text"] != expected_prompt_text:
+        return {"ok": False, "result": "changed", "reason": "prompt text changed before dispatch"}
+
+    option = next((o for o in live_choice["options"] if o["n"] == choice_n), None)
+    if option is None or option.get("own"):
+        return {"ok": False, "result": "changed", "reason": "choice unavailable or requires free text"}
+
+    key = str(choice_n)
+    rc, _, err = run_rex_result(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.input",
+        json.dumps({"block_id": block_id, "args": {"parts": [{"key": key}]}}),
+    )
+    if rc == 0:
+        return {"ok": True, "result": "sent", "choice": choice_n, "label": option["label"]}
+    if not _is_method_not_found(err):
+        # Never retry on ambiguous error: the digit could approve the next prompt.
+        return {"ok": False, "result": "failed", "reason": _sanitize_error_text(err or f"exit {rc}")}
+
+    rc2, _, err2 = run_rex_result(
+        rex_bin, "send-key", "-s", session_id, "-b", block_id, key
+    )
+    if rc2 == 0:
+        return {"ok": True, "result": "sent", "choice": choice_n, "label": option["label"]}
+    return {"ok": False, "result": "failed", "reason": _sanitize_error_text(err2 or f"exit {rc2}")}
+
+
+def dispatch_reply(
+    rex_bin: str,
+    session_id: str,
+    block_id: str,
+    text: str,
+    *,
+    expected_pid: int | None = None,
+    expected_updated_at: str | None = None,
+    expected_state: str | None = None,
+    expected_tail_hash: str | None = None,
+) -> dict:
+    """Re-read target pane right before pasting a reply; abort if gone, blocked, or changed."""
+    ps_doc = run_rex_json(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.program_status",
+        json.dumps({"block_id": block_id, "args": {}}),
+    )
+    records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+    root, _ = _extract_root_and_background(records if isinstance(records, list) else [])
+
+    if root is not None:
+        owner = root.get("owner") if isinstance(root.get("owner"), dict) else {}
+        live_pid = owner.get("pid") if isinstance(owner.get("pid"), int) else None
+        if expected_pid is not None and live_pid != expected_pid:
+            return {"ok": False, "result": "gone", "reason": "owner pid changed"}
+        live_state = root.get("state")
+        if live_state == "blocked":
+            return {"ok": False, "result": "blocked", "reason": "pane is waiting for a choice"}
+        if expected_state is not None and live_state != expected_state:
+            return {"ok": False, "result": "changed", "reason": f"state changed to {live_state}"}
+        if expected_updated_at is not None and root.get("updated_at") != expected_updated_at:
+            return {"ok": False, "result": "changed", "reason": "updated_at changed"}
+    else:
+        proc_doc = run_rex_json(
+            rex_bin,
+            "api",
+            "call",
+            "-s",
+            session_id,
+            "com.superlogical.terminal.process",
+            json.dumps({"block_id": block_id, "args": {}}),
+        )
+        proc_harness, is_bare_shell, has_last_exit, _ = extract_process_harness(proc_doc)
+        _, live_pid = _extract_cwd_and_pid(proc_doc, None)
+        if proc_harness is None or is_bare_shell or has_last_exit:
+            return {"ok": False, "result": "gone", "reason": "agent is no longer running"}
+        if expected_pid is not None and live_pid != expected_pid:
+            return {"ok": False, "result": "gone", "reason": "owner pid changed"}
+        if expected_updated_at is not None or expected_state is not None:
+            return {"ok": False, "result": "gone", "reason": "root program_status record missing"}
+
+    if expected_tail_hash is not None:
+        live_tail = capture_tail_in_memory(rex_bin, session_id, block_id)
+        if not hmac.compare_digest(compute_tail_hash(live_tail), expected_tail_hash):
+            return {"ok": False, "result": "changed", "reason": "terminal output changed before reply"}
+
+    rc, _, err = run_rex_result(
+        rex_bin,
+        "api",
+        "call",
+        "-s",
+        session_id,
+        "com.superlogical.terminal.input",
+        json.dumps(
+            {"block_id": block_id, "args": {"parts": [{"paste": text}, {"key": "enter"}]}}
+        ),
+    )
+    if rc == 0:
+        return {"ok": True, "result": "sent"}
+    if not _is_method_not_found(err):
+        # Never retry on ambiguous error: paste may already have been delivered.
+        return {"ok": False, "result": "failed", "reason": _sanitize_error_text(err or f"exit {rc}")}
+
+    rc_send, _, err_send = run_rex_result(
+        rex_bin, "send", "-s", session_id, "-b", block_id, "--", text
+    )
+    if rc_send != 0:
+        return {"ok": False, "result": "failed", "reason": _sanitize_error_text(err_send or f"exit {rc_send}")}
+
+    rc_enter, _, err_enter = run_rex_result(
+        rex_bin, "send-key", "-s", session_id, "-b", block_id, "enter"
+    )
+    if rc_enter == 0:
+        return {"ok": True, "result": "sent"}
+    return {"ok": False, "result": "failed", "reason": _sanitize_error_text(err_enter or f"exit {rc_enter}")}
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="rex-pigeon-status",
-        description="Report content-free Rex session state transitions and heartbeats to Pigeon.",
+        description="Report content-free Rex session state transitions and heartbeats to Pigeon, or run local triage/dispatch.",
         allow_abbrev=False,
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--triage", action="store_true", help="Print local attention-sorted 3-bucket triage snapshot (no Pigeon POST)")
+    mode.add_argument("--reply", action="store_true", help="TOCTOU-safe reply to a target Rex pane")
+    mode.add_argument("--choose", action="store_true", help="TOCTOU-safe numbered choice dispatch to a blocked Rex pane")
+    parser.add_argument("--format", choices=("json", "text"), default="json", help="Output format for --triage (default: json)")
+    parser.add_argument("--away-min-seconds", type=int, help="Minimum absence duration for away_note banner (default: 300)")
+    parser.add_argument("--stale-days", type=int, help="Days without updates before an idle pane becomes quiet (default: 2)")
+    parser.add_argument("--no-state-update", action="store_true", help="Do not update triage-state.json during --triage")
+    parser.add_argument("--session", help="Target Rex session ID for --reply or --choose")
+    parser.add_argument("--block", help="Target Rex block ID for --reply or --choose")
+    parser.add_argument("--text", help="Reply text for --reply")
+    parser.add_argument("--choice", type=int, help="1-based choice number (1..9) for --choose")
+    parser.add_argument("--expected-pid", type=int, help="Expected foreground/owner PID for TOCTOU check")
+    parser.add_argument("--expected-updated-at", help="Expected OSC 7501 updated_at timestamp for TOCTOU check")
+    parser.add_argument("--expected-state", help="Expected OSC 7501 state for --reply TOCTOU check")
+    parser.add_argument("--expected-kind", choices=("permission", "question"), help="Expected prompt kind for --choose")
+    parser.add_argument("--expected-prompt-hash", help="Expected SHA-256 prompt_hash from --triage for --choose")
+    parser.add_argument("--expected-tail-hash", help="Expected SHA-256 tail_hash from --triage for --reply")
     parser.add_argument("--config", help="Path to pigeon.json config file")
     parser.add_argument("--source-url", help="Pigeon source ingress URL")
     parser.add_argument("--secret-file", help="Path to Pigeon HMAC signing secret file")
@@ -2281,36 +3657,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     cfg = load_config(config_path)
 
-    source_url = (
-        args.source_url
-        or os.environ.get("REX_PIGEON_SOURCE_URL")
-        or cfg.get("source_url")
-        or DEFAULT_SOURCE_URL
-    )
-    if not is_valid_source_url(str(source_url)):
-        print("rex-pigeon-status: invalid source URL", file=sys.stderr)
-        return 2
-
-    secret_path = Path(
-        args.secret_file
-        or os.environ.get("REX_PIGEON_SECRET_FILE")
-        or _cfg_str(cfg, "secret_file")
-        or xdg_config / "rex-status" / "signing-secret"
-    ).expanduser()
     state_dir = Path(
         args.state_dir
         or os.environ.get("REX_PIGEON_STATE_DIR")
         or _cfg_str(cfg, "state_dir")
         or xdg_state / "rex-status"
     ).expanduser()
-    host = sanitize_host(
-        args.host or os.environ.get("REX_PIGEON_HOST") or cfg.get("host")
-    )
-    heartbeat_interval = (
-        args.heartbeat_interval
-        if args.heartbeat_interval is not None
-        else _cfg_int(cfg, "heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL)
-    )
     raw_watch = args.watch if args.watch is not None else cfg.get("watch_sessions")
     if isinstance(raw_watch, list):
         watch = [str(item) for item in raw_watch if isinstance(item, str) and item]
@@ -2327,6 +3679,113 @@ def main(argv: list[str] | None = None) -> int:
         or _cfg_str(cfg, "rex_bin")
         or shutil.which("rex")
         or "rex"
+    )
+
+    if args.triage or args.reply or args.choose:
+        if shutil.which(str(rex_bin)) is None:
+            print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
+            return 1
+
+        if args.triage:
+            stale_days = (
+                args.stale_days
+                if args.stale_days is not None
+                else _cfg_int(cfg, "triage_stale_days", DEFAULT_TRIAGE_STALE_DAYS)
+            )
+            away_min_s = (
+                args.away_min_seconds
+                if args.away_min_seconds is not None
+                else _cfg_int(cfg, "away_min_seconds", DEFAULT_AWAY_MIN_SECONDS)
+            )
+            if stale_days < 0 or away_min_s < 0:
+                print("rex-pigeon-status: negative triage interval", file=sys.stderr)
+                return 2
+            snapshot = collect_triage_snapshot(
+                str(rex_bin),
+                state_dir,
+                time.time(),
+                watch_sessions=watch,
+                include_all_sessions=include_all,
+                allow_capture=allow_capture,
+                stale_days=stale_days,
+                away_min_seconds=away_min_s,
+                update_state=not args.no_state_update,
+            )
+            if snapshot is None:
+                print("rex-pigeon-status: unable to query Rex sessions", file=sys.stderr)
+                return 1
+            if args.format == "text":
+                sys.stdout.write(format_triage_text(snapshot))
+            else:
+                print(json.dumps(snapshot, separators=(",", ":"), sort_keys=True))
+            return 0
+
+        if not args.session or not args.block:
+            print("rex-pigeon-status: --session and --block are required", file=sys.stderr)
+            return 2
+        if not SESSION_ID_RE.fullmatch(args.session) or not SESSION_ID_RE.fullmatch(args.block):
+            print("rex-pigeon-status: invalid --session or --block identifier", file=sys.stderr)
+            return 2
+
+        if args.reply:
+            if args.text is None:
+                print("rex-pigeon-status: --text is required for --reply", file=sys.stderr)
+                return 2
+            res = dispatch_reply(
+                str(rex_bin),
+                args.session,
+                args.block,
+                args.text,
+                expected_pid=args.expected_pid,
+                expected_updated_at=args.expected_updated_at,
+                expected_state=args.expected_state,
+                expected_tail_hash=args.expected_tail_hash,
+            )
+        else:
+            if args.choice is None or not args.expected_prompt_hash:
+                print(
+                    "rex-pigeon-status: --choice and --expected-prompt-hash are required for --choose",
+                    file=sys.stderr,
+                )
+                return 2
+            res = dispatch_choice(
+                str(rex_bin),
+                args.session,
+                args.block,
+                args.choice,
+                args.expected_prompt_hash,
+                expected_pid=args.expected_pid,
+                expected_updated_at=args.expected_updated_at,
+                expected_kind=args.expected_kind,
+            )
+        print(json.dumps(res, separators=(",", ":"), sort_keys=True))
+        if res.get("ok"):
+            return 0
+        return 1 if res.get("result") == "failed" else 3
+
+    source_url = (
+        args.source_url
+        or os.environ.get("REX_PIGEON_SOURCE_URL")
+        or cfg.get("source_url")
+        or DEFAULT_SOURCE_URL
+    )
+    if not is_valid_source_url(str(source_url)):
+        print("rex-pigeon-status: invalid source URL", file=sys.stderr)
+        return 2
+
+    secret_path = Path(
+        args.secret_file
+        or os.environ.get("REX_PIGEON_SECRET_FILE")
+        or _cfg_str(cfg, "secret_file")
+        or xdg_config / "rex-status" / "signing-secret"
+    ).expanduser()
+    host = sanitize_host(
+        args.host or os.environ.get("REX_PIGEON_HOST") or cfg.get("host")
+    )
+    heartbeat_interval = (
+        args.heartbeat_interval
+        if args.heartbeat_interval is not None
+        else _cfg_int(cfg, "heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL)
     )
     if shutil.which(str(rex_bin)) is None:
         # Every later query would fail quietly and the run would look healthy forever.

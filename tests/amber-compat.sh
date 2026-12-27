@@ -38,7 +38,8 @@ assert diags == [], f"unexpected diagnostics: {diags}"
 
 actions = data.get("actions") or []
 by_name = {a.get("name"): a for a in actions}
-assert "rex_status_info" in by_name, f"missing rex_status_info in {list(by_name)}"
+for expected in ("rex_status_info", "rex_status_triage", "rex_status_reply", "rex_status_choose"):
+    assert expected in by_name, f"missing {expected} in {list(by_name)}"
 
 for name, action in by_name.items():
     assert isinstance(action.get("title"), str) and action["title"].strip(), f"{name}: missing title"
