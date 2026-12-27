@@ -1,0 +1,429 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} != --fixture ]]; then
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  exec python3 -I "$here/isolated-rex.py" bash "$here/rex-triage-e2e.sh" --fixture "$@"
+fi
+if [[ ${REX_TEST_SOCKET:-} != "$HOME/rex.sock" || ! -S "$HOME/rex.sock" ||
+      $(command -v rex) != "$HOME/bin/rex" ]]; then
+  echo "Missing isolated Rex fixture" >&2
+  exit 2
+fi
+shift
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK="$HOME/triage-e2e"
+mkdir -p "$WORK"
+
+# 1. Exercise Lua 5.1 modules directly inside Rex's own Lua 5.1 VM (unit + mock Rex 1.1 rex.plugin/block_type).
+LUA_TEST="$WORK/lua-triage-test.lua"
+cat > "$LUA_TEST" <<EOF
+package.path = "$ROOT/lua/?.lua;$ROOT/lua/?/init.lua;" .. package.path
+local triage = require("rex_status.triage")
+local block_mod = require("rex_status.block")
+local init_mod = require("rex_status")
+
+local function eq(label, got, want)
+  if got ~= want then
+    error(label .. ": got=" .. tostring(got) .. " want=" .. tostring(want), 0)
+  end
+end
+
+-- Worktree path resolution
+local wt = triage.resolve_worktree("/home/user/Code/rex-status.worktrees/feat-x/lua/rex_status")
+eq("wt.repo", wt.repo, "rex-status")
+eq("wt.branch", wt.branch, "feat-x")
+eq("wt.is_worktree", wt.is_worktree, true)
+eq("format_repo_tag non-default", triage.format_repo_tag("rex-status", "feat-x"), "rex-status@feat-x")
+eq("format_repo_tag main", triage.format_repo_tag("rex-status", "main"), "rex-status")
+
+-- Ask and ! command detection
+eq("asks ?", triage.asks("Shall I merge?"), true)
+eq("asks implicit", triage.asks("Tell me which colour you want."), true)
+eq("asks offer rejected", triage.asks("Tell me if you'd rather have it in green."), false)
+local r1, t1 = triage.detect_ask("Done.\n\n\`\`\`\n! sh deploy.sh\n\`\`\`\n❯ \n")
+eq("bang reason", r1, "bang_command")
+eq("bang text", t1, "Run \`! sh deploy.sh\`")
+
+-- Choice prompt parser
+local rule = string.rep("─", 50)
+local dashes = string.rep("╌", 50)
+local perm = table.concat({
+  rule,
+  " Bash command",
+  " Clean build",
+  dashes,
+  " rm -rf build",
+  dashes,
+  " Do you want to proceed?",
+  " ❯ 1. Yes",
+  "   2. No",
+  " tab to amend · esc to cancel",
+}, "\n")
+local parsed = triage.read_choice_prompt(perm, "permission")
+assert(parsed ~= nil, "expected parsed permission prompt")
+eq("choice question", parsed.question, "Do you want to proceed?")
+eq("choice count", #parsed.options, 2)
+eq("cut rejected", triage.read_choice_prompt(perm .. "\n ↑ 4 more lines", "permission"), nil)
+
+-- Away-note delta
+local p_prev = triage.snapshot_panes_index({
+  { session_id = "session:1", block_id = "block:1", bucket = "working", reason = "working", harness = "codex", updated_epoch = 1000 },
+  { session_id = "session:2", block_id = "block:2", bucket = "quiet", reason = "idle", harness = "claude-code", updated_epoch = 1000 },
+})
+local p_cur = {
+  { session_id = "session:1", block_id = "block:1", bucket = "quiet", reason = "idle", harness = "codex", updated_epoch = 1400 },
+  { session_id = "session:2", block_id = "block:2", bucket = "needs_you", reason = "question", harness = "claude-code", updated_epoch = 1500 },
+}
+local delta, away = triage.compute_away_delta(p_prev, p_cur, 1000, 1600, 300)
+eq("delta finished", delta.finished_count, 1)
+eq("delta needs_you", delta.needs_you_count, 1)
+eq("away text", away.text, "1 finished, 1 needs you")
+eq("away_for", away.away_for, "10m")
+
+-- TOCTOU safety in Lua dispatch_choice & dispatch_reply (mock Rex 1.1 + 1.0 fallback + no double-send)
+local calls, input_err, live_screen, live_state = {}, nil, perm, "blocked"
+local mock_rex = {
+  call = function(method, payload)
+    if method == "session.attach" then return {} end
+    if method == "com.superlogical.terminal.program_status" then
+      return {
+        records = {
+          { state = live_state, kind = "permission", app = "claude-code", owner = { pid = 7 }, updated_at = "2026-12-27T10:00:00Z" },
+        },
+      }
+    elseif method == "com.superlogical.terminal.format" then
+      return { content = live_screen }
+    elseif method == "com.superlogical.terminal.input" then
+      if input_err then return nil, input_err end
+      calls[#calls + 1] = "input:" .. rex.json.encode(payload.args.parts)
+      return { bytes_written = 1 }
+    elseif method == "com.superlogical.terminal.write" then
+      calls[#calls + 1] = "write:" .. payload.args.data
+      return { bytes_written = 1 }
+    elseif method == "block.event" then
+      calls[#calls + 1] = "paste:" .. payload.event.payload.text
+      return {}
+    end
+  end,
+}
+
+local c_ok = triage.dispatch_choice(mock_rex, {
+  session_id = "s", block_id = "b", choice = 2,
+  expected_prompt = parsed.text, expected_pid = 7, expected_updated_at = "2026-12-27T10:00:00Z", expected_kind = "permission",
+})
+eq("lua choice 1.1", c_ok.result, "sent")
+eq("lua choice calls", #calls, 1)
+
+calls, input_err = {}, "method_not_found"
+local c_fb = triage.dispatch_choice(mock_rex, {
+  session_id = "s", block_id = "b", choice = 1,
+  expected_prompt = parsed.text, expected_pid = 7, expected_updated_at = "2026-12-27T10:00:00Z",
+})
+eq("lua choice 1.0 fallback", c_fb.result, "sent")
+eq("lua choice 1.0 write", calls[1], "write:1")
+
+calls, input_err = {}, "timed out"
+local c_to = triage.dispatch_choice(mock_rex, {
+  session_id = "s", block_id = "b", choice = 1, expected_prompt = parsed.text, expected_pid = 7,
+})
+eq("lua choice timeout no retry", c_to.result, "failed")
+eq("lua choice timeout calls", #calls, 0)
+
+calls, input_err, live_screen = {}, nil, perm:gsub("rm %-rf build", "rm -rf /")
+local c_chg = triage.dispatch_choice(mock_rex, {
+  session_id = "s", block_id = "b", choice = 1, expected_prompt = parsed.text, expected_pid = 7,
+})
+eq("lua choice TOCTOU abort", c_chg.result, "changed")
+eq("lua choice TOCTOU calls", #calls, 0)
+
+-- Reply blocked abort + Rex 1.0 paste/enter fallback
+calls, input_err, live_state = {}, nil, "blocked"
+eq("lua reply blocked", triage.dispatch_reply(mock_rex, { session_id = "s", block_id = "b", text = "hi", expected_pid = 7 }).result, "blocked")
+live_state, input_err = "idle", "method_not_found"
+eq("lua reply 1.0 sent", triage.dispatch_reply(mock_rex, { session_id = "s", block_id = "b", text = "hi", expected_pid = 7 }).result, "sent")
+eq("lua reply 1.0 paste", calls[1], "paste:hi")
+eq("lua reply 1.0 enter", calls[2], "write:\r")
+
+-- Rex 1.1+ block integration with simulated rex.block_type & rex.plugin
+local _, deg_err = block_mod.register({}, {})
+assert(deg_err ~= nil, "expected graceful degradation without rex.block_type")
+
+local registered_plugin = nil
+local saved_plugin, saved_action = rex.plugin, rex.action
+local reg_actions = {}
+rex.plugin = function(spec) registered_plugin = spec end
+rex.action = function(spec) reg_actions[spec.name] = spec end
+local setup_res = init_mod.setup({ stale_days = 3 }, { module_dir = "$ROOT" })
+rex.plugin, rex.action = saved_plugin, saved_action
+eq("setup registered block", setup_res.block_registered, true)
+eq("plugin module", registered_plugin.module, "rex_status.block")
+assert(reg_actions.rex_status_triage and reg_actions.rex_status_reply and reg_actions.rex_status_choose, "missing actions")
+
+local mock_block_rex = {
+  block_type = function(def) return { def = def } end,
+  call = function(method)
+    if method == "session.list" then return { sessions = {} } end
+    return {}
+  end,
+}
+local blk_cls = block_mod.register(mock_block_rex, {})
+assert(blk_cls and blk_cls.methods and blk_cls.methods.triage and blk_cls.methods.reply and blk_cls.methods.choose, "missing block methods")
+local printed = {}
+local inst = { redraw = function() end }
+blk_cls.create(inst)
+blk_cls.draw(inst, { width = 80, height = 20, print = function(_, _, _, s) printed[#printed + 1] = s end })
+assert(printed[1]:find("Rex Status", 1, true) ~= nil, "missing block header")
+print("PASS_LUA_UNIT")
+EOF
+
+lua_out=$(rex do "$LUA_TEST")
+echo "$lua_out" | grep -q "PASS_LUA_UNIT" || {
+  echo "Lua unit tests failed: $lua_out" >&2
+  exit 1
+}
+
+# 2. Live isolated Rex E2E: real sessions + worktree + --triage + away-note + TOCTOU --choose/--reply + Lua live calls.
+python3 -I - "$ROOT" "$WORK" <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+root = Path(sys.argv[1])
+work = Path(sys.argv[2])
+bin_path = root / "bin" / "rex-pigeon-status"
+state_dir = work / "state"
+
+# Create a real git repo and <repo>.worktrees/<branch> worktree inside isolated $HOME.
+git_env = dict(
+    os.environ,
+    GIT_CONFIG_GLOBAL="/dev/null",
+    GIT_AUTHOR_NAME="a",
+    GIT_AUTHOR_EMAIL="a@b",
+    GIT_COMMITTER_NAME="a",
+    GIT_COMMITTER_EMAIL="a@b",
+)
+repo_dir = work / "Code" / "demo-app"
+repo_dir.mkdir(parents=True)
+subprocess.run(["git", "init", "-q"], cwd=repo_dir, env=git_env, check=True)
+subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=repo_dir, env=git_env, check=True)
+subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=repo_dir, env=git_env, check=True)
+wt_dir = work / "Code" / "demo-app.worktrees" / "feat-triage"
+subprocess.run(["git", "worktree", "add", "-q", "-b", "feat/triage", str(wt_dir)], cwd=repo_dir, env=git_env, check=True)
+
+rule = "─" * 56
+dashes = "╌" * 56
+
+
+def wait_capture(sid, bid, needle, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        out = subprocess.check_output(["rex", "block", "capture", "-s", sid, "-b", bid, "--trim"], text=True)
+        if needle in out:
+            return out
+        time.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for {needle!r} in {bid}")
+
+
+def wait_status(sid, bid, want_state, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        out = subprocess.check_output(
+            ["rex", "api", "call", "-s", sid, "com.superlogical.terminal.program_status", json.dumps({"block_id": bid, "args": {}})],
+            text=True,
+        )
+        recs = json.loads(out).get("records") or []
+        if any(r.get("state") == want_state for r in recs):
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for state={want_state}")
+
+
+def run_cli(*extra, expect_rc=0):
+    env = dict(os.environ, REX_PIGEON_DISABLE_QUOTAS="1")
+    proc = subprocess.run(
+        [sys.executable, "-I", str(bin_path), "--state-dir", str(state_dir), *extra],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if proc.returncode != expect_rc:
+        raise RuntimeError(f"Expected rc={expect_rc}, got {proc.returncode}: stdout={proc.stdout!r} stderr={proc.stderr!r}")
+    return proc.stdout
+
+
+sids = []
+try:
+    # Session 1: Blocked Claude Code permission prompt running inside worktree.
+    choice_log = work / "choice.txt"
+    perm_driver = (
+        "import os, pathlib, sys, termios, tty, time\n"
+        f"os.chdir({json.dumps(str(wt_dir))})\n"
+        f"work = pathlib.Path({json.dumps(str(work))})\n"
+        f"log = pathlib.Path({json.dumps(str(choice_log))})\n"
+        "def show(cmd):\n"
+        "    sys.stdout.write('\\033[2J\\033[H')\n"
+        f"    sys.stdout.write({json.dumps(rule)} + '\\n')\n"
+        "    sys.stdout.write(' Bash command\\n Clean output\\n')\n"
+        f"    sys.stdout.write({json.dumps(dashes)} + '\\n')\n"
+        "    sys.stdout.write(' ' + cmd + '\\n')\n"
+        f"    sys.stdout.write({json.dumps(dashes)} + '\\n\\n')\n"
+        "    sys.stdout.write(' Do you want to proceed?\\n')\n"
+        "    sys.stdout.write(' ❯ 1. Yes\\n')\n"
+        "    sys.stdout.write('   2. No\\n\\n')\n"
+        "    sys.stdout.write(' tab to amend · esc to cancel\\n')\n"
+        "    sys.stdout.flush()\n"
+        "show('rm -rf build')\n"
+        "sys.stdout.write('\\033]7501;state=blocked:kind=permission:app=claude-code\\033\\\\'); sys.stdout.flush()\n"
+        "while not (work / 'mutate-prompt').exists(): time.sleep(0.05)\n"
+        "show('rm -rf dist')\n"
+        "fd = sys.stdin.fileno()\n"
+        "old = termios.tcgetattr(fd)\n"
+        "try:\n"
+        "    tty.setraw(fd)\n"
+        "    ch = sys.stdin.read(1)\n"
+        "    log.write_text(ch)\n"
+        "finally:\n"
+        "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+        "while not (work / 'done').exists(): time.sleep(0.05)\n"
+    )
+    c1 = json.loads(
+        subprocess.check_output(
+            ["rex", "session", "new", "Latus Perm Tab", "--keep-open", "--json", "--", sys.executable, "-c", perm_driver],
+            text=True,
+        )
+    )
+    sid1 = c1["session_id"]
+    sids.append(sid1)
+    bid1 = json.loads(subprocess.check_output(["rex", "block", "ls", "-s", sid1, "--json"], text=True))["blocks"][0]["block_id"]
+    wait_status(sid1, bid1, "blocked")
+    wait_capture(sid1, bid1, "tab to amend")
+
+    # Session 2: Idle agent ending on a question, reads reply line into reply.txt.
+    reply_log = work / "reply.txt"
+    ask_driver = (
+        "import pathlib, sys, time\n"
+        f"work = pathlib.Path({json.dumps(str(work))})\n"
+        f"log = pathlib.Path({json.dumps(str(reply_log))})\n"
+        "sys.stdout.write('Patched the parser.\\nShould I ship this PR?\\n'); sys.stdout.flush()\n"
+        "sys.stdout.write('\\033]7501;state=idle:app=codex\\033\\\\'); sys.stdout.flush()\n"
+        "line = sys.stdin.readline().strip()\n"
+        "log.write_text(line)\n"
+        "while not (work / 'done').exists(): time.sleep(0.05)\n"
+    )
+    c2 = json.loads(
+        subprocess.check_output(
+            ["rex", "session", "new", "Ask Tab", "--keep-open", "--json", "--", sys.executable, "-c", ask_driver],
+            text=True,
+        )
+    )
+    sid2 = c2["session_id"]
+    sids.append(sid2)
+    bid2 = json.loads(subprocess.check_output(["rex", "block", "ls", "-s", sid2, "--json"], text=True))["blocks"][0]["block_id"]
+    wait_status(sid2, bid2, "idle")
+    wait_capture(sid2, bid2, "Should I ship this PR?")
+
+    # Session 3: Working agent that will finish before second triage poll (tests away-note delta).
+    work_driver = (
+        "import pathlib, sys, time\n"
+        f"work = pathlib.Path({json.dumps(str(work))})\n"
+        "sys.stdout.write('\\033]7501;state=working:app=codex\\033\\\\'); sys.stdout.flush()\n"
+        "while not (work / 'finish-work').exists(): time.sleep(0.05)\n"
+        "sys.stdout.write('All checks passed.\\n'); sys.stdout.flush()\n"
+        "sys.stdout.write('\\033]7501;state=done:app=codex\\033\\\\'); sys.stdout.flush()\n"
+        "while not (work / 'done').exists(): time.sleep(0.05)\n"
+    )
+    c3 = json.loads(
+        subprocess.check_output(
+            ["rex", "session", "new", "Work Tab", "--keep-open", "--json", "--", sys.executable, "-c", work_driver],
+            text=True,
+        )
+    )
+    sid3 = c3["session_id"]
+    sids.append(sid3)
+    bid3 = json.loads(subprocess.check_output(["rex", "block", "ls", "-s", sid3, "--json"], text=True))["blocks"][0]["block_id"]
+    wait_status(sid3, bid3, "working")
+
+    # First triage poll: 2 needs_you, 1 working, 0 quiet; worktree resolved to demo-app + feat/triage.
+    snap1 = json.loads(run_cli("--triage", "--format", "json"))
+    assert snap1["counts"] == {"needs_you": 2, "working": 1, "quiet": 0, "total": 3}, snap1["counts"]
+    by_sid = {p["session_id"]: p for p in snap1["panes"]}
+    assert by_sid[sid1]["bucket"] == "needs_you" and by_sid[sid1]["reason"] == "permission"
+    assert by_sid[sid1]["repo"] == "demo-app" and by_sid[sid1]["branch"] == "feat/triage", by_sid[sid1]
+    assert by_sid[sid1]["is_worktree"] is True
+    assert by_sid[sid1]["can_choose"] is True and by_sid[sid1]["choice"] is not None
+    stale_hash = by_sid[sid1]["choice"]["prompt_hash"]
+
+    assert by_sid[sid2]["bucket"] == "needs_you" and by_sid[sid2]["reason"] == "question"
+    assert by_sid[sid3]["bucket"] == "working"
+
+    # Mutate permission prompt BEFORE dispatching choice -> TOCTOU must abort (exit 3)!
+    (work / "mutate-prompt").touch()
+    wait_capture(sid1, bid1, "rm -rf dist")
+    aborted = json.loads(
+        run_cli("--choose", "--session", sid1, "--block", bid1, "--choice", "2", "--expected-prompt-hash", stale_hash, expect_rc=3)
+    )
+    assert aborted["ok"] is False and aborted["result"] == "changed", aborted
+    assert not choice_log.exists(), "Stale choice must not send any key"
+
+    # Finish session 3 and poll triage again with --away-min-seconds 0 -> away_note surfaces '1 finished'.
+    (work / "finish-work").touch()
+    wait_status(sid3, bid3, "done")
+    snap2 = json.loads(run_cli("--triage", "--format", "json", "--away-min-seconds", "0"))
+    assert snap2["counts"] == {"needs_you": 2, "working": 0, "quiet": 1, "total": 3}, snap2["counts"]
+    assert snap2["away_note"] is not None and "1 finished" in snap2["away_note"]["text"], snap2["away_note"]
+
+    # Fresh prompt hash succeeds and delivers '2' to the target pane.
+    fresh_hash = {p["session_id"]: p for p in snap2["panes"]}[sid1]["choice"]["prompt_hash"]
+    chosen = json.loads(
+        run_cli("--choose", "--session", sid1, "--block", bid1, "--choice", "2", "--expected-prompt-hash", fresh_hash, expect_rc=0)
+    )
+    assert chosen["ok"] is True and chosen["result"] == "sent", chosen
+    deadline = time.monotonic() + 5.0
+    while not choice_log.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert choice_log.read_text() == "2", f"Unexpected received choice: {choice_log.read_text()!r}"
+
+    # Reply refuses blocked pane (sid1), succeeds on idle question pane (sid2).
+    blocked_rep = json.loads(
+        run_cli("--reply", "--session", sid1, "--block", bid1, "--text", "nope", expect_rc=3)
+    )
+    assert blocked_rep["result"] == "blocked", blocked_rep
+
+    # Exercise live Lua triage + dispatch_reply via rex do against real isolated Rex 1.0.1!
+    live_lua = work / "live-lua.lua"
+    live_lua.write_text(
+        f'package.path = "{root}/lua/?.lua;{root}/lua/?/init.lua;" .. package.path\n'
+        'local triage = require("rex_status.triage")\n'
+        'local snap = assert(triage.gather_triage(rex, {}, {}))\n'
+        'assert(snap.counts.needs_you == 2 and snap.counts.quiet == 1, "unexpected live lua counts")\n'
+        f'local r = triage.dispatch_reply(rex, {{ session_id = "{sid2}", block_id = "{bid2}", text = "ship it now", expected_state = "idle" }})\n'
+        'assert(r.ok and r.result == "sent", "live lua reply failed: " .. tostring(r.reason))\n'
+        'print("PASS_LIVE_LUA")\n',
+        encoding="utf-8",
+    )
+    live_out = subprocess.check_output(["rex", "do", str(live_lua)], text=True)
+    assert "PASS_LIVE_LUA" in live_out, live_out
+    deadline = time.monotonic() + 5.0
+    while not reply_log.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert reply_log.read_text() == "ship it now", f"Unexpected reply: {reply_log.read_text()!r}"
+
+    # Verify triage-state.json never leaks session labels or screen text.
+    ts_dump = (state_dir / "triage-state.json").read_text(encoding="utf-8")
+    for leak in ("Latus", "rm -rf", "Should I ship"):
+        assert leak not in ts_dump, f"Unexpected leak in triage-state.json: {leak}"
+
+    # Human text output smoke check.
+    txt = run_cli("--triage", "--format", "text", "--no-state-update")
+    assert "rex-status triage:" in txt and "demo-app@feat/triage" in txt, txt
+    print("PASS rex-triage E2E against isolated Rex 1.0.1 (Python CLI + Lua live actions verified)")
+finally:
+    (work / "done").touch()
+    for sid in sids:
+        subprocess.run(["rex", "session", "kill", sid], check=False)
+PY

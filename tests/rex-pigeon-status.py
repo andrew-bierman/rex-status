@@ -2160,5 +2160,675 @@ elif "actions" in args:
 
 
 
+class WorktreeAndTriageTests(unittest.TestCase):
+    RULE = "─" * 60
+    DASHES = "╌" * 60
+    PERM_FOOT = " tab to amend · esc to cancel"
+    ASK_FOOT = "  ↑/↓ to navigate · enter to select · esc to cancel"
+
+    def setUp(self):
+        cache_base = Path.home() / ".cache" / "rex-status" / "tmp"
+        cache_base.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix="triage-unit-", dir=cache_base)
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _perm_prompt(self, cmd="rm -rf build", extra=""):
+        lines = [
+            "● I'll clean up first.",
+            "",
+            self.RULE,
+            " Bash command",
+            " Remove the build folder",
+            "",
+            self.DASHES,
+            " " + cmd,
+            self.DASHES,
+            "",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Yes, and don't ask again for rm in",
+            "      /demo/shop",
+            "   3. No",
+            extra,
+            self.PERM_FOOT,
+            "",
+        ]
+        return "\n".join(lines)
+
+    def _question_prompt(self, head="  Ask · Colour", one="Red", foot=None):
+        return "\n".join(
+            [
+                self.RULE,
+                head,
+                "",
+                "  Which colour?",
+                "",
+                f"  ❯ 1. {one}",
+                "       Warm",
+                "    2. Blue",
+                "       Cold",
+                "    3. Type something else",
+                "",
+                foot or self.ASK_FOOT,
+            ]
+        )
+
+    def test_resolve_worktree_path_convention_and_real_git_worktrees(self):
+        # 1. Path-only <repo>.worktrees/<branch> (even when dir doesn't exist on disk).
+        wt_only = MOD.resolve_worktree_repo(
+            "/home/user/Code/rex-status.worktrees/feat-rex-wip-patterns/lua/rex_status"
+        )
+        self.assertEqual(wt_only["repo"], "rex-status")
+        self.assertEqual(wt_only["branch"], "feat-rex-wip-patterns")
+        self.assertTrue(wt_only["is_worktree"])
+
+        # 2. Real git repo + .worktrees/<branch> + .claude/worktrees + bare repo worktree.
+        git_env = dict(
+            os.environ,
+            GIT_CONFIG_GLOBAL="/dev/null",
+            GIT_AUTHOR_NAME="a",
+            GIT_AUTHOR_EMAIL="a@b",
+            GIT_COMMITTER_NAME="a",
+            GIT_COMMITTER_EMAIL="a@b",
+        )
+        shop = self.root / "shop"
+        shop.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=shop, env=git_env, check=True)
+        subprocess.run(
+            ["git", "symbolic-ref", "HEAD", "refs/heads/main"],
+            cwd=shop,
+            env=git_env,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "commit", "-q", "--allow-empty", "-m", "init"],
+            cwd=shop,
+            env=git_env,
+            check=True,
+        )
+        wt_dir = self.root / "shop.worktrees" / "feat-checkout"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", "feat/checkout", str(wt_dir)],
+            cwd=shop,
+            env=git_env,
+            check=True,
+        )
+        nested = wt_dir / "web" / "src"
+        nested.mkdir(parents=True)
+        res_wt = MOD.resolve_worktree_repo(str(nested))
+        self.assertEqual(res_wt["repo"], "shop")
+        self.assertEqual(res_wt["branch"], "feat/checkout")
+        self.assertTrue(res_wt["is_worktree"])
+
+        claude_wt = shop / ".claude" / "worktrees" / "tidy-otter"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", "fix/cart", str(claude_wt)],
+            cwd=shop,
+            env=git_env,
+            check=True,
+        )
+        res_claude = MOD.resolve_worktree_repo(str(claude_wt))
+        self.assertEqual(res_claude["repo"], "shop")
+        self.assertEqual(res_claude["branch"], "fix/cart")
+        self.assertTrue(res_claude["is_worktree"])
+
+        # Bare repo worktree with relative gitdir pointer.
+        bare = self.root / "store.git"
+        subprocess.run(
+            ["git", "clone", "-q", "--bare", str(shop), str(bare)],
+            env=git_env,
+            check=True,
+        )
+        sale_wt = self.root / "sale-tree"
+        subprocess.run(
+            ["git", "worktree", "add", "-q", "-b", "sale", str(sale_wt)],
+            cwd=bare,
+            env=git_env,
+            check=True,
+        )
+        (sale_wt / ".git").write_text("gitdir: ../store.git/worktrees/sale-tree\n", encoding="utf-8")
+        res_bare = MOD.resolve_worktree_repo(str(sale_wt))
+        self.assertEqual(res_bare["repo"], "store")
+        self.assertEqual(res_bare["branch"], "sale")
+        self.assertTrue(res_bare["is_worktree"])
+
+        # Detached HEAD returns branch=None (not 'HEAD').
+        subprocess.run(["git", "checkout", "-q", "--detach"], cwd=shop, env=git_env, check=True)
+        res_detached = MOD.resolve_worktree_repo(str(shop))
+        self.assertEqual(res_detached["repo"], "shop")
+        self.assertIsNone(res_detached["branch"])
+
+        # map_block_to_repos matches worktree back to portfolio repo even without origin remote.
+        matched = MOD.map_block_to_repos(
+            {"foreground": {"cwd": str(claude_wt)}},
+            "",
+            "",
+            ["andrew-bierman/shop", "andrew-bierman/other"],
+            {},
+        )
+        self.assertEqual(matched, {"andrew-bierman/shop"})
+
+    def test_ask_and_bang_command_detection(self):
+        positives = [
+            "Shall I open a PR?",
+            "Tell me which colour you want.",
+            "Run the installer and tell me when it's done.",
+            "Once you've signed in, tell me and I'll go on.",
+            "Say go and I'll start the garden page.",
+            "If you agree, I'll draw the map.",
+            "**Still waiting on you:** the photo of the cat.",
+            "The recipe page is waiting for your approval.",
+            "One question from Monday is still open: tea or coffee.",
+        ]
+        for sentence in positives:
+            with self.subTest(positive=sentence):
+                self.assertTrue(MOD.sentence_asks_user(sentence))
+
+        negatives = [
+            "Tell me if you'd rather have it in green.",
+            "If you meant the other cat, tell me and I'll swap the photo.",
+            "I can add the prices if you tell me which shop.",
+            "Tonight's run will tell me whether the timer works.",
+            "A row moves when it goes from running to waiting for you.",
+            "I'm waiting for the tests.",
+            "All 12 tests pass.",
+        ]
+        for sentence in negatives:
+            with self.subTest(negative=sentence):
+                self.assertFalse(MOD.sentence_asks_user(sentence))
+
+        # Explicit question wins over implicit request, and trailing terminal chrome is ignored.
+        tail = "Do you want the blue one?\n\nTell me when you're back.\n" + self.RULE + "\n❯ \n" + self.RULE + "\n  esc to interrupt\n"
+        self.assertEqual(MOD.detect_ask_in_text(tail), ("question", "Do you want the blue one?"))
+
+        # Heading lead pulls the first bullet item along.
+        self.assertEqual(
+            MOD.detect_ask_in_text("Done.\n\n**Waiting for you:**\n- The name of the boat."),
+            ("ask", "**Waiting for you:** The name of the boat."),
+        )
+
+        # '! command' inside fenced code block or standalone line triggers bang_command.
+        self.assertEqual(
+            MOD.detect_ask_in_text("Next is the copy:\n\n```\n! sh copy-photos.sh\n```\n\nIt takes a minute."),
+            ("bang_command", "Run `! sh copy-photos.sh`"),
+        )
+        self.assertEqual(
+            MOD.detect_ask_in_text("Run this in your shell:\n! gh auth login\n❯ \n"),
+            ("bang_command", "Run `! gh auth login`"),
+        )
+        self.assertIsNone(MOD.detect_ask_in_text("```\nsh copy-photos.sh\n```"))
+
+        # Recap Next: distinguishes user next steps from agent next steps.
+        self.assertEqual(
+            MOD.detect_ask_in_text("The boat is painted; next, buy a sail."),
+            ("ask", "Buy a sail."),
+        )
+        self.assertIsNone(MOD.detect_ask_in_text("The boat is painted. Next: I check the logs."))
+
+    def test_choice_prompt_parser_strictness(self):
+        cmd_screen = self._perm_prompt("rm -rf build")
+        parsed = MOD.parse_choice_prompt(cmd_screen, "permission")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["question"], "Do you want to proceed?")
+        self.assertEqual([o["n"] for o in parsed["options"]], [1, 2, 3])
+        self.assertEqual(parsed["options"][1]["more"], ["/demo/shop"])
+        self.assertTrue(parsed["options"][0]["selected"])
+        self.assertFalse(parsed["options"][2]["own"])
+
+        q_parsed = MOD.parse_choice_prompt(self._question_prompt(), "question")
+        self.assertIsNotNone(q_parsed)
+        self.assertEqual(q_parsed["question"], "Which colour?")
+        self.assertTrue(q_parsed["options"][2]["own"])
+
+        # Strict rejections: any ambiguity must return None.
+        rejects = [
+            ("wrong kind auth", cmd_screen, "auth"),
+            ("perm parsed as question", cmd_screen, "question"),
+            ("question parsed as perm", self._question_prompt(), "permission"),
+            ("checkbox multi-select", self._question_prompt(one="[ ] Red"), "question"),
+            ("multi-question switch footer", self._question_prompt(foot="  ←/→ to switch · enter to select · esc to cancel"), "question"),
+            ("multi-question Submit tab", self._question_prompt(head="  Ask  Colour  Submit"), "question"),
+            ("truncated more lines", self._perm_prompt("rm -rf build", " ↑ 12 more lines"), "permission"),
+            ("truncated ellipsis", self._perm_prompt("rm -rf build && curl example.com/…"), "permission"),
+            ("writing into option", cmd_screen.replace(" tab to amend ·", ""), "permission"),
+            ("missing number gap", cmd_screen.replace("   2. Yes", "   4. Yes"), "permission"),
+            ("no pointer", cmd_screen.replace(" ❯ ", "   "), "permission"),
+            ("two pointers", cmd_screen.replace("   3.", " ❯ 3."), "permission"),
+            ("text below footer", cmd_screen + "\n$ ls", "permission"),
+        ]
+        for label, screen, kind in rejects:
+            with self.subTest(reject=label):
+                self.assertIsNone(MOD.parse_choice_prompt(screen, kind))
+
+        # Faked prompt embedded inside the command does not fool the outer parser.
+        faked_cmd = "\n".join(
+            ["cat <<END", " " + self.RULE, " Do you want to proceed?", " ❯ 1. Yes", "   2. No", " END; rm -rf /"]
+        )
+        faked = MOD.parse_choice_prompt(self._perm_prompt(faked_cmd), "permission")
+        self.assertIsNotNone(faked)
+        self.assertEqual(len(faked["options"]), 3)
+        self.assertTrue(any("rm -rf /" in line for line in faked["what"]))
+
+    def test_triage_buckets_sorting_away_note_and_privacy(self):
+        state_dir = self.root / "state"
+        state_dir.mkdir()
+        # Seed persisted detector health signals to verify passive surfacing.
+        (state_dir / "pigeon-detectors-state.json").write_text(
+            json.dumps(
+                {
+                    "board_starved": {"is_starved": True, "last_repos": ["andrew-bierman/shale"]},
+                    "plugins_health": {"failing_set": [["rex-omni", "exit 2"]]},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        t0 = 1798000000
+        fixture_file = self.root / "triage-rex.json"
+        fake_rex = self.root / "fake-rex"
+        fake_rex.write_text(
+            f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+doc = json.loads(Path({json.dumps(str(fixture_file))}).read_text())
+args = [a for a in sys.argv[1:] if a != "--autostart=false"]
+if args[:2] == ["ls", "--json"]:
+    print(json.dumps({{"sessions": doc["sessions"]}}))
+elif args[:2] == ["block", "ls"]:
+    sid = args[args.index("-s") + 1]
+    print(json.dumps({{"blocks": doc["blocks"].get(sid, [])}}))
+elif args[:2] == ["api", "call"]:
+    method = args[4]
+    bid = json.loads(args[5])["block_id"]
+    if method == "com.superlogical.terminal.format":
+        print(json.dumps({{"content": doc["capture"].get(bid, "")}}))
+    else:
+        print(json.dumps(doc[method][bid]))
+elif args[:2] == ["block", "capture"]:
+    bid = args[args.index("-b") + 1]
+    print(doc["capture"].get(bid, ""))
+else:
+    sys.exit(2)
+""",
+            encoding="utf-8",
+        )
+        fake_rex.chmod(0o700)
+
+        s_perm = "session:01a20000-0000-7000-8000-000000000001"
+        s_ask = "session:01a20000-0000-7000-8000-000000000002"
+        s_work = "session:01a20000-0000-7000-8000-000000000003"
+        s_quiet = "session:01a20000-0000-7000-8000-000000000004"
+        s_stale = "session:01a20000-0000-7000-8000-000000000005"
+        b1, b2, b3, b4, b5 = "block:b1", "block:b2", "block:b3", "block:b4", "block:b5"
+
+        doc = {
+            "sessions": [
+                {"session_id": s_quiet, "label": "IgniteIQ quiet-tab"},
+                {"session_id": s_work, "label": "Latus working-tab"},
+                {"session_id": s_ask, "label": "AIMS ask-tab"},
+                {"session_id": s_perm, "label": "perm-tab"},
+                {"session_id": s_stale, "label": "stale-tab"},
+            ],
+            "blocks": {
+                s_perm: [{"block_id": b1, "creator_name": "com.superlogical.terminal"}],
+                s_ask: [{"block_id": b2, "creator_name": "com.superlogical.terminal"}],
+                s_work: [{"block_id": b3, "creator_name": "com.superlogical.terminal"}],
+                s_quiet: [{"block_id": b4, "creator_name": "com.superlogical.terminal"}],
+                s_stale: [{"block_id": b5, "creator_name": "com.superlogical.terminal"}],
+            },
+            "com.superlogical.terminal.program_status": {
+                b1: {
+                    "records": [
+                        {
+                            "state": "blocked",
+                            "kind": "permission",
+                            "app": "claude-code",
+                            "owner": {"pid": 101},
+                            "updated_at": MOD.utc_iso(t0 - 30),
+                        }
+                    ]
+                },
+                b2: {
+                    "records": [
+                        {
+                            "state": "idle",
+                            "app": "codex",
+                            "owner": {"pid": 102},
+                            "updated_at": MOD.utc_iso(t0 - 10),
+                        }
+                    ]
+                },
+                b3: {
+                    "records": [
+                        {
+                            "state": "working",
+                            "app": "claude-code",
+                            "owner": {"pid": 103},
+                            "updated_at": MOD.utc_iso(t0 - 5),
+                        }
+                    ]
+                },
+                b4: {
+                    "records": [
+                        {
+                            "state": "idle",
+                            "app": "codex",
+                            "owner": {"pid": 104},
+                            "updated_at": MOD.utc_iso(t0 - 120),
+                        }
+                    ]
+                },
+                b5: {
+                    "records": [
+                        {
+                            "state": "idle",
+                            "app": "claude-code",
+                            "owner": {"pid": 105},
+                            "updated_at": MOD.utc_iso(t0 - 3 * 86400),
+                        }
+                    ]
+                },
+            },
+            "com.superlogical.terminal.process": {
+                b1: {"foreground": {"pid": 101, "name": "claude", "cwd": "/Code/rex-status.worktrees/feat-x"}},
+                b2: {"foreground": {"pid": 102, "name": "codex", "cwd": "/Code/shale.worktrees/fix-ask"}},
+                b3: {"foreground": {"pid": 103, "name": "claude", "cwd": "/Code/cirque"}},
+                b4: {"foreground": {"pid": 104, "name": "codex", "cwd": "/Code/pigeon"}},
+                b5: {"foreground": {"pid": 105, "name": "claude", "cwd": "/Code/talus"}},
+            },
+            "capture": {
+                b1: self._perm_prompt("rm -rf build"),
+                b2: "I patched the handler.\nShould I push this PR?\n❯ \n",
+                b3: "Earlier question: should we refactor?\nRunning tests...",
+                b4: "All 12 tests pass.",
+                b5: "Old question from 3 days ago?",
+            },
+        }
+        fixture_file.write_text(json.dumps(doc), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}):
+            snap1 = MOD.collect_triage_snapshot(str(fake_rex), state_dir, t0)
+        self.assertIsNotNone(snap1)
+        self.assertEqual(snap1["counts"], {"needs_you": 2, "working": 1, "quiet": 2, "total": 5})
+        # Order: needs_you (newest first: s_ask then s_perm), working (s_work), quiet (s_quiet then s_stale).
+        self.assertEqual(
+            [(p["session_id"], p["bucket"], p["reason"]) for p in snap1["panes"]],
+            [
+                (s_ask, "needs_you", "question"),
+                (s_perm, "needs_you", "permission"),
+                (s_work, "working", "working"),
+                (s_quiet, "quiet", "idle"),
+                (s_stale, "quiet", "stale"),
+            ],
+        )
+        # Worktrees resolved back to canonical repo + branch.
+        by_sid = {p["session_id"]: p for p in snap1["panes"]}
+        self.assertEqual((by_sid[s_perm]["repo"], by_sid[s_perm]["branch"]), ("rex-status", "feat-x"))
+        self.assertEqual((by_sid[s_ask]["repo"], by_sid[s_ask]["branch"]), ("shale", "fix-ask"))
+        self.assertTrue(by_sid[s_perm]["can_choose"])
+        self.assertFalse(by_sid[s_perm]["can_reply"])
+        self.assertTrue(by_sid[s_ask]["can_reply"])
+        self.assertIsNone(snap1["away_note"])
+        self.assertTrue(snap1["health"]["board_starved"])
+        self.assertTrue(snap1["health"]["plugins_unhealthy"])
+
+        # triage-state.json stays content-free (no toxic labels/screen text).
+        triage_state_raw = (state_dir / "triage-state.json").read_text(encoding="utf-8")
+        for toxic in TOXIC_STRINGS:
+            self.assertNotIn(toxic, triage_state_raw)
+        self.assertEqual((state_dir / "triage-state.json").stat().st_mode & 0o777, 0o600)
+
+        # Simulate 10 minutes passing: s_work finishes cleanly -> quiet, s_quiet asks a '! command' -> needs_you.
+        t1 = t0 + 600
+        doc["com.superlogical.terminal.program_status"][b3]["records"][0]["state"] = "done"
+        doc["com.superlogical.terminal.program_status"][b3]["records"][0]["updated_at"] = MOD.utc_iso(t1 - 20)
+        doc["capture"][b3] = "Done."
+        doc["com.superlogical.terminal.program_status"][b4]["records"][0]["updated_at"] = MOD.utc_iso(t1 - 15)
+        doc["capture"][b4] = "Run this:\n```\n! gh auth login\n```"
+        fixture_file.write_text(json.dumps(doc), encoding="utf-8")
+
+        # Short away_min_seconds gate check: with threshold 900s, delta exists but away_note is None.
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}):
+            snap_peek = MOD.collect_triage_snapshot(
+                str(fake_rex), state_dir, t1, away_min_seconds=900, update_state=False
+            )
+        self.assertIsNone(snap_peek["away_note"])
+        self.assertEqual(snap_peek["delta"]["finished_count"], 1)
+        self.assertEqual(snap_peek["delta"]["needs_you_count"], 1)
+
+        # With default 300s threshold, away_note surfaces "1 finished, 1 needs you".
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}):
+            snap2 = MOD.collect_triage_snapshot(str(fake_rex), state_dir, t1)
+        self.assertIsNotNone(snap2["away_note"])
+        self.assertEqual(snap2["away_note"]["text"], "1 finished, 1 needs you")
+        self.assertEqual(snap2["away_note"]["away_for"], "10m")
+
+        rendered = MOD.format_triage_text(snap2)
+        self.assertIn("While away (10m): 1 finished, 1 needs you", rendered)
+        self.assertIn("NEEDS YOU", rendered)
+        self.assertIn("rex-status@feat-x", rendered)
+        self.assertIn("Health: board starved", rendered)
+
+    def test_toctou_safe_choice_and_reply_dispatch(self):
+        actions_log = self.root / "actions.log"
+        fixture_file = self.root / "dispatch-rex.json"
+        fake_rex = self.root / "fake-rex-dispatch"
+        fake_rex.write_text(
+            f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+doc = json.loads(Path({json.dumps(str(fixture_file))}).read_text())
+log = Path({json.dumps(str(actions_log))})
+args = [a for a in sys.argv[1:] if a != "--autostart=false"]
+if args[:2] == ["api", "call"]:
+    method = args[4]
+    payload = json.loads(args[5])
+    bid = payload["block_id"]
+    if method == "com.superlogical.terminal.input":
+        err = doc.get("input_error")
+        if err:
+            sys.stderr.write(err + "\\n")
+            sys.exit(1)
+        with log.open("a") as fh:
+            fh.write("input:" + json.dumps(payload["args"]["parts"]) + "\\n")
+        print(json.dumps({{"bytes_written": 1}}))
+    elif method == "com.superlogical.terminal.format":
+        print(json.dumps({{"content": doc["screen"]}}))
+    else:
+        print(json.dumps(doc[method][bid]))
+elif args[:2] == ["block", "capture"]:
+    print(doc["screen"])
+elif args[:1] == ["send"]:
+    if doc.get("send_fail"):
+        sys.stderr.write("send failed\\n")
+        sys.exit(1)
+    with log.open("a") as fh:
+        fh.write("send:" + args[-1] + "\\n")
+elif args[:1] == ["send-key"]:
+    with log.open("a") as fh:
+        fh.write("send-key:" + args[-1] + "\\n")
+else:
+    sys.exit(2)
+""",
+            encoding="utf-8",
+        )
+        fake_rex.chmod(0o700)
+
+        sid = "session:01a20000-0000-7000-8000-000000000099"
+        bid = "block:01a20000-0000-7000-8000-000000000099"
+        perm_screen = self._perm_prompt("rm -rf build")
+        parsed = MOD.parse_choice_prompt(perm_screen, "permission")
+        assert parsed is not None
+        ts = "2026-12-27T10:00:00Z"
+        expected_hash = MOD.compute_prompt_hash("permission", ts, parsed["text"])
+
+        def write_state(**overrides):
+            actions_log.unlink(missing_ok=True)
+            base = {
+                "screen": perm_screen,
+                "input_error": None,
+                "send_fail": False,
+                "com.superlogical.terminal.program_status": {
+                    bid: {
+                        "records": [
+                            {
+                                "state": "blocked",
+                                "kind": "permission",
+                                "app": "claude-code",
+                                "owner": {"pid": 55},
+                                "updated_at": ts,
+                            }
+                        ]
+                    }
+                },
+                "com.superlogical.terminal.process": {
+                    bid: {"foreground": {"pid": 55, "name": "claude"}}
+                },
+            }
+            base.update(overrides)
+            fixture_file.write_text(json.dumps(base), encoding="utf-8")
+
+        def read_log():
+            return actions_log.read_text(encoding="utf-8").splitlines() if actions_log.exists() else []
+
+        # 1. Rex 1.1 terminal.input choice succeeds.
+        write_state()
+        r_ok = MOD.dispatch_choice(
+            str(fake_rex), sid, bid, 3, expected_hash, expected_pid=55, expected_updated_at=ts, expected_kind="permission"
+        )
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(r_ok["result"], "sent")
+        self.assertEqual(read_log(), ['input:[{"key": "3"}]'])
+
+        # 2. Rex 1.0 method_not_found falls back to send-key.
+        write_state(input_error="status=404 code=method_not_found")
+        r_fb = MOD.dispatch_choice(
+            str(fake_rex), sid, bid, 1, expected_hash, expected_pid=55, expected_updated_at=ts
+        )
+        self.assertTrue(r_fb["ok"])
+        self.assertEqual(read_log(), ["send-key:1"])
+
+        # 3. Ambiguous error (timeout) NEVER falls back (no double-send).
+        write_state(input_error="request timed out")
+        r_to = MOD.dispatch_choice(str(fake_rex), sid, bid, 1, expected_hash, expected_pid=55)
+        self.assertFalse(r_to["ok"])
+        self.assertEqual(r_to["result"], "failed")
+        self.assertEqual(read_log(), [])
+
+        # 4. TOCTOU aborts: changed command, changed option, moved pointer, changed updated_at, changed pid, wrong state.
+        write_state(screen=self._perm_prompt("rm -rf /"))
+        self.assertEqual(MOD.dispatch_choice(str(fake_rex), sid, bid, 1, expected_hash)["result"], "changed")
+        self.assertEqual(read_log(), [])
+
+        write_state(screen=perm_screen.replace("3. No", "3. Yes"))
+        self.assertEqual(MOD.dispatch_choice(str(fake_rex), sid, bid, 3, expected_hash)["result"], "changed")
+        self.assertEqual(read_log(), [])
+
+        write_state(screen=perm_screen.replace(" ❯ 1", "   1").replace("   3", " ❯ 3"))
+        self.assertEqual(MOD.dispatch_choice(str(fake_rex), sid, bid, 1, expected_hash)["result"], "changed")
+        self.assertEqual(read_log(), [])
+
+        write_state(
+            **{
+                "com.superlogical.terminal.program_status": {
+                    bid: {
+                        "records": [
+                            {
+                                "state": "blocked",
+                                "kind": "permission",
+                                "app": "claude-code",
+                                "owner": {"pid": 55},
+                                "updated_at": "2026-12-27T10:00:01Z",
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+        self.assertEqual(
+            MOD.dispatch_choice(str(fake_rex), sid, bid, 1, expected_hash, expected_updated_at=ts)["result"],
+            "changed",
+        )
+        self.assertEqual(read_log(), [])
+
+        # Free-text 'own' option on a question prompt is refused.
+        q_screen = self._question_prompt()
+        q_parsed = MOD.parse_choice_prompt(q_screen, "question")
+        assert q_parsed is not None
+        q_hash = MOD.compute_prompt_hash("question", ts, q_parsed["text"])
+        write_state(
+            screen=q_screen,
+            **{
+                "com.superlogical.terminal.program_status": {
+                    bid: {
+                        "records": [
+                            {
+                                "state": "blocked",
+                                "kind": "question",
+                                "app": "claude-code",
+                                "owner": {"pid": 55},
+                                "updated_at": ts,
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+        self.assertEqual(MOD.dispatch_choice(str(fake_rex), sid, bid, 3, q_hash)["result"], "changed")
+        self.assertEqual(read_log(), [])
+
+        # 5. Reply refuses a blocked pane (never types text into a choice dialog).
+        write_state()
+        r_blk = MOD.dispatch_reply(str(fake_rex), sid, bid, "ship it", expected_pid=55)
+        self.assertEqual(r_blk["result"], "blocked")
+        self.assertEqual(read_log(), [])
+
+        # 6. Reply on idle pane: Rex 1.1 paste+enter, Rex 1.0 send+send-key, send failure does NOT press enter, tail mismatch aborts.
+        idle_ps = {
+            bid: {
+                "records": [
+                    {"state": "idle", "app": "claude-code", "owner": {"pid": 55}, "updated_at": ts}
+                ]
+            }
+        }
+        tail_hash = MOD.compute_tail_hash("Should I merge?")
+        write_state(screen="Should I merge?", **{"com.superlogical.terminal.program_status": idle_ps})
+        r_rep = MOD.dispatch_reply(
+            str(fake_rex), sid, bid, "yes please", expected_pid=55, expected_state="idle", expected_tail_hash=tail_hash
+        )
+        self.assertTrue(r_rep["ok"])
+        self.assertEqual(read_log(), ['input:[{"paste": "yes please"}, {"key": "enter"}]'])
+
+        write_state(
+            screen="Should I merge?",
+            input_error="method_not_found",
+            **{"com.superlogical.terminal.program_status": idle_ps},
+        )
+        r_rep10 = MOD.dispatch_reply(str(fake_rex), sid, bid, "yes please", expected_pid=55)
+        self.assertTrue(r_rep10["ok"])
+        self.assertEqual(read_log(), ["send:yes please", "send-key:enter"])
+
+        write_state(
+            screen="Should I merge?",
+            input_error="method_not_found",
+            send_fail=True,
+            **{"com.superlogical.terminal.program_status": idle_ps},
+        )
+        r_sf = MOD.dispatch_reply(str(fake_rex), sid, bid, "yes please", expected_pid=55)
+        self.assertEqual(r_sf["result"], "failed")
+        self.assertEqual(read_log(), [])
+
+        write_state(
+            screen="Different question now?",
+            **{"com.superlogical.terminal.program_status": idle_ps},
+        )
+        r_tm = MOD.dispatch_reply(str(fake_rex), sid, bid, "yes please", expected_tail_hash=tail_hash)
+        self.assertEqual(r_tm["result"], "changed")
+        self.assertEqual(read_log(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

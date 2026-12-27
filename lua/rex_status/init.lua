@@ -1,10 +1,14 @@
--- rex-status: Amber-compatible Lua 5.1 shim for rex-status shell wrappers
--- and CLI tools (bin/ci-wait, bin/rex-omni).
+-- rex-status: Amber-compatible Lua 5.1 plugin for rex-status shell wrappers,
+-- attention-sorted triage, TOCTOU-safe reply/choice dispatch, and optional
+-- Rex 1.1+ Lua block integration.
+local triage = require("rex_status.triage")
+
 local M = {}
 
 M.version = "0.0.0"
 
 local VALID_SHELLS = { bash = true, zsh = true, fish = true }
+local triage_state = {}
 
 local function shell_quote(value)
   return "'" .. tostring(value):gsub("'", "'\\''") .. "'"
@@ -25,7 +29,8 @@ local function resolve_root(opts, ctx)
   return nil
 end
 
---- Register rex-status actions without side effects, writes, or network calls.
+--- Register rex-status actions (and Rex 1.1+ plugin block when available)
+--- without side effects, disk writes, or network calls.
 ---@param opts table|nil
 ---@param ctx table|nil
 function M.setup(opts, ctx)
@@ -57,7 +62,86 @@ function M.setup(opts, ctx)
     end,
   })
 
-  return { version = M.version, plugin_dir = root }
+  rex.action({
+    name = "rex_status_triage",
+    title = "Rex Status: Triage Agent Panes",
+    category = "Status",
+    description = "Return attention-sorted agent panes (needs_you, working, quiet) with worktree resolution and away-note delta.",
+    keywords = "rex status triage agents attention needs you away note worktree",
+    args = {
+      all_sessions = "boolean?",
+      away_min_seconds = "integer?",
+      stale_days = "integer?",
+      update_state = "boolean?",
+    },
+    run = function(_, args)
+      local snap, err = triage.gather_triage(rex, args, triage_state)
+      if not snap then
+        error(err or "unable to gather triage snapshot", 0)
+      end
+      return snap
+    end,
+  })
+
+  rex.action({
+    name = "rex_status_reply",
+    title = "Rex Status: Safe Reply to Agent Pane",
+    category = "Status",
+    description = "Re-read the target pane right before sending a reply; aborts if the agent exited, changed, or is blocked on a choice.",
+    keywords = "rex status reply agent toctou safe send",
+    args = {
+      session_id = "string",
+      block_id = "string",
+      text = "string",
+      expected_pid = "integer?",
+      expected_updated_at = "string?",
+      expected_state = "string?",
+    },
+    run = function(_, args)
+      return triage.dispatch_reply(rex, args)
+    end,
+  })
+
+  rex.action({
+    name = "rex_status_choose",
+    title = "Rex Status: Safe Choice for Agent Prompt",
+    category = "Status",
+    description = "Re-read the target pane prompt right before sending a numbered choice; aborts if the prompt text, kind, or owner changed.",
+    keywords = "rex status choose permission prompt toctou safe",
+    args = {
+      session_id = "string",
+      block_id = "string",
+      choice = "integer",
+      expected_prompt = "string",
+      expected_pid = "integer?",
+      expected_updated_at = "string?",
+      expected_kind = "string?",
+    },
+    run = function(_, args)
+      return triage.dispatch_choice(rex, args)
+    end,
+  })
+
+  local block_registered = false
+  if type(rex.plugin) == "function" and opts.block ~= false then
+    rex.plugin({
+      name = "andrew-bierman.rex-status",
+      module = "rex_status.block",
+      settings = {
+        dir = root,
+        stale_days = opts.stale_days,
+        away_min_seconds = opts.away_min_seconds,
+        all_sessions = opts.all_sessions,
+      },
+    })
+    block_registered = true
+  end
+
+  return {
+    version = M.version,
+    plugin_dir = root,
+    block_registered = block_registered,
+  }
 end
 
 return M
