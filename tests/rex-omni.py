@@ -142,6 +142,37 @@ class StatusTests(unittest.TestCase):
         self.server.replies["/openapi.json"] = (404, {"detail": PRIVATE}, {})
         self.assert_error(self.call(), 3)
 
+    def test_openapi_malformed_documents(self):
+        bad_docs = (
+            None,
+            [],
+            {},
+            {"paths": None},
+            {"paths": {}},
+            {"paths": {"/v1/sessions/{session_id}": {"get": {"parameters": None}}}},
+            {"paths": {"/v1/sessions/{session_id}": {"get": {"parameters": [
+                {"name": "include_items", "in": "query", "schema": None},
+            ]}}}},
+        )
+        for doc in bad_docs:
+            with self.subTest(doc=doc):
+                self.server.replies["/openapi.json"] = (200, doc, {})
+                self.assert_error(self.call(), 3)
+        self.server.replies["/openapi.json"] = (200, b"{not json", {})
+        self.assert_error(self.call(), 3)
+
+    def test_snapshot_updated_at_boundaries(self):
+        for value in (0, 2**63 - 1):
+            with self.subTest(value=value):
+                self.snapshot["updated_at"] = value
+                result = self.call()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["updated_at"], value)
+        for value in (-1, 2**63, True, 1700000000.5, PRIVATE):
+            with self.subTest(value=value):
+                self.snapshot["updated_at"] = value
+                self.assert_error(self.call(), 3)
+
     def test_redirects(self):
         for path in (SNAPSHOT, "/openapi.json"):
             with self.subTest(path=path):

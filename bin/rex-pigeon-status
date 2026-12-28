@@ -225,14 +225,25 @@ RESETS_IN_RE = re.compile(
 
 def parse_reset_in_seconds(text: str) -> int | None:
     """Parse relative 'Resets in Xh Ym Zs' banner text into bounded positive seconds."""
+    if not isinstance(text, str):
+        return None
     matches = list(RESETS_IN_RE.finditer(text))
     if not matches:
         return None
     m = matches[-1]
-    days = int(m.group("days") or 0)
-    hours = int(m.group("hours") or 0)
-    minutes = int(m.group("minutes") or 0)
-    seconds = int(m.group("seconds") or 0)
+    parts: list[int] = []
+    for name in ("days", "hours", "minutes", "seconds"):
+        raw = m.group(name)
+        if raw is None:
+            parts.append(0)
+            continue
+        significant = raw.lstrip("0") or "0"
+        # Reject absurd digit runs before int(): Python 3.11+ raises ValueError past
+        # its digit cap, and MAX_RESET_IN_SECONDS is only 365 days.
+        if len(significant) > 9:
+            return None
+        parts.append(int(significant))
+    days, hours, minutes, seconds = parts
     total = days * 86400 + hours * 3600 + minutes * 60 + seconds
     if total <= 0 or total > MAX_RESET_IN_SECONDS:
         return None
@@ -263,10 +274,17 @@ def utc_iso(ts: float) -> str:
     return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _finite_number(value: object) -> bool:
+    """True for finite int/float values without float-converting arbitrarily large ints."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 def parse_iso_epoch(raw: object) -> int | None:
     """Parse an ISO-8601 timestamp (including nanoseconds / Z) on Python 3.9+."""
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        if not math.isfinite(raw) or not MIN_EPOCH_S <= raw < MAX_EPOCH_S:
+        if not _finite_number(raw) or not MIN_EPOCH_S <= raw < MAX_EPOCH_S:
             return None
         return int(raw)
     if not isinstance(raw, str):
@@ -278,16 +296,30 @@ def parse_iso_epoch(raw: object) -> int | None:
     if tz == "Z" or tz is None:
         tz = "+00:00"
     try:
-        return int(datetime.fromisoformat(f"{base}{tz}").timestamp())
-    except ValueError:
+        epoch = int(datetime.fromisoformat(f"{base}{tz}").timestamp())
+    except (ValueError, OverflowError, OSError):
         return None
+    if not MIN_EPOCH_S <= epoch < MAX_EPOCH_S:
+        return None
+    return epoch
 
 
 def _elapsed(now: float, since: object) -> float:
     """Seconds since a saved timestamp; infinite if it is unusable or, after a clock step, ahead of now."""
-    if not isinstance(since, (int, float)) or not since <= now:
+    if not _finite_number(since) or not since <= now:
         return math.inf
-    return now - since
+    try:
+        elapsed = float(now - since)
+    except OverflowError:
+        return math.inf
+    return elapsed if math.isfinite(elapsed) else math.inf
+
+
+def _safe_epoch_int(value: object) -> int:
+    """Convert a persisted epoch number to int, treating malformed values as 0."""
+    if not _finite_number(value) or value < 0 or value >= MAX_EPOCH_S:
+        return 0
+    return int(value)
 
 
 def _allowed(value: object, allowed: frozenset) -> bool:
@@ -555,7 +587,13 @@ def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
 
 
 def _is_percentage(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not _finite_number(value):
+        return False
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
 
 
 def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
@@ -890,7 +928,15 @@ def evaluate_once(
 
     watch = watch_sessions or []
     now_iso = utc_iso(now)
-    tracked: dict = state.setdefault("sessions", {})
+    tracked_raw = state.get("sessions")
+    tracked: dict = {
+        sid: entry
+        for sid, entry in (tracked_raw.items() if isinstance(tracked_raw, dict) else ())
+        if isinstance(sid, str)
+        and SESSION_ID_RE.fullmatch(sid)
+        and isinstance(entry, dict)
+    }
+    state["sessions"] = tracked
     sessions_list = ls_doc["sessions"]
     if not sessions_list and not tracked:
         quotas: dict[str, tuple[float, int]] = {}
@@ -963,7 +1009,7 @@ def evaluate_once(
                 "observed_at": now_iso,
                 "state_changed_at": now_iso,
             }
-            if prev_state in VALID_STATES:
+            if _allowed(prev_state, VALID_STATES):
                 event_data["previous_state"] = prev_state
             if reset_at:
                 event_data["reset_at"] = reset_at
@@ -1001,7 +1047,7 @@ def evaluate_once(
                 "observed_at": now_iso,
                 "state_changed_at": now_iso,
             }
-            if prev_state in VALID_STATES:
+            if _allowed(prev_state, VALID_STATES):
                 event_data["previous_state"] = prev_state
             events.append(validate_event_payload(event_data))
 
@@ -1013,15 +1059,26 @@ def evaluate_once(
         hb_sessions = []
         for sid in sorted(tracked.keys()):
             entry = tracked[sid]
+            changed = entry.get("state_changed_at")
+            observed = entry.get("observed_at")
             item: dict = {
                 "session_id": sid,
-                "harness": entry.get("harness", "unknown"),
-                "state": entry.get("state", "idle"),
-                "state_changed_at": entry.get("state_changed_at", now_iso),
-                "observed_at": entry.get("observed_at", now_iso),
+                "harness": entry.get("harness") if _allowed(entry.get("harness"), VALID_HARNESSES) else "unknown",
+                "state": entry.get("state") if _allowed(entry.get("state"), VALID_STATES) else "idle",
+                "state_changed_at": (
+                    changed
+                    if isinstance(changed, str) and TIMESTAMP_RE.fullmatch(changed)
+                    else now_iso
+                ),
+                "observed_at": (
+                    observed
+                    if isinstance(observed, str) and TIMESTAMP_RE.fullmatch(observed)
+                    else now_iso
+                ),
             }
-            if isinstance(entry.get("reset_at"), str):
-                item["reset_at"] = entry["reset_at"]
+            reset_at = entry.get("reset_at")
+            if isinstance(reset_at, str) and TIMESTAMP_RE.fullmatch(reset_at):
+                item["reset_at"] = reset_at
             hb_sessions.append(item)
         hb_event = validate_event_payload(
             {
@@ -1235,12 +1292,15 @@ def collect_github_backlog(
             _elapsed(now, cache.get("cached_at", 0)) < cache_ttl_s
             and isinstance(cached_counts, dict)
             and isinstance(cached_repos, list)
+            and all(isinstance(r, str) for r in cached_repos)
             and set(cached_repos) == set(repos)
         ):
             return {
                 r: int(cached_counts[r])
                 for r in repos
-                if isinstance(cached_counts.get(r), int) and cached_counts[r] > 0
+                if isinstance(cached_counts.get(r), int)
+                and not isinstance(cached_counts.get(r), bool)
+                and cached_counts[r] > 0
             }
 
     if not gh_bin:
@@ -1317,7 +1377,11 @@ def collect_github_backlog(
                 refs = pr.get("closingIssuesReferences") or []
                 if isinstance(refs, list):
                     for ref in refs:
-                        if isinstance(ref, dict) and isinstance(ref.get("number"), int):
+                        if (
+                            isinstance(ref, dict)
+                            and isinstance(ref.get("number"), int)
+                            and not isinstance(ref.get("number"), bool)
+                        ):
                             linked.add(ref["number"])
             open_nums -= linked
             excluded.setdefault(repo, set()).update(linked)
@@ -1344,7 +1408,9 @@ def collect_github_backlog(
         return {
             r: int(last_counts[r])
             for r in repos
-            if isinstance(last_counts.get(r), int) and last_counts[r] > 0
+            if isinstance(last_counts.get(r), int)
+            and not isinstance(last_counts.get(r), bool)
+            and last_counts[r] > 0
         }
 
     counts = {repo: len(nums) for repo, nums in sorted(issue_sets.items()) if nums}
@@ -1358,11 +1424,16 @@ def collect_github_backlog(
         since = last_failing.get(repo)
         failing_since[repo] = (
             int(since)
-            if isinstance(since, (int, float)) and not isinstance(since, bool) and since <= now
+            if _finite_number(since) and since <= now
             else int(now)
         )
         last = last_counts.get(repo)
-        if isinstance(last, int) and last > 0 and _elapsed(now, failing_since[repo]) < BOARD_STALE_COUNT_MAX_S:
+        if (
+            isinstance(last, int)
+            and not isinstance(last, bool)
+            and last > 0
+            and _elapsed(now, failing_since[repo]) < BOARD_STALE_COUNT_MAX_S
+        ):
             counts[repo] = last
     det_state["board_cache"] = {
         "cached_at": int(now),
@@ -1725,7 +1796,7 @@ def inspect_board_sessions(
 
     if unreadable:
         polls = det_state.get("board_unreadable_polls")
-        polls = polls + 1 if isinstance(polls, int) else 1
+        polls = polls + 1 if isinstance(polls, int) and not isinstance(polls, bool) else 1
         det_state["board_unreadable_polls"] = polls
         if polls <= BOARD_MAX_UNREADABLE_POLLS:
             return None
@@ -1802,8 +1873,13 @@ def evaluate_board_starved(
     else:
         reason = "idle_panes_with_backlog"
 
-    was_starved = bool(board_state.get("is_starved", False))
-    prev_repos = set(board_state.get("last_repos") or [])
+    was_starved = board_state.get("is_starved") is True
+    raw_prev_repos = board_state.get("last_repos")
+    prev_repos = (
+        {r for r in raw_prev_repos if isinstance(r, str)}
+        if isinstance(raw_prev_repos, list)
+        else set()
+    )
 
     new_starved = set(starved_repos) - prev_repos
     should_emit = (
@@ -3021,7 +3097,7 @@ def save_triage_state(state_dir: Path, panes: list[dict], now: float) -> None:
             "state": pane["state"],
             "reason": pane["reason"],
             "harness": pane["harness"],
-            "updated_epoch": int(pane.get("updated_epoch") or 0),
+            "updated_epoch": _safe_epoch_int(pane.get("updated_epoch")),
         }
     save_state(
         state_dir / "triage-state.json",
@@ -3056,8 +3132,8 @@ def compute_away_delta(
         prev = prev_panes.get(key) if isinstance(prev_panes.get(key), dict) else None
         prev_bucket = prev.get("bucket") if prev else None
         prev_reason = prev.get("reason") if prev else None
-        prev_updated = int(prev.get("updated_epoch") or 0) if prev else 0
-        cur_updated = int(pane.get("updated_epoch") or 0)
+        prev_updated = _safe_epoch_int(prev.get("updated_epoch")) if prev else 0
+        cur_updated = _safe_epoch_int(pane.get("updated_epoch"))
         is_agent = pane.get("harness") != "unknown"
 
         summary = {
@@ -3141,9 +3217,16 @@ def _summarize_persisted_health(state_dir: Path) -> dict:
         for item in (failing_raw if isinstance(failing_raw, list) else [])
         if isinstance(item, list) and item and isinstance(item[0], str)
     ]
+    is_starved = board.get("is_starved") is True
+    raw_repos = board.get("last_repos")
+    starved_repos = (
+        [r for r in raw_repos if isinstance(r, str)]
+        if is_starved and isinstance(raw_repos, list)
+        else []
+    )
     return {
-        "board_starved": bool(board.get("is_starved", False)),
-        "starved_repos": list(board.get("last_repos") or []) if board.get("is_starved") else [],
+        "board_starved": is_starved,
+        "starved_repos": starved_repos,
         "plugins_unhealthy": bool(failing_plugins),
         "failing_plugins": failing_plugins,
     }
@@ -3479,7 +3562,12 @@ def dispatch_choice(
     only_claude_code: bool = True,
 ) -> dict:
     """Re-read target pane right before sending a numbered choice; abort if anything changed."""
-    if choice_n < 1 or choice_n > 9:
+    if (
+        isinstance(choice_n, bool)
+        or not isinstance(choice_n, int)
+        or choice_n < 1
+        or choice_n > 9
+    ):
         return {"ok": False, "result": "changed", "reason": "choice out of range 1..9"}
 
     ps_doc = run_rex_json(
@@ -3497,7 +3585,8 @@ def dispatch_choice(
         return {"ok": False, "result": "gone", "reason": "no root program_status record"}
 
     owner = root.get("owner") if isinstance(root.get("owner"), dict) else {}
-    live_pid = owner.get("pid") if isinstance(owner.get("pid"), int) else None
+    raw_pid = owner.get("pid")
+    live_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
     if expected_pid is not None and live_pid != expected_pid:
         return {"ok": False, "result": "gone", "reason": "owner pid changed"}
 
@@ -3587,7 +3676,8 @@ def dispatch_reply(
 
     if root is not None:
         owner = root.get("owner") if isinstance(root.get("owner"), dict) else {}
-        live_pid = owner.get("pid") if isinstance(owner.get("pid"), int) else None
+        raw_pid = owner.get("pid")
+        live_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
         if expected_pid is not None and live_pid != expected_pid:
             return {"ok": False, "result": "gone", "reason": "owner pid changed"}
         live_state = root.get("state")
@@ -3846,6 +3936,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.heartbeat_interval is not None
         else _cfg_int(cfg, "heartbeat_interval_s", DEFAULT_HEARTBEAT_INTERVAL)
     )
+    if heartbeat_interval < 0:
+        print("rex-pigeon-status: negative heartbeat interval", file=sys.stderr)
+        return 2
+    negative_flags = (
+        ("--board-idle-threshold", args.board_idle_threshold),
+        ("--board-debounce", args.board_debounce),
+        ("--board-cache-ttl", args.board_cache_ttl),
+        ("--plugins-check-interval", args.plugins_check_interval),
+        ("--plugins-reminder-interval", args.plugins_reminder_interval),
+    )
+    for flag, value in negative_flags:
+        if value is not None and value < 0:
+            print(f"rex-pigeon-status: {flag} must be non-negative", file=sys.stderr)
+            return 2
     if shutil.which(str(rex_bin)) is None:
         # Every later query would fail quietly and the run would look healthy forever.
         print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
@@ -3886,7 +3990,10 @@ def main(argv: list[str] | None = None) -> int:
         state["sessions"] = load_sessions(state.get("sessions"))
         if not isinstance(state.get("pending"), list):
             state["pending"] = []
-        if not isinstance(state.get("last_heartbeat_at"), (int, float)):
+        last_heartbeat = state.get("last_heartbeat_at")
+        if (
+            not _finite_number(last_heartbeat)
+        ):
             state["last_heartbeat_at"] = 0
 
         now = time.time()
