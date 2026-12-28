@@ -21,7 +21,7 @@ amber.setup({
       "andrew-bierman/rex-status",
       main = "rex_status",
       version = "^0.2.0",
-      build = 'mkdir -p "$AMBER_PREFIX/bin" && install -m 755 bin/ci-wait bin/ci-wait-jobs bin/rex-omni "$AMBER_PREFIX/bin/"',
+      build = 'mkdir -p "$AMBER_PREFIX/bin" && install -m 755 bin/ci-wait bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status "$AMBER_PREFIX/bin/"',
     },
   },
 })
@@ -75,7 +75,9 @@ done     -         make  Finished in <T>
 
 ## Also in the box
 
-- `ci-wait`: watch a GitHub Actions run from a Rex tab
+- `ci-wait` / `ci-wait-jobs`: watch GitHub Actions runs and individual job statuses from a Rex tab
+- `rex-omni` / `rex-pigeon-status`: Omnigent and content-free Pigeon status integrations
+- `lua/rex_status/triage.lua`: attention triage, away-note tracking, and TOCTOU-safe dispatch
 - Presets for common tools in `presets/presets.toml`
 
 ## Docs
