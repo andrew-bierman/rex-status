@@ -193,6 +193,38 @@ wait_for_record() {
   return 1
 }
 
+mkdir -p "$RUN/symbin" "$RUN/sym-jobs/jobs" || exit 2
+ln -s "$CW" "$RUN/symbin/ci-wait"
+cat >"$RUN/sym-jobs/jobs/1.json" <<'JSON'
+{"jobs":[{"databaseId":101,"name":"unit","status":"in_progress"},{"databaseId":102,"name":"lint","status":"queued"}]}
+JSON
+sym_gate=$RUN/sym-jobs
+FAKE_GH_JOBS_DIR="$sym_gate/jobs" \
+  FAKE_GH_LOG="$sym_gate/gh.log" \
+  FAKE_GH_WATCH_GATE="$sym_gate" \
+  FAKE_GH_WATCH_TIMEOUT=90 \
+  FAKE_GH_CONCLUSION=success \
+  PATH="$RUN/symbin:$PATH" \
+  ci-wait "${target[@]}" >"$sym_gate/out" 2>"$sym_gate/err" &
+wrapper_pid=$!
+if wait_ready "$sym_gate" && wait_for_record "$sym_gate/out" '"id":"ci/Build-Test-Linux/101"' 100; then
+  : >"$sym_gate/release"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  bellwether decode <"$sym_gate/out" >"$sym_gate/records"
+  if [ "$rc" = 0 ] &&
+    grep -Fq '"id":"ci/Build-Test-Linux/101"' "$sym_gate/records" &&
+    grep -Fq '"msg":"unit: in_progress"' "$sym_gate/records" &&
+    grep -Fq '"state":"clear","app":"ci","id":"ci/Build-Test-Linux/101"' "$sym_gate/records"; then
+    ok "symlinked ci-wait on PATH resolves ci-wait-jobs"
+  else
+    bad "symlinked ci-wait on PATH resolves ci-wait-jobs" "rc=$rc" "$(cat "$sym_gate/records")"
+  fi
+else
+  stop_wrapper
+  bad "symlinked ci-wait on PATH resolves ci-wait-jobs" "ci-wait-jobs did not emit child job records"
+fi
+
 owned_processes_stopped() {
   local pid
   for pid in "$@"; do

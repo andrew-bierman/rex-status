@@ -64,9 +64,26 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
+resolve_self_dir() {
+  local self=${BASH_SOURCE[0]:-$0} target
+  while [ -L "$self" ]; do
+    target=$(readlink "$self" 2>/dev/null) || break
+    case $target in
+      /*) self=$target ;;
+      *) self=${self%/*}/$target ;;
+    esac
+  done
+  if [[ $self = */* ]]; then
+    (cd -P -- "${self%/*}" 2>/dev/null && pwd -P)
+  else
+    pwd -P
+  fi
+}
+
 start_job_reports() {
-  local helper=./ci-wait-jobs
-  if [[ $0 = */* ]]; then helper=${0%/*}/ci-wait-jobs; fi
+  local dir helper
+  dir=$(resolve_self_dir)
+  helper=${dir:+$dir/}ci-wait-jobs
   [ -n "$BW" ] && [ "${BELLWETHER:-}" != 0 ] && [ -z "$cancelled" ] || return 0
   [ -r "$helper" ] && command -v python3 >/dev/null 2>&1 || return 0
   # Match the extra-argument expansion in emit(). The helper inherits the terminal.
@@ -119,7 +136,12 @@ if [ "$mode" = run ]; then
     [ -n "$target" ] && [ "$target" != null ] || { echo "ci-wait: no workflow run found${branch:+ for branch $branch}" >&2; exit 1; }
   fi
   info=$(gh run view "$target" ${repo[@]+"${repo[@]}"} --json workflowName,displayTitle --jq '.workflowName + "\t" + .displayTitle' 2>/dev/null)
-  wf=${info%%$'\t'*} title=${info#*$'\t'}
+  wf= title=
+  if [[ $info = *$'\t'* ]]; then
+    wf=${info%%$'\t'*} title=${info#*$'\t'}
+  else
+    wf=$info
+  fi
   ID=ci/$(slug "${wf:-run-$target}")
   run_message="${wf:-Run $target}: ${title:-waiting}"
   emit working "$run_message"
