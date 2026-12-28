@@ -266,6 +266,16 @@ class LimitDetectionTests(unittest.TestCase):
         self.assertIsNone(MOD.parse_reset_in_seconds("Resets in 0s"))
         self.assertIsNone(MOD.parse_reset_in_seconds(self.CODEX_BANNER))
 
+    def test_parse_reset_in_seconds_bounds_untrusted_digit_runs(self):
+        self.assertIsNone(MOD.parse_reset_in_seconds("Resets in " + "9" * 5000 + "s"))
+        self.assertIsNone(MOD.parse_reset_in_seconds("Resets in " + "9" * 10 + "h"))
+        self.assertEqual(MOD.parse_reset_in_seconds("Resets in " + "0" * 5000 + "1s"), 1)
+        self.assertEqual(MOD.parse_reset_in_seconds("Resets in 365d"), 365 * 86400)
+        self.assertIsNone(MOD.parse_reset_in_seconds("Resets in 365d 1s"))
+        self.assertIsNone(MOD.parse_reset_in_seconds("Resets in"))
+        self.assertIsNone(MOD.parse_reset_in_seconds(""))
+        self.assertIsNone(MOD.parse_reset_in_seconds(None))
+
     def test_resolve_banner_reset_at_canonicalizes_and_prevents_drift(self):
         t0 = 1797485000
         delta = 162 * 3600 + 45 * 60 + 28
@@ -932,6 +942,26 @@ else:
         self.assertIn("config file not found", res.stderr)
         self.assertEqual(self.server.deliveries, [])
 
+    def test_negative_intervals_are_usage_errors(self):
+        self.write_fixture(ps_state="working")
+        cases = (
+            (("--triage", "--stale-days", "-1"), "negative triage interval"),
+            (("--triage", "--away-min-seconds", "-1"), "negative triage interval"),
+            (("--heartbeat-interval", "-1"), "negative heartbeat interval"),
+            (("--board-idle-threshold", "-1"), "--board-idle-threshold must be non-negative"),
+            (("--board-debounce", "-1"), "--board-debounce must be non-negative"),
+            (("--board-cache-ttl", "-1"), "--board-cache-ttl must be non-negative"),
+            (("--plugins-check-interval", "-1"), "--plugins-check-interval must be non-negative"),
+            (("--plugins-reminder-interval", "-1"), "--plugins-reminder-interval must be non-negative"),
+        )
+        for extra, message in cases:
+            with self.subTest(extra=extra):
+                res = self.run_emitter(*extra)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn(message, res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+        self.assertEqual(self.server.deliveries, [])
+
     def test_mistyped_config_values_fall_back_with_a_warning(self):
         self.write_fixture(ps_state="working")
         config = self.root / "pigeon.json"
@@ -1390,6 +1420,172 @@ class UntrustedInputTests(unittest.TestCase):
         for bad in (1798000500000, float("inf"), float("-inf"), float("nan"), -1, 0, True):
             self.assertIsNone(MOD.parse_iso_epoch(bad), bad)
 
+    def test_parse_iso_epoch_bounds_apply_to_iso_strings(self):
+        self.assertEqual(MOD.parse_iso_epoch("2001-01-01T00:00:00Z"), MOD.MIN_EPOCH_S)
+        self.assertEqual(MOD.parse_iso_epoch("2099-12-31T23:59:59Z"), MOD.MAX_EPOCH_S - 1)
+        self.assertEqual(MOD.parse_iso_epoch(" 2026-01-01T00:00:00.123456789+05:30 "), 1767205800)
+        for bad in (
+            "2000-12-31T23:59:59Z",
+            "2100-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+            "0001-01-01T00:00:00Z",
+            "2001-01-01T00:00:00+05:30",
+            "not-a-timestamp",
+            "",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(MOD.parse_iso_epoch(bad))
+
+    def test_parse_iso_epoch_rejects_nan_in_elapsed_helper(self):
+        self.assertEqual(MOD._elapsed(100, float("nan")), float("inf"))
+        self.assertEqual(MOD._elapsed(100, float("inf")), float("inf"))
+        self.assertEqual(MOD._elapsed(100, True), float("inf"))
+        self.assertEqual(MOD._elapsed(100, 40), 60)
+        huge = 10**400
+        self.assertIsNone(MOD.parse_iso_epoch(huge))
+        self.assertIsNone(MOD.parse_iso_epoch(-huge))
+        self.assertEqual(MOD._elapsed(100, huge), float("inf"))
+        self.assertEqual(MOD._elapsed(100, -huge), float("inf"))
+        self.assertEqual(MOD._safe_epoch_int(huge), 0)
+        self.assertEqual(MOD._safe_epoch_int(float("inf")), 0)
+        self.assertEqual(MOD._safe_epoch_int(100), 100)
+        self.assertFalse(MOD._is_percentage(huge))
+        self.assertTrue(MOD._is_percentage(100))
+
+    def test_malformed_tracked_sessions_do_not_crash_evaluate_once(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            state_path = Path(tmp) / "state.json"
+            state = {
+                "sessions": {
+                    "session:bad": "not-a-dict",
+                    "session:garbage": {
+                        "harness": ["x"],
+                        "state": ["weird"],
+                        "state_changed_at": 5,
+                        "observed_at": None,
+                        "reset_at": "nope",
+                    },
+                    "bad id": {},
+                },
+                "last_heartbeat_at": 1798000500,
+            }
+            with mock.patch.object(MOD, "run_rex_json", return_value={"sessions": []}):
+                events = MOD.evaluate_once("rex", state, "mbp", 1798000500)
+            self.assertEqual([e["kind"] for e in events], ["rex.session.exited"])
+            self.assertEqual(events[0]["session_id"], "session:garbage")
+            self.assertNotIn("previous_state", events[0])
+            self.assertEqual(events[0]["harness"], "unknown")
+            self.assertEqual(state["sessions"], {})
+
+            # A live idle session with poisoned timestamps still yields a schema-valid heartbeat.
+            state = {
+                "sessions": {
+                    "session:garbage": {
+                        "harness": ["x"],
+                        "state": "idle",
+                        "state_changed_at": 5,
+                        "observed_at": None,
+                        "reset_at": "nope",
+                    }
+                },
+                "last_heartbeat_at": 0,
+            }
+            with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+                    mock.patch.object(
+                        MOD, "run_rex_json",
+                        return_value={"sessions": [{"session_id": "session:garbage"}]},
+                    ), \
+                    mock.patch.object(
+                        MOD, "inspect_session",
+                        return_value=("claude-code", "idle", None),
+                    ):
+                events = MOD.evaluate_once("rex", state, "mbp", 1798000500)
+            self.assertEqual([e["kind"] for e in events], ["rex.session.heartbeat"])
+            hb_entry = events[0]["sessions"][0]
+            self.assertEqual(hb_entry["harness"], "claude-code")
+            self.assertEqual(hb_entry["state"], "idle")
+            self.assertEqual(hb_entry["state_changed_at"], MOD.utc_iso(1798000500))
+            self.assertEqual(hb_entry["observed_at"], MOD.utc_iso(1798000500))
+            self.assertNotIn("reset_at", hb_entry)
+
+    def test_malformed_detector_state_health_summary_is_sanitized(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            state_dir = Path(tmp)
+            (state_dir / "pigeon-detectors-state.json").write_text(
+                json.dumps(
+                    {
+                        "board_starved": {"is_starved": "false", "last_repos": "o/a"},
+                        "plugins_health": {
+                            "failing_set": [["rex-omni", "err"], "bad", [5]]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            health = MOD._summarize_persisted_health(state_dir)
+        self.assertEqual(
+            health,
+            {
+                "board_starved": False,
+                "starved_repos": [],
+                "plugins_unhealthy": True,
+                "failing_plugins": ["rex-omni"],
+            },
+        )
+
+    def test_malformed_board_cache_is_ignored_or_filtered(self):
+        now = 1797538000
+
+        def gh(cmd, **_):
+            if cmd[1] == "issue":
+                return [{"number": 1, "labels": []}]
+            return []
+
+        det_state = {
+            "board_cache": {
+                "cached_at": now,
+                "repos": [["o/a"]],
+                "counts": {},
+                "failing_since": {"o/a": float("inf")},
+            }
+        }
+        with mock.patch.object(MOD, "_run_cmd_json", gh):
+            counts = MOD.collect_github_backlog("gh", ["o/a"], det_state, now)
+        self.assertEqual(counts, {"o/a": 1})
+
+        cached_bool = {
+            "board_cache": {
+                "cached_at": now,
+                "repos": ["o/a"],
+                "counts": {"o/a": True},
+            }
+        }
+        with mock.patch.object(MOD, "_run_cmd_json", gh):
+            self.assertEqual(
+                MOD.collect_github_backlog("gh", ["o/a"], cached_bool, now), {}
+            )
+
+        failing_nan = {
+            "board_cache": {
+                "cached_at": now - 9999,
+                "repos": ["o/a", "o/b", "o/c"],
+                "counts": {"o/a": 5, "o/b": True},
+                "failing_since": {"o/a": float("inf"), "o/b": True},
+            }
+        }
+
+        def partial_fail(cmd, **_):
+            if cmd[1] == "issue":
+                return [] if "o/c" in cmd else None
+            return []
+
+        with mock.patch.object(MOD, "_run_cmd_json", partial_fail):
+            counts = MOD.collect_github_backlog(
+                "gh", ["o/a", "o/b", "o/c"], failing_nan, now, cache_ttl_s=600
+            )
+        self.assertEqual(counts, {"o/a": 5})
+        self.assertEqual(failing_nan["board_cache"]["failing_since"], {"o/a": now, "o/b": now})
+
     def run_quotas(self, outputs, now=1798000000.0):
         """outputs maps a tool name to its stdout; absent tools are not on PATH."""
 
@@ -1410,6 +1606,12 @@ class UntrustedInputTests(unittest.TestCase):
             '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": 100, "resetsAt": 1e999}}]}',
             '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": 100, "resetsAt": 1798000500000}}]}',
             '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": NaN, "resetsAt": 1798000500}}]}',
+            '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": '
+            + "9" * 400
+            + ', "resetsAt": 1798000500}}]}',
+            '{"providers": [{"ProviderID": "claude", "Primary": {"usedPercentage": 100, "resetsAt": '
+            + "9" * 400
+            + "}}]}",
             "not json",
         ):
             self.assertEqual(self.run_quotas({"usagebar": payload}), {}, payload)
@@ -2131,6 +2333,24 @@ class BoardStarvedFailureTests(unittest.TestCase):
                 self.det_state["block_idle_since"] = {"block:idle": self.NOW - 10}
                 self.assertEqual(self.poll(60), [])
                 self.assertEqual(self.det_state["block_idle_since"], {"block:idle": self.NOW - 10})
+
+    def test_malformed_detector_counters_are_not_treated_as_numbers(self):
+        self.label = "shale worker"
+        self.failing = {"program_status"}
+        self.det_state["board_unreadable_polls"] = True
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.det_state["board_unreadable_polls"], 1)
+
+        self.failing = {("issue list", self.SHALE)}
+        self.det_state["board_cache"] = {
+            "cached_at": self.NOW - 100,
+            "repos": [self.SHALE, self.CIRQUE],
+            "counts": {self.SHALE: True, self.CIRQUE: 2},
+            "failing_since": {self.SHALE: float("inf")},
+        }
+        self.failing = set()
+        self.issues = {self.SHALE: [1], self.CIRQUE: [2]}
+        self.assertEqual(self.poll(60)[0]["open_issue_counts"], {self.SHALE: 1, self.CIRQUE: 1})
 
 
 class PluginsUnhealthyDetectorTests(unittest.TestCase):
@@ -3023,6 +3243,73 @@ else:
         r_tm = MOD.dispatch_reply(str(fake_rex), sid, bid, "yes please", expected_tail_hash=tail_hash)
         self.assertEqual(r_tm["result"], "changed")
         self.assertEqual(read_log(), [])
+
+    def test_malformed_triage_state_and_arguments_do_not_crash(self):
+        delta, away = MOD.compute_away_delta({"last_viewed_at": True}, [], 200)
+        self.assertEqual((delta, away), (None, None))
+
+        now = 1798000000
+        prev = {
+            "last_viewed_at": now - 100,
+            "panes": {
+                "s1|b1": {
+                    "bucket": "quiet",
+                    "updated_epoch": "yesterday",
+                    "harness": "claude-code",
+                    "reason": "idle",
+                }
+            },
+        }
+        cur = [
+            {
+                "session_id": "s1",
+                "block_id": "b1",
+                "harness": "claude-code",
+                "reason": "idle",
+                "bucket": "quiet",
+                "updated_epoch": 50,
+            }
+        ]
+        delta, away = MOD.compute_away_delta(prev, cur, now, away_min_seconds=0)
+        self.assertIsNotNone(delta)
+        self.assertEqual(delta["elapsed_s"], 100)
+        self.assertIsNone(away)
+
+        snapshot = {
+            "counts": {"needs_you": 0, "working": 0, "quiet": 1},
+            "away_note": None,
+            "health": {
+                "board_starved": True,
+                "starved_repos": ["shale"],
+                "plugins_unhealthy": False,
+                "failing_plugins": [],
+            },
+            "panes": [
+                {
+                    "session_id": "s1",
+                    "session_label": "worker",
+                    "harness": "claude-code",
+                    "repo": "shale",
+                    "branch": "main",
+                    "bucket": "quiet",
+                    "reason": "idle",
+                    "state": "idle",
+                    "ask": None,
+                    "choice": None,
+                    "background_tasks": [],
+                    "reset_at": None,
+                }
+            ],
+        }
+        rendered = MOD.format_triage_text(snapshot)
+        self.assertIn("QUIET (1)", rendered)
+        self.assertIn("Health: board starved (shale)", rendered)
+
+        for bad_choice in (0, 10, True, "1"):
+            with self.subTest(bad_choice=bad_choice):
+                res = MOD.dispatch_choice("rex", "session:x", "block:x", bad_choice, "0" * 64)
+                self.assertEqual(res["result"], "changed")
+                self.assertIn("choice out of range", res["reason"])
 
 
 if __name__ == "__main__":
