@@ -231,6 +231,25 @@ if "$ROOT/tests/hygiene.sh" "$RUN/home/user/repo" >/dev/null; then ok "hygiene: 
 printf '/home/user/x /home/someone/y\n' >"$RUN/home/user/repo/tests/golden/a"
 if "$ROOT/tests/hygiene.sh" "$RUN/home/user/repo" >/dev/null; then bad "hygiene: leaked home path was missed"; else ok "hygiene: leaked home path is found"; fi
 
+# Guard 2: shipped scripts must guard array expansions for bash < 4.4 under set -u.
+for where in bin shell; do
+  bare=$RUN/hygiene-bare-$where
+  mkdir -p "$bare/$where"
+  printf '#!/usr/bin/env bash\nset -u\narr=()\nprintf "%%s\\n" "${arr[@]}"\n' >"$bare/$where/example.bash"
+done
+if "$ROOT/tests/hygiene.sh" "$RUN/hygiene-bare-bin" >/dev/null &&
+  "$ROOT/tests/hygiene.sh" "$RUN/hygiene-bare-shell" >/dev/null; then
+  bad "hygiene: bare array expansion in bin/ or shell/ was missed"
+else ok "hygiene: bare array expansion in bin/ or shell/ is rejected"; fi
+guarded=$RUN/hygiene-guarded
+mkdir -p "$guarded/bin" "$guarded/shell"
+for where in bin shell; do
+  printf '#!/usr/bin/env bash\nset -u\narr=()\nprintf "%%s\\n" ${arr[@]+"${arr[@]}"}\n' >"$guarded/$where/example.bash"
+done
+if "$ROOT/tests/hygiene.sh" "$guarded" >/dev/null; then
+  ok "hygiene: guarded array expansion in bin/ and shell/ is accepted"
+else bad "hygiene: guarded array expansion rejected"; fi
+
 if python3 -I "$ROOT/tests/zsh-pty.py" "$RUN"; then
   if command -v zsh >/dev/null; then ok "interactive Zsh completion"; fi
 else
