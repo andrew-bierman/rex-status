@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# rex-status-doctor: say why nothing shows in the Rex tab. The wrappers run a command unwrapped
+# when anything they need is missing, without a message; this checks each of those things from the
+# directory and terminal you run it in. Read-only: it never edits an rc file, presets or PATH.
+#
+#   rex-status-doctor [bash|zsh|fish]     (default: the shell named by $SHELL)
+#   rex-status-doctor --emit-test         also show a spinner on this tab for 2 seconds
+#
+# Prints one line per check, `ok|warn|fail  <check>: <detail>`, with an indented fix below each
+# warn and fail. Exit status: 0 nothing failed (warnings allowed), 1 a check failed, 2 usage error.
+#
+# It sees only exported variables, and it reads your rc file as text: it cannot tell whether the
+# running shell has loaded the snippet.
+#
+# Environment:
+#   REX_STATUS_EMIT_ARGS="--stdout"   pass extra flags to `bellwether emit` (used by the tests)
+#   REX_STATUS_BELLWETHER=PATH        bellwether binary used by ci-wait (default: bellwether on PATH)
+set -u
+
+TESTED_BELLWETHER=0.1.2
+BW=${REX_STATUS_BELLWETHER:-bellwether}
+
+usage_error() { echo "rex-status-doctor: $1" >&2; exit 2; }
+
+sh_name= shell_set=0 emit_test=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    --emit-test) emit_test=1 ;;
+    -*) usage_error "unknown option $1" ;;
+    bash | zsh | fish)
+      [ "$shell_set" = 0 ] || usage_error "unexpected argument $1"
+      sh_name=$1 shell_set=1 ;;
+    *) usage_error "no snippet for '$1' (have: bash, zsh, fish)" ;;
+  esac
+  shift
+done
+if [ "$shell_set" = 0 ]; then sh_name=${SHELL:-bash}; sh_name=${sh_name##*/}; fi
+
+fails=0 warns=0
+ok() { printf 'ok    %s: %s\n' "$1" "$2"; }
+warn() { warns=$((warns + 1)); printf 'warn  %s: %s\n' "$1" "$2"; }
+fail() { fails=$((fails + 1)); printf 'fail  %s: %s\n' "$1" "$2"; }
+hint() { printf '      %s\n' "$1"; }
+
+# The checkout this script belongs to, through symlinks (same walk as bin/ci-wait).
+resolve_self_dir() {
+  local self=${BASH_SOURCE[0]:-$0} target
+  while [ -L "$self" ]; do
+    target=$(readlink "$self" 2>/dev/null) || break
+    case $target in
+      /*) self=$target ;;
+      *)
+        case $self in
+          */*) self=${self%/*}/$target ;;
+          *) self=$target ;;
+        esac
+        ;;
+    esac
+  done
+  if [[ $self = */* ]]; then
+    (CDPATH= cd -P -- "${self%/*}" 2>/dev/null && pwd -P)
+  else
+    pwd -P
+  fi
+}
+ROOT=$(resolve_self_dir)
+ROOT=${ROOT%/*}
+
+# Single-quote a path for a shell, as shell/install.sh does. fish also reads \\ and \' inside
+# single quotes.
+quote() { # SHELL PATH
+  if [ "$1" = fish ]; then
+    printf '%s\n' "$2" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g" -e "1s/^/'/" -e "\$s/\$/'/"
+  else
+    printf '%s\n' "$2" | sed -e "s/'/'\\\\''/g" -e "1s/^/'/" -e "\$s/\$/'/"
+  fi
+}
+
+version_older() { # A.B.C X.Y.Z: is the first older than the second?
+  local IFS=.
+  # shellcheck disable=SC2086
+  set -- $1 $2
+  if [ "$((10#$1))" -ne "$((10#$4))" ]; then [ "$((10#$1))" -lt "$((10#$4))" ]; return; fi
+  if [ "$((10#$2))" -ne "$((10#$5))" ]; then [ "$((10#$2))" -lt "$((10#$5))" ]; return; fi
+  [ "$((10#$3))" -lt "$((10#$6))" ]
+}
+
+install_hint() {
+  hint "mise use -g \"github:bscott/bellwether@$TESTED_BELLWETHER\"    (or: brew install bscott/tap/bellwether)"
+}
+
+# Run the same probe as the wrappers, in the current directory: a mise shim for a tool with no
+# active version here is found on PATH but exits 1.
+check_bellwether() { # CHECK COMMAND
+  local check=$1 path out rc re='([0-9]+\.[0-9]+\.[0-9]+)' version
+  if ! path=$(type -P -- "$2"); then
+    fail "$check" "'$2' not found, so every command runs unwrapped"
+    install_hint
+    return 1
+  fi
+  out=$("$path" --version 2>&1 </dev/null); rc=$?
+  out=${out%%$'\n'*}
+  if [ "$rc" != 0 ]; then
+    fail "$check" "$path --version exits $rc in $PWD${out:+: $out}"
+    hint "A mise shim does this when no version is active in this directory. Activate one everywhere:"
+    install_hint
+    return 1
+  fi
+  if ! [[ $out =~ $re ]]; then
+    warn "$check" "$path runs, but its version is not readable: '$out'"
+    hint "rex-status is tested with bellwether $TESTED_BELLWETHER."
+    return 0
+  fi
+  version=${BASH_REMATCH[1]}
+  if version_older "$version" "$TESTED_BELLWETHER"; then
+    warn "$check" "$version ($path) is older than the tested $TESTED_BELLWETHER"
+    install_hint
+  else
+    ok "$check" "$version ($path)"
+  fi
+}
+
+check_opt_outs() {
+  local found=0
+  if [ "${BELLWETHER-}" = 0 ]; then
+    found=1
+    warn opt-out "BELLWETHER=0 is exported: nothing is wrapped and no report is sent"
+    hint "unset BELLWETHER    (fish: set -e BELLWETHER), and remove it from your startup files"
+  fi
+  if [ "${REX_STATUS-}" = 0 ]; then
+    found=1
+    warn opt-out "REX_STATUS=0 is exported: the snippet defines no wrappers and shims do not wrap"
+    hint "unset REX_STATUS    (fish: set -e REX_STATUS), remove it from your startup files, then open a new shell"
+  fi
+  [ "$found" = 1 ] || ok opt-out "BELLWETHER=0 and REX_STATUS=0 are not exported"
+}
+
+check_terminals() {
+  local missing=0
+  [ -t 0 ] || { missing=1; warn terminal "stdin (fd 0) is not a terminal"; }
+  [ -t 1 ] || { missing=1; warn terminal "stdout (fd 1) is not a terminal"; }
+  [ -t 2 ] || { missing=1; warn terminal "stderr (fd 2) is not a terminal"; }
+  if [ "$missing" = 1 ]; then
+    hint "Commands are wrapped only when stdin, stdout and stderr are all terminals. Run them without a pipe or redirect."
+  else
+    ok terminal "stdin, stdout and stderr are terminals"
+  fi
+}
+
+check_snippet() {
+  local rc_file snippet re hit
+  case $sh_name in
+    bash) rc_file=${HOME:-}/.bashrc ;;
+    zsh) rc_file=${ZDOTDIR:-${HOME:-}}/.zshrc ;;
+    fish) rc_file=${XDG_CONFIG_HOME:-${HOME:-}/.config}/fish/config.fish ;;
+    *)
+      warn snippet "no snippet for '$sh_name', the shell named by \$SHELL"
+      hint "If you use another shell in Rex, name it: rex-status-doctor bash|zsh|fish"
+      return ;;
+  esac
+  # A `source` or `.` of rex-status.<shell> that is not commented out.
+  re="^([^#]*[;&|[:space:]])?(source|\\.)[[:space:]]+[^#]*rex-status\\.$sh_name([\"';&|)[:space:]]|\$)"
+  if [ -r "$rc_file" ] && hit=$(grep -nE -- "$re" "$rc_file"); then
+    ok snippet "$rc_file line ${hit%%:*} sources rex-status.$sh_name (text check only: run 'type make' to see whether this shell loaded it)"
+    return
+  fi
+  if [ -e "$rc_file" ] && [ ! -r "$rc_file" ]; then
+    warn snippet "cannot read $rc_file"
+  else
+    warn snippet "no line in $rc_file sources rex-status.$sh_name (text check only: another startup file may do it)"
+  fi
+  snippet=$ROOT/shell/rex-status.$sh_name
+  if [ -r "$snippet" ]; then
+    hint "Add this line, then open a new shell:"
+    hint "source $(quote "$sh_name" "$snippet")"
+  else
+    hint "Run shell/install.sh $sh_name in your rex-status checkout and add the line it prints."
+  fi
+}
+
+check_allowlist() {
+  local LC_ALL=C name names= invalid=
+  [ -n "${REX_STATUS_COMMANDS-}" ] || return 0
+  set -f
+  # shellcheck disable=SC2086
+  for name in $REX_STATUS_COMMANDS; do
+    names="$names $name"
+    case $name in . | .. | *[!A-Za-z0-9._+-]*) invalid="$invalid '$name'" ;; esac
+  done
+  set +f
+  if [ -z "$names" ]; then
+    warn allowlist "REX_STATUS_COMMANDS is blank, so no command is wrapped"
+    hint "Unset it for the default list."
+  elif [ -n "$invalid" ]; then
+    warn allowlist "REX_STATUS_COMMANDS has invalid names:$invalid (in:$names)"
+    hint "Separate names with spaces; each must match [A-Za-z0-9._+-]+."
+  else
+    ok allowlist "only these commands are wrapped:$names"
+  fi
+}
+
+check_presets() {
+  local user=${XDG_CONFIG_HOME:-${HOME:-}/.config}/bellwether/presets.toml ours=$ROOT/presets/presets.toml
+  if [ ! -e "$user" ]; then
+    warn presets "$user is missing: no percent or prompt detection"
+    if [ -r "$ours" ]; then
+      hint "mkdir -p $(quote bash "${user%/*}") && cp $(quote bash "$ours") $(quote bash "$user")"
+    else
+      hint "Copy presets/presets.toml from your rex-status checkout to that path."
+    fi
+  elif [ ! -r "$user" ]; then
+    warn presets "cannot read $user: no percent or prompt detection"
+    hint "Check its owner and permissions."
+  elif [ ! -r "$ours" ]; then
+    warn presets "$user exists, but there is no presets/presets.toml in $ROOT to compare it with"
+    hint "Run bin/rex-status-doctor from a rex-status checkout."
+  elif [ "$(<"$user")" = "$(<"$ours")" ]; then
+    ok presets "$user matches this checkout"
+  else
+    warn presets "$user differs from this checkout (expected if you merged your own presets)"
+    hint "diff $(quote bash "$user") $(quote bash "$ours")"
+  fi
+}
+
+is_shim_dir() { [ -f "$1/../libexec/rex-status-shim.bash" ]; }
+
+# Set first_dir to the first PATH directory with an executable NAME. An empty component is `.`.
+first_on_path() {
+  local rest=$PATH directory
+  first_dir=
+  while :; do
+    directory=${rest%%:*}
+    directory=${directory:-.}
+    if [ -f "$directory/$1" ] && [ -x "$directory/$1" ]; then first_dir=$directory; return 0; fi
+    case $rest in *:*) rest=${rest#*:} ;; *) return 1 ;; esac
+  done
+}
+
+check_shims() {
+  local rest=$PATH directory seen=: entry name shadowed count found=0
+  while :; do
+    directory=${rest%%:*}
+    directory=${directory:-.}
+    if is_shim_dir "$directory" && [[ $seen != *":$directory:"* ]]; then
+      seen=$seen$directory:
+      found=1 shadowed= count=0
+      for entry in "$directory"/*; do
+        [ -L "$entry" ] || continue
+        name=${entry##*/}
+        count=$((count + 1))
+        # Another shim directory in front still wraps the command.
+        if first_on_path "$name" && ! is_shim_dir "$first_dir"; then
+          shadowed="$shadowed $first_dir/$name"
+        fi
+      done
+      if [ -n "$shadowed" ]; then
+        warn path-shims "$directory comes after the directories of:$shadowed"
+        hint "Those commands run without the shim. Put the shim directory first:"
+        if [ "$sh_name" = fish ]; then
+          hint "set -gx PATH $(quote fish "$directory") \$PATH"
+        else
+          hint "export PATH=$(quote bash "$directory"):\"\$PATH\""
+        fi
+      else
+        ok path-shims "$directory ($count commands)"
+      fi
+    fi
+    case $rest in *:*) rest=${rest#*:} ;; *) break ;; esac
+  done
+  [ "$found" = 1 ] || ok path-shims "none on PATH (optional, see docs/CONFIGURATION.md)"
+}
+
+check_rex() {
+  local path out rc
+  if ! path=$(type -P rex); then
+    warn rex "rex not found on PATH"
+    hint "Reports still work if this terminal is a remote pane of a Rex running elsewhere."
+    return
+  fi
+  out=$("$path" version 2>&1 </dev/null); rc=$?
+  out=${out%%$'\n'*}
+  if [ "$rc" = 0 ]; then
+    ok rex "$out ($path)"
+  else
+    warn rex "$path version failed${out:+: $out}"
+    hint "Check the Rex install. rex-status needs Rex 1.0.1 or later."
+  fi
+}
+
+check_helpers() {
+  local path
+  if path=$(type -P gh); then
+    ok gh "$path (sign-in not checked)"
+  else
+    warn gh "not found: ci-wait exits 127"
+    hint "Install the GitHub CLI if you use ci-wait: https://cli.github.com"
+  fi
+  if path=$(type -P python3); then
+    ok python3 "$path"
+  else
+    warn python3 "not found: ci-wait reports no job records, and rex-omni and rex-pigeon-status do not run"
+    hint "Install Python 3 if you use them. The shell wrappers do not need it."
+  fi
+}
+
+emit() { # STATE [bellwether emit flags...]
+  local state=$1
+  shift
+  # shellcheck disable=SC2086
+  "$BW" emit "$state" --app rex-status --id rex-status-doctor "$@" ${REX_STATUS_EMIT_ARGS:-}
+}
+
+# End-to-end probe. The record is cleared on Ctrl-C too, so no spinner is left behind.
+check_emit() {
+  local rc clear_rc interrupted=
+  if [ "$bellwether_ok" = 0 ]; then
+    fail emit-test "not sent: bellwether does not run"
+    hint "Fix the bellwether check above first."
+    return
+  fi
+  if [ "${BELLWETHER-}" = 0 ]; then
+    warn emit-test "not sent: BELLWETHER=0 silences reports"
+    hint "BELLWETHER= rex-status-doctor --emit-test"
+    return
+  fi
+  hint "Look at this tab now: it should show a spinner for 2 seconds."
+  trap 'interrupted=130' INT
+  trap 'interrupted=143' TERM
+  emit working --msg="rex-status-doctor test"; rc=$?
+  if [ "$rc" = 0 ] && [ -z "$interrupted" ]; then sleep 2; fi
+  emit clear; clear_rc=$?
+  trap - INT TERM
+  [ -z "$interrupted" ] || exit "$interrupted"
+  if [ "$rc" != 0 ] || [ "$clear_rc" != 0 ]; then
+    fail emit-test "bellwether emit failed (working exits $rc, clear exits $clear_rc)"
+    hint "Run it in a terminal inside a Rex tab. Its own message, if any, is above."
+  else
+    ok emit-test "sent working, then clear. If no spinner showed, the terminal did not pass the report on to Rex"
+  fi
+}
+
+bellwether_ok=1
+check_bellwether bellwether "$BW" || bellwether_ok=0
+# ci-wait honours REX_STATUS_BELLWETHER. The wrappers and shims do not.
+if [ "$BW" != bellwether ]; then check_bellwether wrapper-bellwether bellwether; fi
+check_opt_outs
+check_terminals
+check_snippet
+check_allowlist
+check_presets
+check_shims
+check_rex
+check_helpers
+if [ "$emit_test" = 1 ]; then check_emit; fi
+
+printf '\n%s failed, %s warnings\n' "$fails" "$warns"
+[ "$fails" = 0 ]
