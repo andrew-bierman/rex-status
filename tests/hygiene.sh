@@ -20,10 +20,10 @@ if [ -n "$leaks" ]; then
     "fixtures: scrub with tests/capture-fixtures.sh"
 else echo "PASS no home path in goldens or fixtures"; fi
 
-bare=$(grep -rnE '"\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}"' "$ROOT/bin" "$ROOT/shell" 2>/dev/null | grep -vE '\[@\]\+')
+bare=$(grep -rnE '"\$\{[A-Za-z_][A-Za-z0-9_]*\[@\]\}"' "$ROOT/bin" "$ROOT/shell" "$ROOT/scripts" 2>/dev/null | grep -vE '\[@\]\+')
 if [ -n "$bare" ]; then
   bad "bare array expansion in shipped script (breaks on bash < 4.4 under set -u)" "$bare" \
     'write ${arr[@]+"${arr[@]}"}'
-else echo "PASS no bare array expansion in bin/ or shell/"; fi
+else echo "PASS no bare array expansion in bin/, shell/, or scripts/"; fi
 
 exit $fail

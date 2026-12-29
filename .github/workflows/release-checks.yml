@@ -64,6 +64,7 @@ jobs:
         run: |
           test_home=$(mktemp -d "$RUNNER_TEMP/rs.XXXXXX")
           env -i HOME="$test_home" TMPDIR="$test_home" PATH="$PATH" LC_ALL=C bash -e /dev/fd/3 3<<'BASH' </dev/null
+            python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]' bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status tests/*.py
             python3 -I tests/rex-omni.py
             python3 -I tests/rex-pigeon-status.py
           BASH
