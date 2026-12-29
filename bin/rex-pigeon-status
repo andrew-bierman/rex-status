@@ -41,7 +41,6 @@ REX_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 10
 DEFAULT_IO_WORKERS = 8
 DEFAULT_QUOTA_CACHE_TTL_S = 60
-DEFAULT_TRIAGE_TAIL_CACHE_TTL_S = 60
 _GIT_CACHE_LOCK = threading.Lock()
 _GIT_CACHE_COND = threading.Condition()
 _GIT_CACHE_INFLIGHT: dict[int, set[str]] = {}
@@ -623,68 +622,16 @@ def _fetch_block_rpcs(rex_bin: str, session_id: str, block_id: str) -> tuple[dic
         return ps_future.result(), proc_future.result()
 
 
-_ORIGINAL_FETCH_BLOCK_RPCS = _fetch_block_rpcs
-
-
-def _fetch_all_block_rpcs(
-    rex_bin: str,
-    block_keys: list[tuple[str, str]],
-    *,
-    max_workers: int = DEFAULT_IO_WORKERS,
-) -> list[tuple[dict | None, dict | None]]:
-    """Fetch (program_status, process) RPCs for all blocks using one flat thread pool."""
-    if not block_keys:
-        return []
-    if _fetch_block_rpcs is not _ORIGINAL_FETCH_BLOCK_RPCS:
-        return _parallel_map(
-            lambda key: _fetch_block_rpcs(rex_bin, key[0], key[1]),
-            block_keys,
-            max_workers=max_workers,
-        )
-    workers = max(1, min(max_workers * 2, len(block_keys) * 2))
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures: list[tuple[object, object]] = []
-        for session_id, block_id in block_keys:
-            payload = json.dumps({"block_id": block_id, "args": {}})
-            ps_future = executor.submit(
-                run_rex_json,
-                rex_bin,
-                "api",
-                "call",
-                "-s",
-                session_id,
-                "com.superlogical.terminal.program_status",
-                payload,
-            )
-            proc_future = executor.submit(
-                run_rex_json,
-                rex_bin,
-                "api",
-                "call",
-                "-s",
-                session_id,
-                "com.superlogical.terminal.process",
-                payload,
-            )
-            futures.append((ps_future, proc_future))
-        return [(ps_f.result(), proc_f.result()) for ps_f, proc_f in futures]
-
-
-def _tail_from_text(text: str) -> str:
-    """Slice bounded recent lines from terminal text strictly in memory."""
-    if not text:
-        return ""
-    tail = text[-MAX_CAPTURE_BYTES:]
-    lines = tail.splitlines()[-MAX_CAPTURE_TAIL_LINES:]
-    return "\n".join(lines)
-
-
 def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
     """Read bounded recent terminal lines strictly in memory for local pattern matching."""
     out = run_rex(
         rex_bin, "block", "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"
     )
-    return _tail_from_text(out or "")
+    if not out:
+        return ""
+    tail = out[-MAX_CAPTURE_BYTES:]
+    lines = tail.splitlines()[-MAX_CAPTURE_TAIL_LINES:]
+    return "\n".join(lines)
 
 
 def _is_percentage(value: object) -> bool:
@@ -767,9 +714,6 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
     return quotas
 
 
-_ORIGINAL_COLLECT_QUOTAS = collect_quotas
-
-
 def load_quota_cache(
     state_dir: Path,
     now: float,
@@ -850,20 +794,14 @@ def collect_quotas_cached(
     write_cache: bool = True,
 ) -> dict[str, tuple[float, int]]:
     """Collect local quotas with optional persisted TTL caching."""
-    use_disk = (
-        state_dir is not None
-        and ttl_s > 0
-        and collect_quotas is _ORIGINAL_COLLECT_QUOTAS
-    )
+    use_disk = state_dir is not None and ttl_s > 0
     if use_disk:
-        assert state_dir is not None
         with _QUOTA_CACHE_LOCK:
             cached = load_quota_cache(state_dir, now, ttl_s=ttl_s)
         if cached is not None:
             return cached
     quotas = collect_quotas(now)
     if use_disk and write_cache:
-        assert state_dir is not None
         with _QUOTA_CACHE_LOCK:
             if state_dir.is_dir():
                 save_quota_cache(state_dir, quotas, now)
@@ -944,13 +882,9 @@ def inspect_block(
     include_all_sessions: bool = False,
     allow_capture: bool = True,
     rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = None,
-    prefetched_rpcs: tuple[dict | None, dict | None] | None = None,
 ) -> tuple[str, str, str | None] | None:
     """Inspect a single terminal block. Returns (harness, state, reset_at) or None."""
-    if prefetched_rpcs is not None:
-        ps_doc, proc_doc = prefetched_rpcs
-    else:
-        ps_doc, proc_doc = _fetch_block_rpcs(rex_bin, session_id, block_id)
+    ps_doc, proc_doc = _fetch_block_rpcs(rex_bin, session_id, block_id)
     if rpc_cache is not None:
         rpc_cache[(session_id, block_id)] = (ps_doc, proc_doc)
     if ps_doc is None and proc_doc is None:
@@ -1247,23 +1181,19 @@ def evaluate_once(
         rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = (
             {} if (scan_cache is not None and not watch) else None
         )
-        prefetched_list = _fetch_all_block_rpcs(
-            rex_bin, [(target[0], target[2]) for target in block_targets]
-        )
         block_results = _parallel_map(
-            lambda pair: inspect_block(
+            lambda target: inspect_block(
                 rex_bin,
-                pair[0][0],
-                pair[0][2],
-                tracked.get(pair[0][0]),
+                target[0],
+                target[2],
+                tracked.get(target[0]),
                 quotas,
                 now,
                 include_all_sessions=include_all_sessions,
                 allow_capture=allow_capture,
                 rpc_cache=rpc_cache,
-                prefetched_rpcs=pair[1],
             ),
-            list(zip(block_targets, prefetched_list)),
+            block_targets,
         )
         if scan_cache is not None and not watch and rpc_cache is not None:
             scan_cache["ls_doc"] = ls_doc
@@ -2230,8 +2160,9 @@ def inspect_board_sessions(
             target for target in block_targets if (target[0], target[3]) not in cached_rpcs
         ]
         fetched_missing = (
-            _fetch_all_block_rpcs(
-                rex_bin, [(target[0], target[3]) for target in missing_targets]
+            _parallel_map(
+                lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
+                missing_targets,
             )
             if missing_targets
             else []
@@ -2246,8 +2177,9 @@ def inspect_board_sessions(
             for target in block_targets
         ]
     else:
-        block_rpcs = _fetch_all_block_rpcs(
-            rex_bin, [(target[0], target[3]) for target in block_targets]
+        block_rpcs = _parallel_map(
+            lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
+            block_targets,
         )
 
     for (sid, session_label, sess_idle_epoch, bid, block_label), (ps_doc, proc_doc) in zip(
@@ -3990,7 +3922,6 @@ def collect_triage_snapshot(
     away_min_seconds: int = DEFAULT_AWAY_MIN_SECONDS,
     update_state: bool = True,
     quota_cache_ttl_s: int = DEFAULT_QUOTA_CACHE_TTL_S,
-    tail_cache: dict | None = None,
 ) -> dict | None:
     """Build an attention-sorted 3-bucket triage snapshot with worktree + away-note enrichment."""
     if os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
@@ -4020,14 +3951,14 @@ def collect_triage_snapshot(
         quotas = {}
 
     git_cache: dict[str, tuple[str | None, str]] = {}
-    tail_cache_lock = threading.Lock()
 
     _session_entries, block_targets = _collect_terminal_blocks(
         rex_bin, sessions_list, watch=watch
     )
 
-    block_rpcs = _fetch_all_block_rpcs(
-        rex_bin, [(target[0], target[2]) for target in block_targets]
+    block_rpcs = _parallel_map(
+        lambda target: _fetch_block_rpcs(rex_bin, target[0], target[2]),
+        block_targets,
     )
 
     candidates: list[dict] = []
@@ -4068,76 +3999,40 @@ def collect_triage_snapshot(
                 and harness == "claude-code"
                 and osc_kind in ("permission", "question")
             )
-            cache_key = f"{sid}|{bid}"
-            cache_sig = (osc_state, osc_kind, osc_msg, osc_updated_raw, cand["pid"])
-            cached_tail = None
-            if tail_cache is not None and not need_screen and osc_state != "blocked":
-                with tail_cache_lock:
-                    entry = tail_cache.get(cache_key)
-                if (
-                    isinstance(entry, dict)
-                    and entry.get("sig") == cache_sig
-                    and _elapsed(now, entry.get("checked_at", 0)) < DEFAULT_TRIAGE_TAIL_CACHE_TTL_S
-                ):
-                    cached_tail = entry
-
-            if cached_tail is not None:
-                tail_hash = cached_tail.get("tail_hash")
-                tail_preview = cached_tail.get("tail_preview")
-                if state != "limit_hit" and cached_tail.get("limit_hit"):
+            if need_screen:
+                with ThreadPoolExecutor(max_workers=2) as io_exec:
+                    screen_f = io_exec.submit(_read_screen_text, rex_bin, sid, bid)
+                    tail_f = io_exec.submit(capture_tail_in_memory, rex_bin, sid, bid)
+                    screen = screen_f.result()
+                    tail = tail_f.result()
+                parsed = parse_choice_prompt(screen, osc_kind)
+                if parsed is not None:
+                    choice = {
+                        "kind": parsed["kind"],
+                        "what": parsed["what"],
+                        "question": parsed["question"],
+                        "options": parsed["options"],
+                        "updated_at": osc_updated_raw,
+                        "prompt_hash": compute_prompt_hash(
+                            parsed["kind"],
+                            str(osc_updated_raw) if osc_updated_raw is not None else None,
+                            parsed["text"],
+                        ),
+                    }
+            else:
+                tail = capture_tail_in_memory(rex_bin, sid, bid)
+            if tail:
+                tail_hash = compute_tail_hash(tail)
+                tail_preview = _extract_tail_preview(tail)
+                if state != "limit_hit" and (cand["ps_state"] is not None or cand["fg_is_harness"]) and LIMIT_RE.search(tail):
                     state = "limit_hit"
                     reset_at = resolve_banner_reset_at(
-                        cached_tail.get("reset_in_s"), None, None, now
+                        parse_reset_in_seconds(tail), None, None, now
                     )
-                if state != "limit_hit" and osc_state not in ("blocked", "error"):
-                    ask = cached_tail.get("ask")
-            else:
-                if need_screen:
-                    screen = _read_screen_text(rex_bin, sid, bid)
-                    tail = _tail_from_text(screen) if screen else capture_tail_in_memory(rex_bin, sid, bid)
-                    parsed = parse_choice_prompt(screen, osc_kind)
-                    if parsed is not None:
-                        choice = {
-                            "kind": parsed["kind"],
-                            "what": parsed["what"],
-                            "question": parsed["question"],
-                            "options": parsed["options"],
-                            "updated_at": osc_updated_raw,
-                            "prompt_hash": compute_prompt_hash(
-                                parsed["kind"],
-                                str(osc_updated_raw) if osc_updated_raw is not None else None,
-                                parsed["text"],
-                            ),
-                        }
-                else:
-                    tail = capture_tail_in_memory(rex_bin, sid, bid)
-                tail_limit_hit = False
-                tail_reset_in_s: int | None = None
-                if tail:
-                    tail_hash = compute_tail_hash(tail)
-                    tail_preview = _extract_tail_preview(tail)
-                    if state != "limit_hit" and (cand["ps_state"] is not None or cand["fg_is_harness"]) and LIMIT_RE.search(tail):
-                        state = "limit_hit"
-                        tail_limit_hit = True
-                        tail_reset_in_s = parse_reset_in_seconds(tail)
-                        reset_at = resolve_banner_reset_at(
-                            tail_reset_in_s, None, None, now
-                        )
-                if state != "limit_hit" and osc_state not in ("blocked", "error"):
-                    ask = detect_ask_in_text(osc_msg) if osc_msg else None
-                    if ask is None and tail:
-                        ask = detect_ask_in_text(tail)
-                if tail_cache is not None and not need_screen and osc_state != "blocked":
-                    with tail_cache_lock:
-                        tail_cache[cache_key] = {
-                            "sig": cache_sig,
-                            "tail_hash": tail_hash,
-                            "tail_preview": tail_preview,
-                            "limit_hit": tail_limit_hit,
-                            "reset_in_s": tail_reset_in_s,
-                            "ask": ask,
-                            "checked_at": now,
-                        }
+            if state != "limit_hit" and osc_state not in ("blocked", "error"):
+                ask = detect_ask_in_text(osc_msg) if osc_msg else None
+                if ask is None and tail:
+                    ask = detect_ask_in_text(tail)
         elif state != "working" and state != "limit_hit" and osc_state not in ("blocked", "error") and osc_msg:
             ask = detect_ask_in_text(osc_msg)
 
