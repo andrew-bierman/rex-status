@@ -6,6 +6,7 @@ local M = {}
 M.FLAVOR = "andrew-bierman.rex-status.triage"
 
 local FILTER_CYCLE = { "all", "needs_you", "working", "quiet" }
+local SORT_CYCLE = { "attention", "recent", "repo" }
 local BUCKET_TITLES = { needs_you = "NEEDS YOU", working = "WORKING", quiet = "QUIET" }
 local BUCKET_BY_KEY = { ["1"] = "needs_you", ["2"] = "working", ["3"] = "quiet" }
 local DEFAULT_QUICK_REPLIES = {
@@ -88,17 +89,44 @@ local function filter_panes(panes, bucket_filter, search_query)
   return out
 end
 
-local function cycle_bucket_filter(current)
-  for i, name in ipairs(FILTER_CYCLE) do
+local function cycle_in_list(list, current)
+  for i, name in ipairs(list) do
     if name == current then
-      return FILTER_CYCLE[(i % #FILTER_CYCLE) + 1]
+      return list[(i % #list) + 1]
     end
   end
-  return "all"
+  return list[1]
 end
 
-local function format_pane_row(pane, is_selected, width, now_ts)
-  local cursor = is_selected and ">" or " "
+local function pane_key(pane)
+  if type(pane) ~= "table" then return "" end
+  return tostring(pane.session_id or "") .. ":" .. tostring(pane.block_id or "")
+end
+
+local function sort_visible_items(items, sort_mode)
+  if sort_mode == "recent" then
+    table.sort(items, function(a, b)
+      local ua = tonumber(a.pane.updated_epoch) or 0
+      local ub = tonumber(b.pane.updated_epoch) or 0
+      if ua ~= ub then return ua > ub end
+      return a.orig_idx < b.orig_idx
+    end)
+  elseif sort_mode == "repo" then
+    table.sort(items, function(a, b)
+      local ra = tostring(a.pane.repo or ""):lower()
+      local rb = tostring(b.pane.repo or ""):lower()
+      if ra ~= rb then return ra < rb end
+      local ba = tostring(a.pane.branch or ""):lower()
+      local bb = tostring(b.pane.branch or ""):lower()
+      if ba ~= bb then return ba < bb end
+      return a.orig_idx < b.orig_idx
+    end)
+  end
+  return items
+end
+
+local function format_pane_row(pane, is_selected, width, now_ts, is_marked)
+  local cursor = (is_selected and ">" or " ") .. (is_marked and "*" or "")
   local harness = tostring(pane.harness or "unknown")
   local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or tostring(pane.session_id or "")
   local detail = pane.ask or pane.reason or pane.state or ""
@@ -130,26 +158,39 @@ local function format_pane_row(pane, is_selected, width, now_ts)
   return string.format("%s [%s] %s (%s) %s", cursor, harness, label, tag, detail)
 end
 
-local function build_detail_lines(pane)
+local function build_detail_lines(pane, now_ts)
   if type(pane) ~= "table" then return {} end
   local lines = {}
   local tag = triage.format_repo_tag(pane.repo, pane.branch)
+  local wt_tag = pane.is_worktree and " [wt]" or ""
   lines[#lines + 1] = string.format(
-    "DETAIL: %s | %s | %s",
+    "DETAIL: %s | %s | %s%s",
     tostring(pane.session_id or ""),
     tostring(pane.block_id or ""),
-    tag
+    tag,
+    wt_tag
   )
+  local age = format_age_short(pane.updated_epoch, now_ts)
+  local age_part = age ~= "" and (" age=" .. age) or ""
+  local pid_part = pane.pid and (" pid=" .. tostring(pane.pid)) or ""
   lines[#lines + 1] = string.format(
-    "  state=%s bucket=%s reason=%s reply=%s choose=%s",
+    "  state=%s bucket=%s reason=%s%s%s reply=%s choose=%s",
     tostring(pane.state or ""),
     tostring(pane.bucket or ""),
     tostring(pane.reason or ""),
+    age_part,
+    pid_part,
     tostring(pane.can_reply == true),
     tostring(pane.can_choose == true)
   )
+  if pane.reset_at and pane.reset_at ~= "" then
+    lines[#lines + 1] = "  reset_at: " .. tostring(pane.reset_at)
+  end
   if pane.ask and pane.ask ~= "" then
     lines[#lines + 1] = "  ask: " .. tostring(pane.ask)
+  end
+  if pane.tail_preview and pane.tail_preview ~= "" then
+    lines[#lines + 1] = "  tail: " .. tostring(pane.tail_preview)
   end
   if type(pane.choice) == "table" and type(pane.choice.options) == "table" then
     for _, opt in ipairs(pane.choice.options) do
@@ -184,9 +225,17 @@ local function build_choice_lines(target)
   return lines
 end
 
-local function build_template_lines(target, templates)
-  if type(target) ~= "table" then return {} end
-  local lines = { string.format("QUICK REPLY (%s):", tostring(target.label or "")) }
+local function build_template_lines(targets, templates)
+  if type(targets) ~= "table" then return {} end
+  local header
+  if #targets > 1 then
+    header = string.format("BATCH QUICK REPLY (%d panes):", #targets)
+  elseif targets[1] then
+    header = string.format("QUICK REPLY (%s):", tostring(targets[1].label or ""))
+  else
+    return {}
+  end
+  local lines = { header }
   for i, tpl in ipairs(templates or {}) do
     if i > 9 then break end
     lines[#lines + 1] = string.format("  [%d] %s", i, tostring(tpl))
@@ -218,10 +267,12 @@ local function build_help_lines()
     "  1 / 2 / 3      Jump to needs_you / working / quiet",
     "  n              Jump to next needs_you pane",
     "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
+    "  s              Cycle sort mode (attention/recent/repo)",
+    "  x / V / X      Toggle mark / mark all visible / clear marks",
     "  /              Search panes (Esc clears, Enter keeps)",
     "  i / m          Inline reply to selected pane",
-    "  t              Quick-reply preset template (1-9 to send)",
-    "  c / y          Choice picker (1-9) / Quick-approve choice #1",
+    "  t / T          Quick-reply preset (selected / batch marked or needs_you)",
+    "  c / y / Y      Choice picker / approve #1 / batch approve #1",
     "  o              Jump / focus selected pane",
     "  d / enter      Toggle selected pane detail drawer",
     "  g / r          Refresh now",
@@ -259,7 +310,8 @@ function M.register(rex_api, settings)
 
   local function current_visible(self)
     local panes = (self.snapshot and self.snapshot.panes) or {}
-    return filter_panes(panes, self.bucket_filter or "all", self.search_query or "")
+    local visible = filter_panes(panes, self.bucket_filter or "all", self.search_query or "")
+    return sort_visible_items(visible, self.sort_mode or "attention")
   end
 
   local function clamp_selection(self)
@@ -291,16 +343,19 @@ function M.register(rex_api, settings)
 
   local function refresh(self)
     self.refreshing = true
+    local started = os.clock()
     local snap = triage.gather_triage(rex_api, {
       stale_days = settings.stale_days,
       away_min_seconds = settings.away_min_seconds,
       all_sessions = settings.all_sessions,
     }, view_state)
+    local elapsed_ms = math.max(0, math.floor((os.clock() - started) * 1000))
     self.refreshing = false
     if snap then
       self.snapshot = snap
       self.last_error = nil
       self.last_refresh_at = triage.now_epoch(rex_api)
+      self.last_refresh_ms = elapsed_ms
       clamp_selection(self)
     else
       self.last_error = "Unable to query Rex sessions"
@@ -310,13 +365,15 @@ function M.register(rex_api, settings)
   function TriageBlock:create()
     self.selected = 1
     self.bucket_filter = "all"
+    self.sort_mode = "attention"
+    self.marked = {}
     self.search_query = ""
     self.search_active = false
     self.reply_active = false
     self.reply_text = ""
     self.reply_target = nil
     self.template_active = false
-    self.template_target = nil
+    self.template_targets = nil
     self.choice_active = false
     self.choice_target = nil
     self.status_notice = nil
@@ -326,6 +383,7 @@ function M.register(rex_api, settings)
     self.paused = false
     self.refreshing = false
     self.last_refresh_at = nil
+    self.last_refresh_ms = nil
     self.snapshot = {
       counts = { needs_you = 0, working = 0, quiet = 0, total = 0 },
       panes = {},
@@ -427,20 +485,71 @@ function M.register(rex_api, settings)
     return false
   end
 
+  local function make_reply_target(pane)
+    return {
+      session_id = pane.session_id,
+      block_id = pane.block_id,
+      label = pane_label(pane),
+      pid = pane.pid,
+      state = pane.state,
+      updated_at = pane.updated_at,
+    }
+  end
+
+  local function collect_batch_panes(self, predicate)
+    local visible = current_visible(self)
+    local marked = self.marked or {}
+    local has_marked = next(marked) ~= nil
+    local out = {}
+    for _, item in ipairs(visible) do
+      local pane = item.pane
+      local key = pane_key(pane)
+      local matches_scope = has_marked and marked[key] or (not has_marked and pane.bucket == "needs_you")
+      if matches_scope and predicate(pane) then
+        out[#out + 1] = pane
+      end
+    end
+    return out, has_marked
+  end
+
   local function handle_template_key(self, key)
-    if key == "escape" or key == "t" then
+    if key == "escape" or key == "t" or key == "T" then
       self.template_active = false
-      self.template_target = nil
+      self.template_targets = nil
       return true
     end
     local n = tonumber(key)
     if n and n >= 1 and n <= #quick_replies and math.floor(n) == n then
-      local target = self.template_target
+      local targets = self.template_targets or {}
       local text = quick_replies[n]
       self.template_active = false
-      self.template_target = nil
-      if target and text then
-        send_reply_to_target(self, target, text)
+      self.template_targets = nil
+      if #targets == 1 and text then
+        send_reply_to_target(self, targets[1], text)
+      elseif #targets > 1 and text then
+        local ok_count = 0
+        for _, target in ipairs(targets) do
+          local res = triage.dispatch_reply(rex_api, {
+            session_id = target.session_id,
+            block_id = target.block_id,
+            text = text,
+            expected_pid = target.pid,
+            expected_state = target.state,
+            expected_updated_at = target.updated_at,
+          })
+          if res and res.ok then
+            ok_count = ok_count + 1
+            if self.marked then
+              self.marked[tostring(target.session_id) .. ":" .. tostring(target.block_id)] = nil
+            end
+          end
+        end
+        set_notice(
+          self,
+          string.format("Batch sent '%s' to %d/%d panes", text, ok_count, #targets),
+          ok_count < #targets
+        )
+        refresh(self)
       end
       return true
     end
@@ -561,8 +670,36 @@ function M.register(rex_api, settings)
       end
       clamp_selection(self)
     elseif key == "f" or key == "tab" then
-      self.bucket_filter = cycle_bucket_filter(self.bucket_filter or "all")
+      self.bucket_filter = cycle_in_list(FILTER_CYCLE, self.bucket_filter or "all")
       clamp_selection(self)
+    elseif key == "s" then
+      self.sort_mode = cycle_in_list(SORT_CYCLE, self.sort_mode or "attention")
+      clamp_selection(self)
+    elseif key == "x" then
+      local pane = selected_pane_info(self)
+      if pane then
+        local k = pane_key(pane)
+        self.marked = self.marked or {}
+        if self.marked[k] then
+          self.marked[k] = nil
+        else
+          self.marked[k] = true
+        end
+      end
+    elseif key == "V" then
+      self.marked = self.marked or {}
+      local all_marked = vcount > 0
+      for _, item in ipairs(visible) do
+        if not self.marked[pane_key(item.pane)] then
+          all_marked = false
+          break
+        end
+      end
+      for _, item in ipairs(visible) do
+        self.marked[pane_key(item.pane)] = not all_marked and true or nil
+      end
+    elseif key == "X" then
+      self.marked = {}
     elseif key == "n" then
       local panes = (self.snapshot and self.snapshot.panes) or {}
       local cur = self.selected or 0
@@ -616,14 +753,21 @@ function M.register(rex_api, settings)
         set_notice(self, hint, true)
       else
         self.template_active = true
-        self.template_target = {
-          session_id = pane.session_id,
-          block_id = pane.block_id,
-          label = pane_label(pane),
-          pid = pane.pid,
-          state = pane.state,
-          updated_at = pane.updated_at,
-        }
+        self.template_targets = { make_reply_target(pane) }
+        self.show_help = false
+        self.status_notice = nil
+      end
+    elseif key == "T" then
+      local batch = collect_batch_panes(self, function(p) return p.can_reply == true end)
+      if #batch == 0 then
+        set_notice(self, "No replyable marked or needs_you panes", true)
+      else
+        local targets = {}
+        for _, p in ipairs(batch) do
+          targets[#targets + 1] = make_reply_target(p)
+        end
+        self.template_active = true
+        self.template_targets = targets
         self.show_help = false
         self.status_notice = nil
       end
@@ -654,6 +798,43 @@ function M.register(rex_api, settings)
           set_notice(self, string.format("Approve %s: %s", tostring(result), tostring(reason)), true)
           refresh(self)
         end
+      end
+    elseif key == "Y" then
+      local batch = collect_batch_panes(self, function(p)
+        return p.can_choose == true
+          and type(p.choice) == "table"
+          and type(p.choice.options) == "table"
+          and #p.choice.options > 0
+      end)
+      if #batch == 0 then
+        set_notice(self, "No marked or needs_you choice prompts to approve", true)
+      else
+        local ok_count = 0
+        for _, pane in ipairs(batch) do
+          local first_opt = pane.choice.options[1]
+          local num = tonumber(first_opt and first_opt.num) or 1
+          local res = triage.dispatch_choice(rex_api, {
+            session_id = pane.session_id,
+            block_id = pane.block_id,
+            choice = num,
+            expected_prompt = pane.choice.text,
+            expected_pid = pane.pid,
+            expected_kind = pane.choice.kind,
+            expected_updated_at = pane.choice.updated_at or pane.updated_at,
+          })
+          if res and res.ok then
+            ok_count = ok_count + 1
+            if self.marked then
+              self.marked[pane_key(pane)] = nil
+            end
+          end
+        end
+        set_notice(
+          self,
+          string.format("Batch approved %d/%d panes", ok_count, #batch),
+          ok_count < #batch
+        )
+        refresh(self)
       end
     elseif key == "c" then
       local pane = selected_pane_info(self)
@@ -715,10 +896,29 @@ function M.register(rex_api, settings)
       status_parts[#status_parts + 1] = "PAUSED"
     else
       local age = format_age_short(self.last_refresh_at, now_ts)
-      status_parts[#status_parts + 1] = age ~= "" and ("● " .. age) or "●"
+      local ms_part = self.last_refresh_ms and string.format(" %dms", self.last_refresh_ms) or ""
+      status_parts[#status_parts + 1] = (age ~= "" and ("● " .. age) or "●") .. ms_part
+    end
+    if type(snap.health) == "table" then
+      if snap.health.board_starved then
+        status_parts[#status_parts + 1] = "[!board]"
+      end
+      if snap.health.plugin_unhealthy then
+        status_parts[#status_parts + 1] = "[!plugin]"
+      end
     end
     if (self.bucket_filter or "all") ~= "all" then
       status_parts[#status_parts + 1] = "[" .. tostring(self.bucket_filter) .. "]"
+    end
+    if (self.sort_mode or "attention") ~= "attention" then
+      status_parts[#status_parts + 1] = "[sort:" .. tostring(self.sort_mode) .. "]"
+    end
+    local mark_count = 0
+    for _ in pairs(self.marked or {}) do
+      mark_count = mark_count + 1
+    end
+    if mark_count > 0 then
+      status_parts[#status_parts + 1] = string.format("[%d marked]", mark_count)
     end
     if self.search_active or (self.search_query or "") ~= "" then
       local cursor = self.search_active and "_" or ""
@@ -770,16 +970,17 @@ function M.register(rex_api, settings)
       return
     end
 
-    local visible = filter_panes(snap.panes or {}, self.bucket_filter or "all", self.search_query or "")
+    local visible = current_visible(self)
     local rows = {}
     local last_bucket = nil
     local selected_row = 1
     local selected_pane = nil
+    local show_bucket_headers = (self.sort_mode or "attention") == "attention"
 
     for _, item in ipairs(visible) do
       local pane = item.pane
       local idx = item.orig_idx
-      if pane.bucket ~= last_bucket then
+      if show_bucket_headers and pane.bucket ~= last_bucket then
         last_bucket = pane.bucket
         rows[#rows + 1] = { text = BUCKET_TITLES[pane.bucket] or tostring(pane.bucket) }
       end
@@ -787,8 +988,9 @@ function M.register(rex_api, settings)
       if is_sel then
         selected_pane = pane
       end
+      local is_marked = (self.marked and self.marked[pane_key(pane)] == true) or false
       rows[#rows + 1] = {
-        text = format_pane_row(pane, is_sel, width, now_ts),
+        text = format_pane_row(pane, is_sel, width, now_ts, is_marked),
         pane_idx = idx,
       }
       if is_sel then
@@ -799,10 +1001,10 @@ function M.register(rex_api, settings)
     local overlay_lines = {}
     if self.choice_active and self.choice_target then
       overlay_lines = build_choice_lines(self.choice_target)
-    elseif self.template_active and self.template_target then
-      overlay_lines = build_template_lines(self.template_target, quick_replies)
+    elseif self.template_active and self.template_targets then
+      overlay_lines = build_template_lines(self.template_targets, quick_replies)
     elseif self.show_detail and selected_pane then
-      overlay_lines = build_detail_lines(selected_pane)
+      overlay_lines = build_detail_lines(selected_pane, now_ts)
     end
     local overlay_reserved = #overlay_lines > 0 and math.min(#overlay_lines, math.max(2, math.floor(height / 3))) or 0
 
@@ -858,9 +1060,9 @@ function M.register(rex_api, settings)
     elseif self.search_active then
       footer = "type to filter  enter keep  esc clear"
     elseif width < 55 then
-      footer = "j/k n i/t/c/y o ? help"
+      footer = "j/k n i/t/c/y Y o ? help"
     else
-      footer = "j/k  n next  1-3/f filter  / search  i reply  t tpl  c/y choose  o focus  d detail  ? help"
+      footer = "j/k n 1-3/f s x mark i/t/c/y Y/T batch o d ? help"
     end
     screen:print(2, height, truncate(footer, width - 3))
   end
