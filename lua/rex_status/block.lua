@@ -155,6 +155,28 @@ local function build_detail_lines(pane)
   return lines
 end
 
+local function pane_label(pane)
+  if type(pane) ~= "table" then return "" end
+  if pane.session_label and pane.session_label ~= "" then
+    return tostring(pane.session_label)
+  end
+  return tostring(pane.session_id or "")
+end
+
+local function build_choice_lines(target)
+  if type(target) ~= "table" or type(target.choice) ~= "table" then return {} end
+  local lines = {}
+  local q = tostring(target.choice.question or "Choose an option:")
+  lines[#lines + 1] = string.format("CHOOSE (%s): %s", tostring(target.label or ""), q)
+  local opts = type(target.choice.options) == "table" and target.choice.options or {}
+  for i, opt in ipairs(opts) do
+    local num = opt.num or i
+    local suffix = opt.own and " (custom text)" or ""
+    lines[#lines + 1] = string.format("  [%s] %s%s", tostring(num), tostring(opt.label or ""), suffix)
+  end
+  return lines
+end
+
 local function build_help_lines()
   return {
     "KEYBINDINGS:",
@@ -162,6 +184,9 @@ local function build_help_lines()
     "  1 / 2 / 3      Jump to needs_you / working / quiet",
     "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
     "  /              Search panes (Esc clears, Enter keeps)",
+    "  i / m          Inline reply to selected pane",
+    "  c              Open inline choice picker (1-9 to send)",
+    "  o              Jump / focus selected pane",
     "  d / enter      Toggle selected pane detail drawer",
     "  g / r          Refresh now",
     "  p              Pause / resume auto-refresh",
@@ -207,6 +232,16 @@ function M.register(rex_api, settings)
     return visible
   end
 
+  local function selected_pane_info(self)
+    local panes = (self.snapshot and self.snapshot.panes) or {}
+    local cur = self.selected or 0
+    return panes[cur]
+  end
+
+  local function set_notice(self, text, is_error)
+    self.status_notice = { text = tostring(text or ""), is_error = is_error == true }
+  end
+
   local function refresh(self)
     self.refreshing = true
     local snap = triage.gather_triage(rex_api, {
@@ -217,8 +252,11 @@ function M.register(rex_api, settings)
     self.refreshing = false
     if snap then
       self.snapshot = snap
+      self.last_error = nil
       self.last_refresh_at = triage.now_epoch(rex_api)
       clamp_selection(self)
+    else
+      self.last_error = "Unable to query Rex sessions"
     end
   end
 
@@ -227,6 +265,13 @@ function M.register(rex_api, settings)
     self.bucket_filter = "all"
     self.search_query = ""
     self.search_active = false
+    self.reply_active = false
+    self.reply_text = ""
+    self.reply_target = nil
+    self.choice_active = false
+    self.choice_target = nil
+    self.status_notice = nil
+    self.last_error = nil
     self.show_detail = false
     self.show_help = false
     self.paused = false
@@ -248,6 +293,18 @@ function M.register(rex_api, settings)
     end
   end
 
+  local function append_ascii_char(buf, key, event)
+    if key == "backspace" then
+      return #buf > 0 and buf:sub(1, #buf - 1) or buf, true
+    end
+    local ch = (type(event) == "table" and type(event.text) == "string" and #event.text == 1 and event.text)
+      or (#key == 1 and key)
+    if ch and ch:byte(1) >= 32 and ch:byte(1) <= 126 then
+      return buf .. ch, true
+    end
+    return buf, false
+  end
+
   local function handle_search_key(self, key, event)
     if key == "escape" then
       if (self.search_query or "") ~= "" then
@@ -261,19 +318,104 @@ function M.register(rex_api, settings)
       self.search_active = false
       clamp_selection(self)
       return true
-    elseif key == "backspace" then
-      local q = self.search_query or ""
-      if #q > 0 then
-        self.search_query = q:sub(1, #q - 1)
-        clamp_selection(self)
+    end
+    local next_q, handled = append_ascii_char(self.search_query or "", key, event)
+    if handled then
+      self.search_query = next_q
+      clamp_selection(self)
+      return true
+    end
+    return false
+  end
+
+  local function handle_reply_key(self, key, event)
+    if key == "escape" then
+      self.reply_active = false
+      self.reply_text = ""
+      self.reply_target = nil
+      set_notice(self, "Reply cancelled", false)
+      return true
+    elseif key == "enter" or key == "return" then
+      local target = self.reply_target
+      local text = self.reply_text or ""
+      self.reply_active = false
+      self.reply_text = ""
+      self.reply_target = nil
+      if not target or text:match("^%s*$") then
+        set_notice(self, "Reply cancelled (empty)", false)
+        return true
+      end
+      local res = triage.dispatch_reply(rex_api, {
+        session_id = target.session_id,
+        block_id = target.block_id,
+        text = text,
+        expected_pid = target.pid,
+        expected_state = target.state,
+        expected_updated_at = target.updated_at,
+      })
+      if res and res.ok then
+        set_notice(self, "Sent reply to " .. tostring(target.label or target.session_id), false)
+        refresh(self)
+      else
+        local result = res and res.result or "failed"
+        local reason = res and res.reason or "dispatch failed"
+        set_notice(self, string.format("Reply %s: %s", tostring(result), tostring(reason)), true)
+        if result == "changed" or result == "blocked" or result == "gone" then
+          refresh(self)
+        end
       end
       return true
     end
-    local ch = (type(event) == "table" and type(event.text) == "string" and #event.text == 1 and event.text)
-      or (#key == 1 and key)
-    if ch and ch:byte(1) >= 32 and ch:byte(1) <= 126 then
-      self.search_query = (self.search_query or "") .. ch
-      clamp_selection(self)
+    local next_text, handled = append_ascii_char(self.reply_text or "", key, event)
+    if handled then
+      self.reply_text = next_text
+      return true
+    end
+    return false
+  end
+
+  local function handle_choice_key(self, key)
+    if key == "escape" or key == "c" then
+      self.choice_active = false
+      self.choice_target = nil
+      return true
+    end
+    local n = tonumber(key)
+    if n and n >= 1 and n <= 9 and math.floor(n) == n then
+      local target = self.choice_target
+      local opts = (target and type(target.choice) == "table" and type(target.choice.options) == "table")
+        and target.choice.options or {}
+      local chosen_opt = nil
+      for i, opt in ipairs(opts) do
+        if (tonumber(opt.num) or i) == n then
+          chosen_opt = opt
+          break
+        end
+      end
+      if not chosen_opt then
+        set_notice(self, string.format("Choice #%d unavailable", n), true)
+        return true
+      end
+      self.choice_active = false
+      self.choice_target = nil
+      local res = triage.dispatch_choice(rex_api, {
+        session_id = target.session_id,
+        block_id = target.block_id,
+        choice = n,
+        expected_prompt = target.choice.text,
+        expected_pid = target.pid,
+        expected_kind = target.choice.kind,
+        expected_updated_at = target.choice.updated_at or target.updated_at,
+      })
+      if res and res.ok then
+        set_notice(self, string.format("Sent choice #%d to %s", n, tostring(target.label or target.session_id)), false)
+        refresh(self)
+      else
+        local result = res and res.result or "failed"
+        local reason = res and res.reason or "dispatch failed"
+        set_notice(self, string.format("Choice %s: %s", tostring(result), tostring(reason)), true)
+        refresh(self)
+      end
       return true
     end
     return false
@@ -281,6 +423,14 @@ function M.register(rex_api, settings)
 
   function TriageBlock:key(event)
     local key = type(event) == "table" and tostring(event.key or "") or ""
+    if self.reply_active and handle_reply_key(self, key, event) then
+      if type(self.redraw) == "function" then self:redraw() end
+      return
+    end
+    if self.choice_active and handle_choice_key(self, key) then
+      if type(self.redraw) == "function" then self:redraw() end
+      return
+    end
     if self.search_active and handle_search_key(self, key, event) then
       if type(self.redraw) == "function" then self:redraw() end
       return
@@ -299,7 +449,9 @@ function M.register(rex_api, settings)
     if key == "?" then
       self.show_help = not self.show_help
     elseif key == "escape" then
-      if self.show_help then
+      if self.status_notice then
+        self.status_notice = nil
+      elseif self.show_help then
         self.show_help = false
       elseif self.show_detail then
         self.show_detail = false
@@ -337,6 +489,58 @@ function M.register(rex_api, settings)
     elseif key == "/" then
       self.search_active = true
       self.show_help = false
+    elseif key == "i" or key == "m" then
+      local pane = selected_pane_info(self)
+      if not pane then
+        set_notice(self, "No pane selected", true)
+      elseif not pane.can_reply then
+        local hint = pane.can_choose and "Pane is waiting for a choice (press c)" or "Cannot reply to selected pane"
+        set_notice(self, hint, true)
+      else
+        self.reply_active = true
+        self.reply_text = ""
+        self.reply_target = {
+          session_id = pane.session_id,
+          block_id = pane.block_id,
+          label = pane_label(pane),
+          pid = pane.pid,
+          state = pane.state,
+          updated_at = pane.updated_at,
+        }
+        self.show_help = false
+        self.status_notice = nil
+      end
+    elseif key == "c" then
+      local pane = selected_pane_info(self)
+      if not pane or not pane.can_choose or type(pane.choice) ~= "table"
+        or type(pane.choice.options) ~= "table" or #pane.choice.options == 0
+      then
+        set_notice(self, "No active choice prompt on selected pane", true)
+      else
+        self.choice_active = true
+        self.choice_target = {
+          session_id = pane.session_id,
+          block_id = pane.block_id,
+          label = pane_label(pane),
+          pid = pane.pid,
+          updated_at = pane.updated_at,
+          choice = pane.choice,
+        }
+        self.show_help = false
+        self.status_notice = nil
+      end
+    elseif key == "o" then
+      local pane = selected_pane_info(self)
+      if not pane then
+        set_notice(self, "No pane selected", true)
+      else
+        local res = triage.focus_pane(rex_api, { session_id = pane.session_id, block_id = pane.block_id })
+        if res and res.ok then
+          set_notice(self, "Focused " .. pane_label(pane), false)
+        else
+          set_notice(self, "Jump failed: " .. tostring(res and res.reason or "unavailable"), true)
+        end
+      end
     elseif key == "d" or key == "enter" or key == "return" or key == "space" then
       if vcount > 0 then
         self.show_detail = not self.show_detail
@@ -360,6 +564,8 @@ function M.register(rex_api, settings)
     local status_parts = {}
     if self.refreshing then
       status_parts[#status_parts + 1] = "↻"
+    elseif self.last_error then
+      status_parts[#status_parts + 1] = "ERR"
     elseif self.paused then
       status_parts[#status_parts + 1] = "PAUSED"
     else
@@ -440,9 +646,25 @@ function M.register(rex_api, settings)
       end
     end
 
-    local detail_lines = (self.show_detail and selected_pane) and build_detail_lines(selected_pane) or {}
-    local detail_reserved = #detail_lines > 0 and math.min(#detail_lines, math.max(2, math.floor(height / 3))) or 0
-    local avail = math.max(1, height - y - detail_reserved)
+    local overlay_lines = {}
+    if self.choice_active and self.choice_target then
+      overlay_lines = build_choice_lines(self.choice_target)
+    elseif self.show_detail and selected_pane then
+      overlay_lines = build_detail_lines(selected_pane)
+    end
+    local overlay_reserved = #overlay_lines > 0 and math.min(#overlay_lines, math.max(2, math.floor(height / 3))) or 0
+
+    local notice_line = nil
+    if self.reply_active and self.reply_target then
+      notice_line = string.format("Reply %s: %s_", tostring(self.reply_target.label or ""), tostring(self.reply_text or ""))
+    elseif self.status_notice and self.status_notice.text and self.status_notice.text ~= "" then
+      local prefix = self.status_notice.is_error and "(!) " or "✓ "
+      notice_line = prefix .. self.status_notice.text
+    elseif self.last_error and self.last_error ~= "" then
+      notice_line = "(!) " .. tostring(self.last_error)
+    end
+    local notice_reserved = (notice_line and height >= 5) and 1 or 0
+    local avail = math.max(1, height - y - overlay_reserved - notice_reserved)
 
     if #rows == 0 then
       if y < height then
@@ -462,21 +684,29 @@ function M.register(rex_api, settings)
       end
     end
 
-    if detail_reserved > 0 then
-      for i = 1, detail_reserved do
-        if y >= height then break end
-        screen:print(2, y, truncate(detail_lines[i], width - 3))
+    if overlay_reserved > 0 then
+      for i = 1, overlay_reserved do
+        if y >= height - notice_reserved then break end
+        screen:print(2, y, truncate(overlay_lines[i], width - 3))
         y = y + 1
       end
     end
 
+    if notice_reserved > 0 and y < height then
+      screen:print(2, height - 1, truncate(notice_line, width - 3))
+    end
+
     local footer
-    if self.search_active then
+    if self.reply_active then
+      footer = "enter send  backspace delete  esc cancel"
+    elseif self.choice_active then
+      footer = "1-9 send choice  esc/c cancel"
+    elseif self.search_active then
       footer = "type to filter  enter keep  esc clear"
     elseif width < 55 then
-      footer = "j/k f filter / search ? help"
+      footer = "j/k i/c/o f ? help"
     else
-      footer = "j/k move  1/2/3 jump  f filter  / search  d detail  p pause  g refresh  ? help"
+      footer = "j/k  1-3 jump  f filter  / search  i reply  c choose  o focus  d detail  p pause  g refresh  ? help"
     end
     screen:print(2, height, truncate(footer, width - 3))
   end
@@ -499,6 +729,12 @@ function M.register(rex_api, settings)
       description = "TOCTOU-safe numbered choice dispatch after re-reading the target prompt.",
       run = function(_, args)
         return triage.dispatch_choice(rex_api, args)
+      end,
+    },
+    focus = {
+      description = "Focus a target block or session in Rex.",
+      run = function(_, args)
+        return triage.focus_pane(rex_api, args)
       end,
     },
   }
