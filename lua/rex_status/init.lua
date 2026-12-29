@@ -147,6 +147,7 @@ function M.setup(opts, ctx)
         stale_days = opts.stale_days,
         away_min_seconds = opts.away_min_seconds,
         all_sessions = opts.all_sessions,
+        refresh_seconds = opts.refresh_seconds,
       },
     })
     block_registered = true

@@ -186,11 +186,20 @@ local saved_plugin, saved_action = rex.plugin, rex.action
 local reg_actions = {}
 rex.plugin = function(spec) registered_plugin = spec end
 rex.action = function(spec) reg_actions[spec.name] = spec end
-local setup_res = init_mod.setup({ stale_days = 3 }, { module_dir = "$ROOT" })
+local setup_res = init_mod.setup({ stale_days = 3, refresh_seconds = 12 }, { module_dir = "$ROOT" })
 rex.plugin, rex.action = saved_plugin, saved_action
 eq("setup registered block", setup_res.block_registered, true)
 eq("plugin module", registered_plugin.module, "rex_status.block")
+eq("plugin refresh_seconds", registered_plugin.settings.refresh_seconds, 12)
 assert(reg_actions.rex_status_triage and reg_actions.rex_status_reply and reg_actions.rex_status_choose, "missing actions")
+
+-- is_limit_text parity with bin/rex-pigeon-status LIMIT_RE
+eq("limit exceeded current quota", triage.is_limit_text("You exceeded your current quota, please check your plan."), true)
+eq("limit claude ai usage", triage.is_limit_text("Claude AI usage limit reached|1767225600"), true)
+eq("limit you have hit usage", triage.is_limit_text("You have hit your usage limit for this model."), true)
+eq("limit you have exhausted capacity", triage.is_limit_text("You have exhausted your model capacity."), true)
+eq("limit youve reached quota", triage.is_limit_text("You've reached your 5-hour quota."), true)
+eq("limit disk quota ignored", triage.is_limit_text("write failed: disk quota exceeded"), false)
 
 local mock_block_rex = {
   block_type = function(def) return { def = def } end,
