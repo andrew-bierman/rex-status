@@ -224,6 +224,12 @@ $probe" 2>&1)
 done
 out=$(cd "$ROOT" && CDPATH="$RUN/cdpath" HOME=$fakehome sh shell/install.sh bash)
 case $out in *"source '$ROOT/shell/rex-status.bash'"*) ok "install.sh ignores an exported CDPATH" ;; *) bad "install.sh with CDPATH" "$out" ;; esac
+if "$ROOT/shell/install.sh" --help >"$RUN/install.help" 2>"$RUN/install.help.err" &&
+  grep -Fq 'shell/install.sh [bash|zsh|fish]' "$RUN/install.help" && [ ! -s "$RUN/install.help.err" ]; then
+  ok "install.sh --help prints usage and exits 0"
+else
+  bad "install.sh --help" "$(cat "$RUN/install.help" "$RUN/install.help.err")"
+fi
 
 # A checkout below /home/user must not hide a leaked home path (/home/user is the placeholder).
 mkdir -p "$RUN/home/user/repo/tests/golden" "$RUN/home/user/repo/tests/fixtures"
