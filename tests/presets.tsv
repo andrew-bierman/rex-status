@@ -18,6 +18,7 @@ docker-padded.raw	docker
 docker-platform.raw	docker	
 pnpm-modules-prompt.raw	pnpm	
 docker-login.synthetic.raw	docker	
+docker-login-password.raw	docker	
 nix-build.synthetic.raw	nix	
 nix-allow.synthetic.raw	nix	
 npm-otp.synthetic.raw	npm	

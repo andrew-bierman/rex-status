@@ -71,6 +71,7 @@ progress = '\[(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
 progress = '^#[0-9]+ \[(?:[^\]\s]+ ){0,2} *(?P<done>[0-9]+)/(?P<total>[0-9]+)\]'
 blocked = [
   { pattern = '^Username:\s*$', kind = "auth", msg = "Docker registry username" },
+  { pattern = '^Password:\s*$', kind = "auth", msg = "Docker registry password" },
 ]
 
 # Terraform / OpenTofu. The apply approval and variable prompts both end in "Enter a value:",
