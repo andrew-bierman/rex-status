@@ -181,14 +181,21 @@ local function basename(path)
 end
 
 --- Resolve a directory or git worktree path (<repo>.worktrees/<branch> or real .git commondir)
---- back to { repo, branch, is_worktree }.
-function M.resolve_worktree(cwd)
+--- back to { repo, branch, is_worktree }. Optional cache table memoizes repeated cwds.
+function M.resolve_worktree(cwd, cache)
   if type(cwd) ~= "string" or cwd == "" then
     return { repo = nil, branch = nil, is_worktree = false }
+  end
+  if type(cache) == "table" and cache[cwd] ~= nil then
+    return cache[cwd]
   end
   local trimmed = cwd:gsub("/+$", "")
   if trimmed == "" then
     return { repo = nil, branch = nil, is_worktree = false }
+  end
+  if type(cache) == "table" and cache[trimmed] ~= nil then
+    cache[cwd] = cache[trimmed]
+    return cache[trimmed]
   end
 
   local path_repo, path_branch = trimmed:match("([^/]+)%.worktrees/([^/]+)")
@@ -267,7 +274,12 @@ function M.resolve_worktree(cwd)
   if repo == "" then repo = nil end
   local branch = head_known and git_branch or path_branch
   if branch == "" then branch = nil end
-  return { repo = repo, branch = branch, is_worktree = is_worktree }
+  local result = { repo = repo, branch = branch, is_worktree = is_worktree }
+  if type(cache) == "table" then
+    cache[cwd] = result
+    cache[trimmed] = result
+  end
+  return result
 end
 
 function M.format_repo_tag(repo, branch)
@@ -837,6 +849,121 @@ local function extract_process_info(proc_doc, root_pid)
   return harness, cwd, pid, is_bare_shell
 end
 
+local function tail_utf8_slice(content, max_bytes)
+  local tail = content
+  if #tail > max_bytes then
+    tail = tail:sub(-max_bytes)
+    local nl = tail:find("\n", 1, true)
+    if nl and nl < 512 then
+      tail = tail:sub(nl + 1)
+    else
+      local idx = 1
+      while idx <= #tail do
+        local b = tail:byte(idx)
+        if b < 128 or b >= 192 then break end
+        idx = idx + 1
+      end
+      if idx > 1 then tail = tail:sub(idx) end
+    end
+  end
+  return tail
+end
+
+local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache)
+  local bid = blk.block_id
+  local status = terminal_call(rex_api, sid, bid, "program_status", {})
+  local proc = terminal_call(rex_api, sid, bid, "process", {})
+  local root, bg = extract_root_and_bg(type(status) == "table" and status.records or {})
+  local root_pid = (root and type(root.owner) == "table" and type(root.owner.pid) == "number")
+    and root.owner.pid or nil
+  local proc_harness, cwd, pid, is_bare_shell = extract_process_info(proc, root_pid)
+  local ps_harness = root and (M.normalize_harness(root.effective_app) or M.normalize_harness(root.app)) or nil
+  local harness = ps_harness or proc_harness
+  local osc_state = root and root.state or nil
+  local exited_shell = proc_harness == nil
+    and (is_bare_shell or (type(proc) == "table" and proc.last_exit ~= nil and osc_state ~= "working"))
+
+  if not ((harness and not exited_shell) or include_all) then
+    return nil
+  end
+
+  local other = harness == nil or exited_shell
+  local osc_kind = root and root.kind or nil
+  local updated_at = root and root.updated_at or nil
+  local updated_epoch = M.parse_iso_epoch(updated_at, rex_api) or 0
+  local osc_msg = root and clean(root.msg or root.title) or ""
+  local pane_state = osc_state or (proc_harness and "working" or "idle")
+
+  local choice, ask_reason, ask_text = nil, nil, nil
+  if pane_state ~= "working" and not other then
+    if osc_msg ~= "" and M.is_limit_text(osc_msg) then
+      pane_state = "limit_hit"
+    else
+      local trim_content = nil
+      if osc_state == "blocked" and harness == "claude-code" and (osc_kind == "permission" or osc_kind == "question") then
+        local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true })
+        if type(fmt) == "table" and type(fmt.content) == "string" and fmt.id == nil then
+          trim_content = fmt.content
+          choice = M.read_choice_prompt(trim_content, osc_kind)
+          if choice then choice.at = updated_at end
+        end
+      end
+      if not choice then
+        local check_ask = osc_state ~= "blocked" and osc_state ~= "error"
+        if check_ask and osc_msg ~= "" then
+          ask_reason, ask_text = M.detect_ask(osc_msg)
+        end
+        if not ask_reason then
+          local raw_content = trim_content
+          if raw_content == nil then
+            local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true })
+            if type(fmt) == "table" and type(fmt.content) == "string" then
+              raw_content = fmt.content
+            end
+          end
+          if raw_content ~= nil then
+            local tail = tail_utf8_slice(raw_content, 4096)
+            if (osc_state ~= nil or proc_harness ~= nil) and M.is_limit_text(tail) then
+              pane_state = "limit_hit"
+            elseif check_ask then
+              ask_reason, ask_text = M.detect_ask(tail)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local wt = M.resolve_worktree(cwd or "", wt_cache)
+  local pane = {
+    session_id = sid,
+    session_label = clean(sess.label),
+    block_id = bid,
+    block_label = clean(blk.label),
+    harness = harness or "unknown",
+    other = other,
+    pid = pid,
+    state = pane_state,
+    kind = osc_kind,
+    ask_reason = ask_reason,
+    ask = nil,
+    choice = choice,
+    background_tasks = bg,
+    repo = wt.repo,
+    branch = wt.branch,
+    is_worktree = wt.is_worktree,
+    updated_at = updated_at,
+    updated_epoch = updated_epoch,
+  }
+  pane.bucket, pane.reason = M.classify_pane(pane, now, stale_seconds)
+  pane.ask = (choice and choice.question)
+    or ask_text
+    or (pane.bucket == "needs_you" and osc_msg ~= "" and osc_msg or nil)
+  pane.can_choose = choice ~= nil and osc_state == "blocked"
+  pane.can_reply = (not other) and pane_state ~= "exited" and osc_state ~= "blocked" and harness ~= "opencode"
+  return pane
+end
+
 --- Gather and classify live Rex panes into attention-sorted 3-bucket triage output.
 function M.gather_triage(rex_api, opts, state)
   opts = type(opts) == "table" and opts or {}
@@ -851,6 +978,7 @@ function M.gather_triage(rex_api, opts, state)
     return nil, "unable to list Rex sessions"
   end
 
+  local wt_cache = {}
   local panes = {}
   for _, sess in ipairs(ls.sessions) do
     local sid = type(sess) == "table" and sess.session_id or nil
@@ -861,101 +989,10 @@ function M.gather_triage(rex_api, opts, state)
         if type(blk) == "table" and type(blk.block_id) == "string"
           and (blk.creator_name == nil or blk.creator_name == "com.superlogical.terminal")
         then
-          local bid = blk.block_id
-          local status = terminal_call(rex_api, sid, bid, "program_status", {})
-          local proc = terminal_call(rex_api, sid, bid, "process", {})
-          local root, bg = extract_root_and_bg(type(status) == "table" and status.records or {})
-          local root_pid = (root and type(root.owner) == "table" and type(root.owner.pid) == "number")
-            and root.owner.pid or nil
-          local proc_harness, cwd, pid, is_bare_shell = extract_process_info(proc, root_pid)
-          local ps_harness = root and (M.normalize_harness(root.effective_app) or M.normalize_harness(root.app)) or nil
-          local harness = ps_harness or proc_harness
-          local osc_state = root and root.state or nil
-          local exited_shell = proc_harness == nil
-            and (is_bare_shell or (type(proc) == "table" and proc.last_exit ~= nil and osc_state ~= "working"))
-
-          if (harness and not exited_shell) or include_all then
-            local other = harness == nil or exited_shell
-            local osc_kind = root and root.kind or nil
-            local updated_at = root and root.updated_at or nil
-            local updated_epoch = M.parse_iso_epoch(updated_at, rex_api) or 0
-            local osc_msg = root and clean(root.msg or root.title) or ""
-            local pane_state = osc_state or (proc_harness and "working" or (is_bare_shell and "idle" or "idle"))
-
-            local choice, ask_reason, ask_text = nil, nil, nil
-            if pane_state ~= "working" and not other then
-              if osc_msg ~= "" and M.is_limit_text(osc_msg) then
-                pane_state = "limit_hit"
-              else
-                if osc_state == "blocked" and harness == "claude-code" and (osc_kind == "permission" or osc_kind == "question") then
-                  local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true })
-                  if type(fmt) == "table" and type(fmt.content) == "string" and fmt.id == nil then
-                    choice = M.read_choice_prompt(fmt.content, osc_kind)
-                    if choice then choice.at = updated_at end
-                  end
-                end
-                if not choice then
-                  local check_ask = osc_state ~= "blocked" and osc_state ~= "error"
-                  if check_ask and osc_msg ~= "" then
-                    ask_reason, ask_text = M.detect_ask(osc_msg)
-                  end
-                  if not ask_reason then
-                    local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true })
-                    if type(fmt) == "table" and type(fmt.content) == "string" then
-                      local tail = fmt.content
-                      if #tail > 4096 then
-                        tail = tail:sub(-4096)
-                        local nl = tail:find("\n", 1, true)
-                        if nl and nl < 512 then
-                          tail = tail:sub(nl + 1)
-                        else
-                          local idx = 1
-                          while idx <= #tail do
-                            local b = tail:byte(idx)
-                            if b < 128 or b >= 192 then break end
-                            idx = idx + 1
-                          end
-                          if idx > 1 then tail = tail:sub(idx) end
-                        end
-                      end
-                      if (osc_state ~= nil or proc_harness ~= nil) and M.is_limit_text(tail) then
-                        pane_state = "limit_hit"
-                      elseif check_ask then
-                        ask_reason, ask_text = M.detect_ask(tail)
-                      end
-                    end
-                  end
-                end
-              end
-            end
-
-            local wt = M.resolve_worktree(cwd or "")
-            local pane = {
-              session_id = sid,
-              session_label = clean(sess.label),
-              block_id = bid,
-              block_label = clean(blk.label),
-              harness = harness or "unknown",
-              other = other,
-              pid = pid,
-              state = pane_state,
-              kind = osc_kind,
-              ask_reason = ask_reason,
-              ask = nil,
-              choice = choice,
-              background_tasks = bg,
-              repo = wt.repo,
-              branch = wt.branch,
-              is_worktree = wt.is_worktree,
-              updated_at = updated_at,
-              updated_epoch = updated_epoch,
-            }
-            pane.bucket, pane.reason = M.classify_pane(pane, now, stale_seconds)
-            pane.ask = (choice and choice.question)
-              or ask_text
-              or (pane.bucket == "needs_you" and osc_msg ~= "" and osc_msg or nil)
-            pane.can_choose = choice ~= nil and osc_state == "blocked"
-            pane.can_reply = (not other) and pane_state ~= "exited" and osc_state ~= "blocked" and harness ~= "opencode"
+          local pane = inspect_triage_pane(
+            rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache
+          )
+          if pane then
             panes[#panes + 1] = pane
           end
         end

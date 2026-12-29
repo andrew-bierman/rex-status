@@ -40,6 +40,8 @@ REX_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 10
 DEFAULT_IO_WORKERS = 8
 _GIT_CACHE_LOCK = threading.Lock()
+_GIT_CACHE_COND = threading.Condition()
+_GIT_CACHE_INFLIGHT: dict[int, set[str]] = {}
 
 VALID_STATES = frozenset({"working", "idle", "limit_hit", "limit_reset", "exited"})
 VALID_KINDS = frozenset(
@@ -927,6 +929,9 @@ def inspect_session(
     return best
 
 
+_ORIGINAL_INSPECT_SESSION = inspect_session
+
+
 def session_matches_watch(session_id: str, watch: list[str]) -> bool:
     """Return True if watch is empty or session_id matches an exact ID or suffix."""
     if not watch:
@@ -935,6 +940,61 @@ def session_matches_watch(session_id: str, watch: list[str]) -> bool:
         if session_id == pat or session_id.endswith(pat):
             return True
     return False
+
+
+def _collect_terminal_blocks(
+    rex_bin: str,
+    sessions_list: list,
+    *,
+    watch: list[str] | None = None,
+) -> tuple[
+    list[tuple[str, str, list[tuple[str, str]] | None]],
+    list[tuple[str, str, str, str]],
+]:
+    """List terminal blocks across active sessions in parallel.
+
+    Returns (session_entries, block_targets) where:
+    - session_entries: [(sid, session_label, [(bid, block_label), ...] | None)]
+      (None indicates `rex block ls` failed or returned malformed output).
+    - block_targets: flat [(sid, session_label, bid, block_label), ...] across readable sessions.
+    """
+    session_rows: list[tuple[str, str]] = []
+    for row in sessions_list:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("session_id")
+        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+            continue
+        if watch and not session_matches_watch(sid, watch):
+            continue
+        session_rows.append((sid, _clean_inline(row.get("label"))))
+
+    session_blocks = _parallel_map(
+        lambda item: (item[0], item[1], run_rex_json(rex_bin, "block", "ls", "-s", item[0], "--json")),
+        session_rows,
+    )
+
+    session_entries: list[tuple[str, str, list[tuple[str, str]] | None]] = []
+    block_targets: list[tuple[str, str, str, str]] = []
+    for sid, session_label, blocks_doc in session_blocks:
+        blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
+        if not isinstance(blocks, list):
+            session_entries.append((sid, session_label, None))
+            continue
+        term_blocks: list[tuple[str, str]] = []
+        for blk in blocks:
+            if not isinstance(blk, dict):
+                continue
+            bid = blk.get("block_id")
+            if not isinstance(bid, str) or not bid:
+                continue
+            if blk.get("creator_name", "com.superlogical.terminal") != "com.superlogical.terminal":
+                continue
+            blabel = _clean_inline(blk.get("label"))
+            term_blocks.append((bid, blabel))
+            block_targets.append((sid, session_label, bid, blabel))
+        session_entries.append((sid, session_label, term_blocks))
+    return session_entries, block_targets
 
 
 def evaluate_once(
@@ -974,35 +1034,82 @@ def evaluate_once(
 
     active_ids: set[str] = set()
     events: list[dict] = []
-    target_sessions: list[tuple[str, dict | None]] = []
-
-    for row in sessions_list:
-        if not isinstance(row, dict):
-            continue
-        sid = row.get("session_id")
-        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
-            continue
-        if not session_matches_watch(sid, watch):
-            continue
-        active_ids.add(sid)
-        target_sessions.append((sid, tracked.get(sid)))
-
-    inspected_rows = _parallel_map(
-        lambda item: (
-            item[0],
-            item[1],
-            inspect_session(
-                rex_bin,
+    if inspect_session is not _ORIGINAL_INSPECT_SESSION:
+        target_sessions: list[tuple[str, dict | None]] = []
+        for row in sessions_list:
+            if not isinstance(row, dict):
+                continue
+            sid = row.get("session_id")
+            if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+                continue
+            if not session_matches_watch(sid, watch):
+                continue
+            active_ids.add(sid)
+            target_sessions.append((sid, tracked.get(sid)))
+        inspected_rows = _parallel_map(
+            lambda item: (
                 item[0],
                 item[1],
+                inspect_session(
+                    rex_bin,
+                    item[0],
+                    item[1],
+                    quotas,
+                    now,
+                    include_all_sessions=include_all_sessions,
+                    allow_capture=allow_capture,
+                ),
+            ),
+            target_sessions,
+        )
+    else:
+        session_entries, block_targets = _collect_terminal_blocks(
+            rex_bin, sessions_list, watch=watch
+        )
+        for sid, _label, _blocks in session_entries:
+            active_ids.add(sid)
+
+        block_results = _parallel_map(
+            lambda target: inspect_block(
+                rex_bin,
+                target[0],
+                target[2],
+                tracked.get(target[0]),
                 quotas,
                 now,
                 include_all_sessions=include_all_sessions,
                 allow_capture=allow_capture,
             ),
-        ),
-        target_sessions,
-    )
+            block_targets,
+        )
+        by_session: dict[str, list[tuple[str, str, str | None] | None]] = {}
+        for (sid, _slabel, _bid, _blabel), res in zip(block_targets, block_results):
+            by_session.setdefault(sid, []).append(res)
+
+        inspected_rows = []
+        for sid, _slabel, term_blocks in session_entries:
+            prev = tracked.get(sid)
+            if term_blocks is None:
+                inspected = None
+            elif not term_blocks:
+                inspected = (
+                    (prev.get("harness", "unknown"), "exited", None) if prev else None
+                )
+            else:
+                raw_res = by_session.get(sid, [])
+                valid_res = [r for r in raw_res if r is not None]
+                if not valid_res:
+                    inspected = None
+                else:
+                    best = max(
+                        valid_res,
+                        key=lambda r: (STATE_PRIORITY.get(r[1], -1), 1 if r[2] else 0),
+                    )
+                    if best[1] == "exited" and len(valid_res) < len(term_blocks):
+                        inspected = None
+                    else:
+                        inspected = best
+            inspected_rows.append((sid, prev, inspected))
 
     for sid, prev, inspected in inspected_rows:
         if inspected is None:
@@ -1515,43 +1622,90 @@ def _text_matches_repo(text: str, repo: str) -> bool:
     return False
 
 
-def _git_info_for_cwd(cwd: str, git_cache: dict[str, tuple[str | None, str]]) -> tuple[str | None, str]:
-    """Return (origin_slug, branch_name) for cwd, memoized in git_cache."""
-    with _GIT_CACHE_LOCK:
+def _read_origin_slug_from_git_config(config_path: Path) -> str | None:
+    """Read [remote \"origin\"] url from a .git/config file without spawning git."""
+    try:
+        lines = config_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    in_origin = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("["):
+            in_origin = line.lower() == '[remote "origin"]'
+            continue
+        if in_origin and "=" in line:
+            key, val = line.split("=", 1)
+            if key.strip().lower() == "url":
+                return _parse_github_repo_slug(val.strip())
+    return None
+
+
+def _git_info_for_cwd(
+    cwd: str,
+    git_cache: dict[str, tuple[str | None, str]],
+    *,
+    need_branch: bool = True,
+) -> tuple[str | None, str]:
+    """Return (origin_slug, branch_name) for cwd, singleflight-memoized in git_cache."""
+    cache_id = id(git_cache)
+    with _GIT_CACHE_COND:
+        inflight = _GIT_CACHE_INFLIGHT.setdefault(cache_id, set())
+        while cwd in inflight:
+            _GIT_CACHE_COND.wait()
         if cwd in git_cache:
-            return git_cache[cwd]
+            cached_slug, cached_branch = git_cache[cwd]
+            if not need_branch or cached_branch:
+                return cached_slug, cached_branch
+        inflight.add(cwd)
+
     origin_slug: str | None = None
     branch = ""
-    if os.path.isdir(cwd):
-        try:
-            rem = subprocess.run(
-                ["git", "-C", cwd, "remote", "get-url", "origin"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=2,
-            )
-            if rem.returncode == 0:
-                origin_slug = _parse_github_repo_slug(rem.stdout)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            br = subprocess.run(
-                ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=2,
-            )
-            if br.returncode == 0:
-                branch = br.stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    result = (origin_slug, branch)
-    with _GIT_CACHE_LOCK:
-        git_cache[cwd] = result
+    try:
+        if os.path.isdir(cwd):
+            try:
+                rem = subprocess.run(
+                    ["git", "-C", cwd, "remote", "get-url", "origin"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=2,
+                )
+                if rem.returncode == 0:
+                    origin_slug = _parse_github_repo_slug(rem.stdout)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if need_branch:
+                try:
+                    br = subprocess.run(
+                        ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=2,
+                    )
+                    if br.returncode == 0:
+                        branch = br.stdout.strip()
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    finally:
+        with _GIT_CACHE_COND:
+            if cwd in git_cache:
+                prev_slug, prev_branch = git_cache[cwd]
+                result = (origin_slug or prev_slug, branch or prev_branch)
+            else:
+                result = (origin_slug, branch)
+            git_cache[cwd] = result
+            inflight_set = _GIT_CACHE_INFLIGHT.get(cache_id)
+            if inflight_set is not None:
+                inflight_set.discard(cwd)
+                if not inflight_set:
+                    _GIT_CACHE_INFLIGHT.pop(cache_id, None)
+            _GIT_CACHE_COND.notify_all()
     return result
 
 
@@ -1673,11 +1827,19 @@ def resolve_worktree_repo(
                 elif head_known:
                     git_repo = top.name or None
 
-        cache = git_cache if git_cache is not None else {}
-        origin_slug, cached_branch = _git_info_for_cwd(cleaned_cwd, cache)
-        if not head_known and cached_branch and cached_branch != "HEAD":
-            git_branch = cached_branch
-            head_known = True
+                config_dir = common_dir if (common_file.is_file() and common_dir is not None) else git_dir
+                origin_slug = _read_origin_slug_from_git_config(config_dir / "config")
+
+        if origin_slug is None or not head_known:
+            cache = git_cache if git_cache is not None else {}
+            fallback_slug, cached_branch = _git_info_for_cwd(
+                cleaned_cwd, cache, need_branch=not head_known
+            )
+            if origin_slug is None:
+                origin_slug = fallback_slug
+            if not head_known and cached_branch and cached_branch != "HEAD":
+                git_branch = cached_branch
+                head_known = True
 
     repo_name = (
         git_repo
@@ -1776,24 +1938,14 @@ def inspect_board_sessions(
     # A session whose blocks could not be listed still owns idle timers we cannot attribute.
     listing_complete = True
 
-    session_rows: list[tuple[str, str]] = []
-    for row in ls_doc["sessions"]:
-        if not isinstance(row, dict):
-            continue
-        sid = row.get("session_id")
-        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
-            continue
-        session_rows.append((sid, str(row.get("label") or "")))
-
-    session_blocks = _parallel_map(
-        lambda item: (item[0], item[1], run_rex_json(rex_bin, "block", "ls", "-s", item[0], "--json")),
-        session_rows,
+    session_entries, raw_targets = _collect_terminal_blocks(
+        rex_bin, ls_doc["sessions"]
     )
 
     block_targets: list[tuple[str, str, int | None, str, str]] = []
-    for sid, session_label, blocks_doc in session_blocks:
-        blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
-        if not isinstance(blocks, list):
+    sess_idle_cache: dict[str, int | None] = {}
+    for sid, session_label, term_blocks in session_entries:
+        if term_blocks is None:
             listing_complete = False
             unreadable = True
             working_repos.update(map_block_to_repos(None, session_label, "", repos, git_cache))
@@ -1803,18 +1955,11 @@ def inspect_board_sessions(
         sess_idle_epoch: int | None = None
         if isinstance(sess_entry, dict) and sess_entry.get("state") == "idle":
             sess_idle_epoch = parse_iso_epoch(sess_entry.get("state_changed_at"))
+        sess_idle_cache[sid] = sess_idle_epoch
 
-        for blk in blocks:
-            if not isinstance(blk, dict):
-                continue
-            bid = blk.get("block_id")
-            if not isinstance(bid, str) or not bid:
-                continue
-            if blk.get("creator_name", "com.superlogical.terminal") != "com.superlogical.terminal":
-                continue
-            seen_blocks.add(bid)
-            block_label = str(blk.get("label") or "")
-            block_targets.append((sid, session_label, sess_idle_epoch, bid, block_label))
+    for sid, session_label, bid, block_label in raw_targets:
+        seen_blocks.add(bid)
+        block_targets.append((sid, session_label, sess_idle_cache.get(sid), bid, block_label))
 
     block_rpcs = _parallel_map(
         lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
@@ -3327,36 +3472,9 @@ def collect_triage_snapshot(
     git_cache: dict[str, tuple[str | None, str]] = {}
     panes: list[dict] = []
 
-    session_rows: list[tuple[str, str]] = []
-    for row in sessions_list:
-        if not isinstance(row, dict):
-            continue
-        sid = row.get("session_id")
-        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
-            continue
-        if not session_matches_watch(sid, watch):
-            continue
-        session_rows.append((sid, _clean_inline(row.get("label"))))
-
-    session_blocks = _parallel_map(
-        lambda item: (item[0], item[1], run_rex_json(rex_bin, "block", "ls", "-s", item[0], "--json")),
-        session_rows,
+    _session_entries, block_targets = _collect_terminal_blocks(
+        rex_bin, sessions_list, watch=watch
     )
-
-    block_targets: list[tuple[str, str, str, str]] = []
-    for sid, session_label, blocks_doc in session_blocks:
-        blocks = blocks_doc.get("blocks") if isinstance(blocks_doc, dict) else None
-        if not isinstance(blocks, list):
-            continue
-        for blk in blocks:
-            if not isinstance(blk, dict):
-                continue
-            bid = blk.get("block_id")
-            if not isinstance(bid, str) or not bid:
-                continue
-            if blk.get("creator_name", "com.superlogical.terminal") != "com.superlogical.terminal":
-                continue
-            block_targets.append((sid, session_label, bid, _clean_inline(blk.get("label"))))
 
     block_rpcs = _parallel_map(
         lambda target: _fetch_block_rpcs(rex_bin, target[0], target[2]),

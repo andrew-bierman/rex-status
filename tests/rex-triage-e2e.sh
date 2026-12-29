@@ -445,6 +445,27 @@ focus_err = "method_not_found"
 icls.key(iinst, { key = "o" })
 assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Focused beta", 1, true), "expected focus notice")
 eq("focus method fallback", icls.methods.focus.run(iinst, { session_id = "s-work", block_id = "b2" }).result, "focused")
+-- Pressing t opens quick-reply templates and pressing 1 sends template
+icls.key(iinst, { key = "t" })
+assert(iinst.template_active, "expected template_active")
+local tpl_printed = {}
+icls.draw(iinst, { width = 90, height = 20, print = function(_, _, _, s) tpl_printed[#tpl_printed + 1] = s end })
+local tpl_dump = table.concat(tpl_printed, "\n")
+assert(tpl_dump:find("QUICK REPLY (beta):", 1, true) ~= nil, "expected quick-reply overlay")
+assert(tpl_dump:find("[1:NEEDS YOU", 1, true) ~= nil, "expected bucket summary bar")
+icls.key(iinst, { key = "1" })
+assert(not iinst.template_active, "expected template_active cleared after dispatch")
+assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Sent reply to beta", 1, true), "expected sent template reply notice")
+-- Pressing n jumps back to needs_you pane (alpha) and y quick-approves choice #1
+icls.key(iinst, { key = "n" })
+eq("n jumped to needs_you", iinst.selected, 1)
+icls.key(iinst, { key = "y" })
+assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Approved #1 on alpha", 1, true), "expected quick-approve notice")
+-- resolve_worktree memoizes repeated cwd lookups in cache table
+local wt_cache = {}
+local wt_cached_1 = triage.resolve_worktree("/home/user/Code/rex-status.worktrees/feat-x/lua", wt_cache)
+local wt_cached_2 = triage.resolve_worktree("/home/user/Code/rex-status.worktrees/feat-x/lua", wt_cache)
+assert(wt_cached_1 == wt_cached_2, "expected cached worktree table identity")
 -- Error summary when gather_triage returns nil
 local err_cls = block_mod.register({
   block_type = function(def) return { def = def } end,
