@@ -70,6 +70,9 @@ eq("bang text", t1, "Run \`! sh deploy.sh\`")
 local r_chrome, t_chrome = triage.detect_ask("Shall I merge now?\n" .. string.rep("═", 20) .. "\nshift+tab to cycle\n")
 eq("chrome stripped reason", r_chrome, "question")
 eq("chrome stripped text", t_chrome, "Shall I merge now?")
+local r_codex, t_codex = triage.detect_ask("Should I run the suite?\n› \n")
+eq("codex prompt stripped reason", r_codex, "question")
+eq("codex prompt stripped text", t_codex, "Should I run the suite?")
 
 -- Choice prompt parser
 local rule = string.rep("─", 50)
@@ -302,6 +305,30 @@ local wt_empty = triage.resolve_worktree(empty_wt .. "/checkout")
 eq("empty commondir repo", wt_empty.repo, "repo")
 eq("empty commondir branch", wt_empty.branch, "fix-commondir")
 eq("empty commondir is_worktree", wt_empty.is_worktree, true)
+
+-- gather_triage: login shell (-zsh) is treated as bare shell (exited/other), not active agent
+local login_shell_rex = {
+  call = function(method)
+    if method == "session.list" then
+      return { sessions = { { session_id = "s-login", label = "Login" } } }
+    elseif method == "session.attach" then
+      return {}
+    elseif method == "session.list_blocks" then
+      return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } }
+    elseif method == "com.superlogical.terminal.program_status" then
+      return { records = { { state = "done", app = "codex", msg = "Finished", updated_at = "2026-12-27T10:00:00Z" } } }
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "-zsh", pid = 42 } }
+    elseif method == "com.superlogical.terminal.format" then
+      return { content = "user@host % " }
+    end
+    return {}
+  end,
+}
+local login_snap = triage.gather_triage(login_shell_rex, { all_sessions = true, now = 1798365600 }, {})
+eq("login shell count", #login_snap.panes, 1)
+eq("login shell other", login_snap.panes[1].other, true)
+eq("login shell bucket", login_snap.panes[1].bucket, "quiet")
 
 -- gather_triage: error/blocked panes with limit-hit tail promote to limit_hit, and quiet/working panes do not set ask
 local limit_mock_rex = {
