@@ -24,7 +24,9 @@ while [ $# -gt 0 ]; do
     -R | --repo)
       [ -n "${2:-}" ] || { echo "ci-wait: $1 needs OWNER/REPO" >&2; exit 2; }
       repo=(-R "$2"); shift ;;
+    --repo=) echo "ci-wait: --repo needs OWNER/REPO" >&2; exit 2 ;;
     --repo=?*) repo=(-R "${1#--repo=}") ;;
+    --) shift; [ $# -gt 0 ] && target=$1; break ;;
     -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
     -*) echo "ci-wait: unknown option $1" >&2; exit 2 ;;
     *) target=$1 ;;
