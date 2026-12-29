@@ -27,6 +27,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
+        if self.server.drop_reused and getattr(self, "served", False):
+            # Hang up on a reused connection without answering it.
+            self.close_connection = True
+            return
+        self.served = True
         code, payload, headers = self.server.replies[self.path]
         if code == "slow":
             self.send_response(200)
@@ -41,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        headers = {"Content-Type": "application/json", **headers}
         self.send_header("Content-Length", str(len(body)))
         for name, value in headers.items():
             self.send_header(name, value)
@@ -68,6 +73,7 @@ class StatusTests(unittest.TestCase):
             "root_conversation_id": PRIVATE, "usage": {"secret": PRIVATE},
         }
         self.server.requests = []
+        self.server.drop_reused = False
         self.server.replies = {
             "/openapi.json": (200, {"paths": {
                 "/v1/sessions/{session_id}": {"get": {"parameters": self.parameters}},
@@ -147,21 +153,20 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["id"], ID)
 
     def test_non_json_content_type_rejected(self):
-        self.server.replies[SNAPSHOT] = (
-            200, f"<html>{PRIVATE}</html>".encode(), {"Content-Type": "text/html; charset=utf-8"},
-        )
+        # The body is a valid snapshot, so only the content type can reject it.
+        self.server.replies[SNAPSHOT] = (200, self.snapshot, {"Content-Type": "text/html; charset=utf-8"})
         self.assert_error(self.call(), 3)
 
     def test_keep_alive_remote_disconnected_reconnects(self):
-        # Simulate an HTTP/1.0-style server closing the socket after /openapi.json.
-        self.server.replies["/openapi.json"] = (
-            200,
-            {"paths": {"/v1/sessions/{session_id}": {"get": {"parameters": self.parameters}}}},
-            {"Connection": "close"},
-        )
+        class KeepAlive(Handler):
+            protocol_version = "HTTP/1.1"
+
+        self.server.RequestHandlerClass = KeepAlive
+        self.server.drop_reused = True
         result = self.call()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.server.requests, ["/openapi.json", SNAPSHOT])
+        # The snapshot is asked for twice: dropped on the reused connection, then retried.
+        self.assertEqual(self.server.requests, ["/openapi.json", SNAPSHOT, SNAPSHOT])
         self.assertEqual(json.loads(result.stdout)["id"], ID)
 
     def test_openapi_gate(self):
