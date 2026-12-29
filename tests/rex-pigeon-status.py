@@ -3643,6 +3643,281 @@ class ParallelIOTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertEqual(len(calls), count_after_eval, "expected zero extra rex RPCs when scan_cache is populated")
 
+    def test_discover_portfolio_repos_ttl_cache_and_main_persistence(self):
+        gh_calls: list[list[str]] = []
+
+        def fake_cmd(cmd, **kwargs):
+            gh_calls.append(list(cmd))
+            if cmd[1:3] == ["repo", "list"]:
+                return [
+                    {"nameWithOwner": "andrew-bierman/rex-alpha", "isArchived": False},
+                    {"nameWithOwner": "andrew-bierman/rex-old", "isArchived": True},
+                    {"nameWithOwner": "andrew-bierman/other", "isArchived": False},
+                ]
+            return []
+
+        det_state: dict = {}
+        now = 1797538000.0
+        with mock.patch.object(MOD, "_run_cmd_json", side_effect=fake_cmd):
+            repos1 = MOD.discover_portfolio_repos(
+                "gh", "andrew-bierman", ["andrew-bierman/shale"], det_state=det_state, now=now, cache_ttl_s=600
+            )
+            self.assertEqual(len(gh_calls), 1)
+            self.assertIn("andrew-bierman/rex-alpha", repos1)
+            self.assertEqual(det_state["discovered_repos"]["discovered_at"], int(now))
+
+            # Within TTL: zero extra `gh repo list` calls.
+            repos2 = MOD.discover_portfolio_repos(
+                "gh", "andrew-bierman", ["andrew-bierman/shale"], det_state=det_state, now=now + 300, cache_ttl_s=600
+            )
+            self.assertEqual(repos2, repos1)
+            self.assertEqual(len(gh_calls), 1)
+
+            # Past TTL: refreshes via `gh repo list`.
+            MOD.discover_portfolio_repos(
+                "gh", "andrew-bierman", ["andrew-bierman/shale"], det_state=det_state, now=now + 601, cache_ttl_s=600
+            )
+            self.assertEqual(len(gh_calls), 2)
+
+        # Verify main() round-trips `discovered_repos` into pigeon-detectors-state.json.
+        state_dir = self.root / "main-discover-state"
+        secret_file = self.root / "secret"
+        secret_file.write_text("s" * 32, encoding="utf-8")
+        os.chmod(secret_file, 0o600)
+        cfg_file = self.root / "pigeon.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "board_starved": {
+                        "repos": ["andrew-bierman/shale"],
+                        "discover_rex_repos": True,
+                        "project_number": 0,
+                    },
+                    "plugins_health": {"disabled": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        main_gh_calls: list[list[str]] = []
+
+        def fake_main_gh(cmd, **kwargs):
+            main_gh_calls.append(list(cmd))
+            if cmd[1:3] == ["repo", "list"]:
+                return [{"nameWithOwner": "andrew-bierman/rex-persisted", "isArchived": False}]
+            return []
+
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+             mock.patch.object(MOD, "run_rex_json", return_value={"sessions": []}), \
+             mock.patch.object(MOD, "_run_cmd_json", side_effect=fake_main_gh), \
+             mock.patch.object(MOD, "post_signed_event", return_value="delivered"):
+            rc1 = MOD.main([
+                "--config", str(cfg_file),
+                "--state-dir", str(state_dir),
+                "--secret-file", str(secret_file),
+                "--source-url", "https://pigeon.example.test/api/sources/x/y",
+                "--host", "testhost",
+                "--gh-bin", "gh",
+            ])
+            self.assertEqual(rc1, 0)
+            saved_det = MOD.load_detector_state(state_dir)
+            self.assertIn("discovered_repos", saved_det)
+            self.assertEqual(saved_det["discovered_repos"]["repos"], ["andrew-bierman/rex-persisted"])
+            repo_list_count_1 = sum(1 for c in main_gh_calls if c[1:3] == ["repo", "list"])
+            self.assertEqual(repo_list_count_1, 1)
+
+            # Second main() run reuses persisted `discovered_repos` with zero extra `gh repo list`.
+            rc2 = MOD.main([
+                "--config", str(cfg_file),
+                "--state-dir", str(state_dir),
+                "--secret-file", str(secret_file),
+                "--source-url", "https://pigeon.example.test/api/sources/x/y",
+                "--host", "testhost",
+                "--gh-bin", "gh",
+            ])
+            self.assertEqual(rc2, 0)
+            repo_list_count_2 = sum(1 for c in main_gh_calls if c[1:3] == ["repo", "list"])
+            self.assertEqual(repo_list_count_2, 1)
+
+    def test_collect_quotas_cached_ttl_expiry_and_exhausted_reset_invalidation(self):
+        state_dir = self.root / "quota-state"
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        now = 1797538000.0
+        reset_at = int(now + 20)
+        reset_iso = MOD.utc_iso(reset_at)
+        calls = 0
+
+        def fake_subproc(cmd, **_kwargs):
+            nonlocal calls
+            calls += 1
+            payload = {
+                "providers": [
+                    {
+                        "ProviderID": "claude",
+                        "Primary": {"usedPercentage": 100.0 if calls == 1 else 12.0, "resetsAt": reset_iso if calls == 1 else MOD.utc_iso(now + 3600)},
+                    }
+                ]
+            }
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        with mock.patch.object(MOD.shutil, "which", lambda name: "/usr/bin/usagebar" if name == "usagebar" else None), \
+             mock.patch.object(MOD.subprocess, "run", side_effect=fake_subproc):
+            q1 = MOD.collect_quotas_cached(now, state_dir, ttl_s=60)
+            self.assertEqual(calls, 1)
+            self.assertEqual(q1, {"claude": (100.0, reset_at)})
+            cache_file = state_dir / "pigeon-quota-cache.json"
+            self.assertTrue(cache_file.is_file())
+            self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
+
+            # Warm hit before reset_at: zero subprocess spawns.
+            q2 = MOD.collect_quotas_cached(now + 10, state_dir, ttl_s=60)
+            self.assertEqual(calls, 1)
+            self.assertEqual(q2, {"claude": (100.0, reset_at)})
+
+            # Once reset_at passes on an exhausted provider, invalidate immediately (even within 60s TTL).
+            q3 = MOD.collect_quotas_cached(now + 25, state_dir, ttl_s=60)
+            self.assertEqual(calls, 2)
+            self.assertEqual(q3["claude"][0], 12.0)
+
+            # Corrupt cache file falls back cleanly to live probe.
+            cache_file.write_text("{not-json", encoding="utf-8")
+            q4 = MOD.collect_quotas_cached(now + 30, state_dir, ttl_s=60)
+            self.assertEqual(calls, 3)
+            self.assertEqual(q4["claude"][0], 12.0)
+
+        # Negative --quota-cache-ttl is rejected as usage error in both daemon and triage modes.
+        self.assertEqual(MOD.main(["--quota-cache-ttl", "-1"]), 2)
+        self.assertEqual(MOD.main(["--triage", "--quota-cache-ttl", "-5"]), 2)
+
+    def test_collect_github_backlog_skips_pr_list_for_known_clean_repos(self):
+        gh_calls: list[tuple[str, str]] = []
+        issue_map: dict[str, list[dict]] = {"o/active": [{"number": 1, "labels": []}], "o/clean": [], "o/clean-proj": []}
+        pr_map: dict[str, list[dict]] = {"o/active": [], "o/clean": [], "o/clean-proj": [{"closingIssuesReferences": [{"number": 9}]}]}
+        proj_items: list[dict] = []
+
+        def fake_cmd(cmd, **kwargs):
+            if cmd[1] == "project":
+                return {"items": list(proj_items)}
+            repo = cmd[cmd.index("-R") + 1]
+            gh_calls.append((cmd[1], repo))
+            if cmd[1] == "issue":
+                return list(issue_map[repo])
+            if cmd[1] == "pr":
+                return list(pr_map[repo])
+            return []
+
+        det_state: dict = {}
+        now = 1797538000.0
+        repos = ["o/active", "o/clean", "o/clean-proj"]
+        with mock.patch.object(MOD, "_run_cmd_json", side_effect=fake_cmd):
+            # Cold scan populates board_cache.
+            counts1 = MOD.collect_github_backlog("gh", repos, det_state, now, cache_ttl_s=60, project_number=5)
+            self.assertEqual(counts1, {"o/active": 1})
+
+            # Warm refresh after TTL: o/clean & o/clean-proj skip `gh pr list`.
+            gh_calls.clear()
+            counts2 = MOD.collect_github_backlog("gh", repos, det_state, now + 61, cache_ttl_s=60, project_number=5)
+            self.assertEqual(counts2, {"o/active": 1})
+            pr_repos_2 = {repo for kind, repo in gh_calls if kind == "pr"}
+            self.assertEqual(pr_repos_2, {"o/active"})
+
+            # If project board adds an issue for a known-clean repo, Phase 2 lazily fetches its PRs
+            # so a linked PR still excludes the issue!
+            gh_calls.clear()
+            proj_items.append(
+                {"status": "Ready", "content": {"type": "Issue", "repository": "o/clean-proj", "number": 9}}
+            )
+            counts3 = MOD.collect_github_backlog("gh", repos, det_state, now + 122, cache_ttl_s=60, project_number=5)
+            self.assertEqual(counts3, {"o/active": 1})
+            pr_repos_3 = {repo for kind, repo in gh_calls if kind == "pr"}
+            self.assertEqual(pr_repos_3, {"o/active", "o/clean-proj"})
+            self.assertNotIn("o/clean", pr_repos_3)
+
+    def test_collect_triage_snapshot_single_capture_blocked_and_in_memory_tail_cache(self):
+        state_dir = self.root / "triage-cache-state"
+        sid_blocked = "session:01b10000-0000-7000-8000-000000000001"
+        bid_blocked = "block:01b10000-0000-7000-8000-000000000001"
+        sid_idle = "session:01b20000-0000-7000-8000-000000000002"
+        bid_idle = "block:01b20000-0000-7000-8000-000000000002"
+        prompt_screen = "\n".join([
+            "─" * 30,
+            "Bash command",
+            "  git status",
+            "",
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+            "Esc to cancel · Enter to confirm",
+        ])
+        updated_idle = "2026-12-29T10:00:00Z"
+        screen_calls = 0
+        tail_calls: list[str] = []
+
+        def fake_rex_json(_rex, *args):
+            if args == ("ls", "--json"):
+                return {
+                    "sessions": [
+                        {"session_id": sid_blocked, "label": "blocked-pane"},
+                        {"session_id": sid_idle, "label": "idle-pane"},
+                    ]
+                }
+            if args[:2] == ("block", "ls"):
+                sid = args[3]
+                bid = bid_blocked if sid == sid_blocked else bid_idle
+                return {"blocks": [{"block_id": bid, "creator_name": "com.superlogical.terminal", "label": "main"}]}
+            if args[:2] == ("api", "call"):
+                sid = args[3]
+                method = args[4]
+                if method == "com.superlogical.terminal.program_status":
+                    if sid == sid_blocked:
+                        return {"records": [{"state": "blocked", "kind": "permission", "app": "claude-code", "updated_at": "2026-12-29T10:01:00Z"}]}
+                    return {"records": [{"state": "idle", "app": "codex", "updated_at": updated_idle}]}
+                if method == "com.superlogical.terminal.process":
+                    name = "claude" if sid == sid_blocked else "codex"
+                    return {"foreground": {"pid": 55, "name": name, "cwd": str(self.root)}}
+            return None
+
+        def fake_read_screen(_rex, _sid, _bid):
+            nonlocal screen_calls
+            screen_calls += 1
+            return prompt_screen
+
+        def fake_tail(_rex, sid, _bid):
+            tail_calls.append(sid)
+            return "Should we ship now?\n"
+
+        tail_cache: dict = {}
+        now = 1798538500.0
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex_json), \
+             mock.patch.object(MOD, "_read_screen_text", side_effect=fake_read_screen), \
+             mock.patch.object(MOD, "capture_tail_in_memory", side_effect=fake_tail):
+            snap1 = MOD.collect_triage_snapshot("rex", state_dir, now, allow_capture=True, tail_cache=tail_cache)
+            self.assertIsNotNone(snap1)
+            self.assertEqual(screen_calls, 1)
+            # Blocked pane reused _read_screen_text output instead of a duplicate capture_tail_in_memory call.
+            self.assertEqual(tail_calls, [sid_idle])
+            by_sid = {p["session_id"]: p for p in snap1["panes"]}
+            self.assertIsNotNone(by_sid[sid_blocked]["choice"])
+            self.assertIsNotNone(by_sid[sid_blocked]["tail_hash"])
+            self.assertEqual(by_sid[sid_idle]["ask"], "Should we ship now?")
+
+            # Second call 10s later with same updated_at hits in-memory tail_cache for idle pane.
+            snap2 = MOD.collect_triage_snapshot("rex", state_dir, now + 10, allow_capture=True, tail_cache=tail_cache)
+            self.assertEqual(tail_calls, [sid_idle])
+            by_sid2 = {p["session_id"]: p for p in snap2["panes"]}
+            self.assertEqual(by_sid2[sid_idle]["ask"], "Should we ship now?")
+
+            # Updated timestamp invalidates tail_cache and re-captures.
+            updated_idle = "2026-12-29T10:00:20Z"
+            MOD.collect_triage_snapshot("rex", state_dir, now + 20, allow_capture=True, tail_cache=tail_cache)
+            self.assertEqual(tail_calls, [sid_idle, sid_idle])
+
+        # Disk triage-state.json remains strictly content-free (never persists ask/tail text).
+        raw_disk = (state_dir / "triage-state.json").read_text(encoding="utf-8")
+        self.assertNotIn("Should we ship now", raw_disk)
+        self.assertNotIn("git status", raw_disk)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
