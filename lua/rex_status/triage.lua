@@ -877,31 +877,35 @@ function M.gather_triage(rex_api, opts, state)
             if pane_state ~= "working" and not other then
               if osc_msg ~= "" and M.is_limit_text(osc_msg) then
                 pane_state = "limit_hit"
-              elseif osc_state == "blocked" and harness == "claude-code" and (osc_kind == "permission" or osc_kind == "question") then
-                local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true })
-                if type(fmt) == "table" and type(fmt.content) == "string" and fmt.id == nil then
-                  choice = M.read_choice_prompt(fmt.content, osc_kind)
-                  if choice then choice.at = updated_at end
+              else
+                if osc_state == "blocked" and harness == "claude-code" and (osc_kind == "permission" or osc_kind == "question") then
+                  local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true })
+                  if type(fmt) == "table" and type(fmt.content) == "string" and fmt.id == nil then
+                    choice = M.read_choice_prompt(fmt.content, osc_kind)
+                    if choice then choice.at = updated_at end
+                  end
                 end
-              elseif osc_state ~= "blocked" and osc_state ~= "error" then
-                if osc_msg ~= "" then
-                  ask_reason, ask_text = M.detect_ask(osc_msg)
-                end
-                if not ask_reason then
-                  local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true })
-                  if type(fmt) == "table" and type(fmt.content) == "string" then
-                    local tail = fmt.content
-                    if #tail > 4096 then
-                      tail = tail:sub(-4096)
-                      local nl = tail:find("\n", 1, true)
-                      if nl and nl < 512 then
-                        tail = tail:sub(nl + 1)
+                if not choice then
+                  local check_ask = osc_state ~= "blocked" and osc_state ~= "error"
+                  if check_ask and osc_msg ~= "" then
+                    ask_reason, ask_text = M.detect_ask(osc_msg)
+                  end
+                  if not ask_reason then
+                    local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true })
+                    if type(fmt) == "table" and type(fmt.content) == "string" then
+                      local tail = fmt.content
+                      if #tail > 4096 then
+                        tail = tail:sub(-4096)
+                        local nl = tail:find("\n", 1, true)
+                        if nl and nl < 512 then
+                          tail = tail:sub(nl + 1)
+                        end
                       end
-                    end
-                    if M.is_limit_text(tail) then
-                      pane_state = "limit_hit"
-                    else
-                      ask_reason, ask_text = M.detect_ask(tail)
+                      if (osc_state ~= nil or proc_harness ~= nil) and M.is_limit_text(tail) then
+                        pane_state = "limit_hit"
+                      elseif check_ask then
+                        ask_reason, ask_text = M.detect_ask(tail)
+                      end
                     end
                   end
                 end
@@ -920,7 +924,7 @@ function M.gather_triage(rex_api, opts, state)
               state = pane_state,
               kind = osc_kind,
               ask_reason = ask_reason,
-              ask = (choice and choice.question) or ask_text or (osc_msg ~= "" and osc_msg or nil),
+              ask = nil,
               choice = choice,
               background_tasks = bg,
               repo = wt.repo,
@@ -930,6 +934,9 @@ function M.gather_triage(rex_api, opts, state)
               updated_epoch = updated_epoch,
             }
             pane.bucket, pane.reason = M.classify_pane(pane, now, stale_seconds)
+            pane.ask = (choice and choice.question)
+              or ask_text
+              or (pane.bucket == "needs_you" and osc_msg ~= "" and osc_msg or nil)
             pane.can_choose = choice ~= nil and osc_state == "blocked"
             pane.can_reply = (not other) and pane_state ~= "exited" and osc_state ~= "blocked" and harness ~= "opencode"
             panes[#panes + 1] = pane
