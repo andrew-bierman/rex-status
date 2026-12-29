@@ -72,14 +72,16 @@ local function pane_matches_search(pane, query_lower)
     or field_matches(pane.bucket, query_lower)
 end
 
-local function filter_panes(panes, bucket_filter, search_query, repo_filter, harness_filter)
+local function filter_panes(panes, bucket_filter, search_query, repo_filter, harness_filter, hide_quiet)
   local out = {}
   local q = tostring(search_query or ""):lower()
   local bf = bucket_filter or "all"
   local rf = repo_filter or "all"
   local hf = harness_filter or "all"
+  local hq = hide_quiet == true and bf == "all"
   for idx, pane in ipairs(panes or {}) do
     if (bf == "all" or pane.bucket == bf)
+      and (not hq or pane.bucket ~= "quiet")
       and (rf == "all" or tostring(pane.repo or "") == rf)
       and (hf == "all" or tostring(pane.harness or "") == hf)
       and pane_matches_search(pane, q)
@@ -408,13 +410,32 @@ local function build_bucket_bar(counts, bucket_filter, panes, width)
   return bar
 end
 
+local function build_tail_lines(pane, tail_lines, tail_err)
+  if type(pane) ~= "table" then return {} end
+  local tag = triage.format_repo_tag(pane.repo, pane.branch)
+  local lines = {
+    string.format("TAIL (%s | %s):", tostring(pane.session_label or pane.session_id or ""), tag),
+  }
+  if tail_err and tail_err ~= "" then
+    lines[#lines + 1] = "  (!) " .. tostring(tail_err)
+  elseif type(tail_lines) ~= "table" or #tail_lines == 0 then
+    lines[#lines + 1] = "  (empty terminal output)"
+  else
+    for _, line in ipairs(tail_lines) do
+      lines[#lines + 1] = "  " .. tostring(line)
+    end
+  end
+  return lines
+end
+
 local function build_help_lines()
   return {
     "KEYBINDINGS:",
     "  j/k, up/down   Move selection",
     "  1 / 2 / 3      Jump to needs_you / working / quiet",
-    "  n              Jump to next needs_you pane",
+    "  n / N          Jump to next / previous needs_you pane",
     "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
+    "  z              Toggle focus mode (hide quiet panes)",
     "  R / H          Cycle repo filter / harness filter",
     "  s              Cycle sort mode (attention/recent/repo)",
     "  P              Pin / unpin selected pane (floats to top)",
@@ -424,7 +445,9 @@ local function build_help_lines()
     "  t / T          Quick-reply preset (selected / batch marked or needs_you)",
     "  c / y / Y      Choice picker / approve #1 / batch approve #1",
     "  o              Jump / focus selected pane",
+    "  v              Toggle live terminal tail preview drawer",
     "  d / enter      Toggle selected pane detail drawer",
+    "  w              Copy selected session:block target ID",
     "  g / r          Refresh now",
     "  p              Pause / resume auto-refresh",
     "  home / G / end Jump to first / last pane",
@@ -465,6 +488,7 @@ function M.register(rex_api, settings)
     local bf = self.bucket_filter or "all"
     local rf = self.repo_filter or "all"
     local hf = self.harness_filter or "all"
+    local hq = self.hide_quiet == true
     local sq = self.search_query or ""
     local sm = self.sort_mode or "attention"
     local cache = self._visible_cache
@@ -474,12 +498,13 @@ function M.register(rex_api, settings)
       and cache.bf == bf
       and cache.rf == rf
       and cache.hf == hf
+      and cache.hq == hq
       and cache.sq == sq
       and cache.sm == sm
     then
       return cache.visible
     end
-    local visible = filter_panes(panes, bf, sq, rf, hf)
+    local visible = filter_panes(panes, bf, sq, rf, hf, hq)
     sort_visible_items(visible, sm, self.pinned)
     self._visible_cache = {
       snap_seq = snap_seq,
@@ -487,6 +512,7 @@ function M.register(rex_api, settings)
       bf = bf,
       rf = rf,
       hf = hf,
+      hq = hq,
       sq = sq,
       sm = sm,
       visible = visible,
@@ -541,6 +567,7 @@ function M.register(rex_api, settings)
     if snap then
       self.snapshot = snap
       self._snapshot_seq = (self._snapshot_seq or 0) + 1
+      self._tail_cache = {}
       self.last_error = nil
       self.last_refresh_at = triage.now_epoch(rex_api)
       self.last_refresh_ms = elapsed_ms
@@ -550,18 +577,47 @@ function M.register(rex_api, settings)
     end
   end
 
+  local function ensure_tail_lines(self, pane, now_ts)
+    if type(pane) ~= "table" then return nil, "no pane selected" end
+    self._tail_cache = self._tail_cache or {}
+    local k = pane_key(pane)
+    local entry = self._tail_cache[k]
+    if entry
+      and entry.updated_at == pane.updated_at
+      and (not now_ts or not entry.fetched_at or (now_ts - entry.fetched_at) < 5)
+    then
+      return entry.lines, entry.err
+    end
+    local lines, err = triage.fetch_pane_tail(
+      rex_api,
+      pane.session_id,
+      pane.block_id,
+      10,
+      view_state.attached_sessions
+    )
+    self._tail_cache[k] = {
+      lines = lines,
+      err = err,
+      updated_at = pane.updated_at,
+      fetched_at = now_ts or 0,
+    }
+    return lines, err
+  end
+
   function TriageBlock:create()
     local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
     self.selected = 1
     self.bucket_filter = "all"
     self.repo_filter = "all"
     self.harness_filter = "all"
+    self.hide_quiet = false
     self.sort_mode = "attention"
     self.marked = {}
     self.pinned = {}
     self._snapshot_seq = 0
     self._pin_seq = 0
     self._visible_cache = nil
+    self._tail_cache = {}
     self.search_query = ""
     self.search_active = false
     self.reply_active = false
@@ -574,6 +630,7 @@ function M.register(rex_api, settings)
     self.status_notice = nil
     self.last_error = nil
     self.show_detail = false
+    self.show_tail = false
     self.show_help = false
     self.paused = false
     self.refreshing = false
@@ -841,16 +898,20 @@ function M.register(rex_api, settings)
         self.status_notice = nil
       elseif self.show_help then
         self.show_help = false
+      elseif self.show_tail then
+        self.show_tail = false
       elseif self.show_detail then
         self.show_detail = false
       elseif (self.bucket_filter or "all") ~= "all"
         or (self.repo_filter or "all") ~= "all"
         or (self.harness_filter or "all") ~= "all"
+        or self.hide_quiet
         or (self.search_query or "") ~= ""
       then
         self.bucket_filter = "all"
         self.repo_filter = "all"
         self.harness_filter = "all"
+        self.hide_quiet = false
         self.search_query = ""
         clamp_selection(self)
       end
@@ -880,6 +941,10 @@ function M.register(rex_api, settings)
     elseif key == "f" or key == "tab" then
       self.bucket_filter = cycle_in_list(FILTER_CYCLE, self.bucket_filter or "all")
       clamp_selection(self)
+    elseif key == "z" then
+      self.hide_quiet = not self.hide_quiet
+      clamp_selection(self)
+      set_notice(self, self.hide_quiet and "Focus mode: quiet panes hidden" or "Focus mode off", false)
     elseif key == "R" then
       local panes = (self.snapshot and self.snapshot.panes) or {}
       local repos = collect_filter_values(panes, "repo")
@@ -944,6 +1009,26 @@ function M.register(rex_api, settings)
         end
       end
       local target_idx = next_match or first_match
+      if not target_idx then
+        set_notice(self, "No panes need you", false)
+      else
+        if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= "needs_you" then
+          self.bucket_filter = "needs_you"
+        end
+        self.selected = target_idx
+        clamp_selection(self)
+      end
+    elseif key == "N" then
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      local cur = self.selected or 0
+      local last_match, prev_match = nil, nil
+      for idx = #panes, 1, -1 do
+        if panes[idx].bucket == "needs_you" then
+          if not last_match then last_match = idx end
+          if idx < cur and not prev_match then prev_match = idx end
+        end
+      end
+      local target_idx = prev_match or last_match
       if not target_idx then
         set_notice(self, "No panes need you", false)
       else
@@ -1100,9 +1185,33 @@ function M.register(rex_api, settings)
           set_notice(self, "Jump failed: " .. tostring(res and res.reason or "unavailable"), true)
         end
       end
+    elseif key == "v" then
+      if vcount > 0 then
+        self.show_tail = not self.show_tail
+        if self.show_tail then
+          self.show_detail = false
+        end
+      end
+    elseif key == "w" then
+      local pane = selected_pane_info(self)
+      if not pane then
+        set_notice(self, "No pane selected", true)
+      else
+        local target = pane_key(pane)
+        if type(rex_api.set_clipboard) == "function" then
+          pcall(rex_api.set_clipboard, target)
+        elseif type(rex_api.clipboard_set) == "function" then
+          pcall(rex_api.clipboard_set, target)
+        end
+        local tag = triage.format_repo_tag(pane.repo, pane.branch)
+        set_notice(self, string.format("Copied %s (%s)", target, tag), false)
+      end
     elseif key == "d" or key == "enter" or key == "return" or key == "space" then
       if vcount > 0 then
         self.show_detail = not self.show_detail
+        if self.show_detail then
+          self.show_tail = false
+        end
       end
     elseif key == "p" then
       self.paused = not self.paused
@@ -1146,6 +1255,8 @@ function M.register(rex_api, settings)
     end
     if (self.bucket_filter or "all") ~= "all" then
       status_parts[#status_parts + 1] = "[" .. tostring(self.bucket_filter) .. "]"
+    elseif self.hide_quiet then
+      status_parts[#status_parts + 1] = "[focus]"
     end
     if (self.repo_filter or "all") ~= "all" then
       status_parts[#status_parts + 1] = "[R:" .. tostring(self.repo_filter) .. "]"
@@ -1234,6 +1345,9 @@ function M.register(rex_api, settings)
       overlay_lines = build_choice_lines(self.choice_target)
     elseif self.template_active and self.template_targets then
       overlay_lines = build_template_lines(self.template_targets, quick_replies)
+    elseif self.show_tail and selected_pane then
+      local tail_lines, tail_err = ensure_tail_lines(self, selected_pane, now_ts)
+      overlay_lines = build_tail_lines(selected_pane, tail_lines, tail_err)
     elseif self.show_detail and selected_pane then
       overlay_lines = build_detail_lines(selected_pane, now_ts)
     end
@@ -1264,6 +1378,7 @@ function M.register(rex_api, settings)
         local has_filter = (self.bucket_filter or "all") ~= "all"
           or (self.repo_filter or "all") ~= "all"
           or (self.harness_filter or "all") ~= "all"
+          or self.hide_quiet
           or (self.search_query or "") ~= ""
         local empty_msg = has_filter
           and "No matching agent panes."
@@ -1316,9 +1431,9 @@ function M.register(rex_api, settings)
     elseif self.search_active then
       footer = "type to filter  enter keep  esc clear"
     elseif width < 55 then
-      footer = scroll_tag .. "j/k n i/t/c/y Y o ? help"
+      footer = scroll_tag .. "j/k n/N z v i/t/c/y o ? help"
     else
-      footer = scroll_tag .. "j/k n 1-3/f R/H P s x mark i/t/c/y Y/T batch o d ? help"
+      footer = scroll_tag .. "j/k n/N 1-3/f/z R/H P s x i/t/c/y Y/T o v/d/w ? help"
     end
     screen:print(2, height, truncate(footer, width - 3))
   end
@@ -1360,6 +1475,7 @@ M._internal = {
   build_display_rows = build_display_rows,
   build_bucket_bar = build_bucket_bar,
   build_detail_lines = build_detail_lines,
+  build_tail_lines = build_tail_lines,
   sort_visible_items = sort_visible_items,
   filter_panes = filter_panes,
   collect_filter_values = collect_filter_values,
