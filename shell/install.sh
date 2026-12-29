@@ -10,6 +10,8 @@ case ${1-} in
     exit 0
     ;;
 esac
+[ "$#" -le 1 ] || { echo "rex-status: unexpected argument '$2'" >&2; exit 2; }
+[ "$#" -eq 0 ] || [ -n "$1" ] || { echo "rex-status: shell name must not be empty" >&2; exit 2; }
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname "$here")
 sh_name=${1:-$(basename "${SHELL:-bash}")}

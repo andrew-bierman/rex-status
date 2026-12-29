@@ -704,6 +704,18 @@ for dup_mode in "run pr" "pr run" "123 pr"; do
     bad "ci-wait '$dup_mode'" "rc=$rc" "$(cat "$RUN/err")"
   fi
 done
+if "$CW" run "" >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'target must not be empty' "$RUN/err"; then
+  ok "ci-wait rejects empty target with exit 2"
+else
+  bad "ci-wait empty target" "rc=$rc" "$(cat "$RUN/err")"
+fi
+if "$CW" run -- -123 >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'invalid target -123' "$RUN/err"; then
+  ok "ci-wait rejects flag-like target after -- with exit 2"
+else
+  bad "ci-wait flag-like target after --" "rc=$rc" "$(cat "$RUN/err")"
+fi
 if "$CW" --help >"$RUN/out" 2>"$RUN/err" && grep -Fq 'ci-wait:' "$RUN/out"; then
   ok "ci-wait --help prints usage and exits 0"
 else

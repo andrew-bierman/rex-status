@@ -289,16 +289,19 @@ fi
 # Names are validated; an existing function of the same name is kept (source this file BEFORE
 # lazy-loaders). Assigning through $functions needs no eval and no alias expansion.
 if [[ ${REX_STATUS-} != 0 ]]; then
-  for _rex_status_c in ${=REX_STATUS_COMMANDS}; do
-    if [[ -z $_rex_status_c || $_rex_status_c == (.|..) || $_rex_status_c == *[^A-Za-z0-9._+-]* ]]; then
-      print -u2 "rex-status: ignoring invalid command name '$_rex_status_c'"
-      continue
-    fi
-    if (( ${+functions[$_rex_status_c]} )); then
-      [[ -o interactive ]] && print -u2 "rex-status: '$_rex_status_c' is already a function, not wrapping it"
-      continue
-    fi
-    functions[$_rex_status_c]="_rex_status_run $_rex_status_c \"\$@\""
-  done
+  () {
+    local IFS=$' \t\n'
+    for _rex_status_c in ${=REX_STATUS_COMMANDS}; do
+      if [[ -z $_rex_status_c || $_rex_status_c == (.|..) || $_rex_status_c == *[^A-Za-z0-9._+-]* ]]; then
+        print -u2 "rex-status: ignoring invalid command name '$_rex_status_c'"
+        continue
+      fi
+      if (( ${+functions[$_rex_status_c]} )); then
+        [[ -o interactive ]] && print -u2 "rex-status: '$_rex_status_c' is already a function, not wrapping it"
+        continue
+      fi
+      functions[$_rex_status_c]="_rex_status_run $_rex_status_c \"\$@\""
+    done
+  }
   unset _rex_status_c
 fi
