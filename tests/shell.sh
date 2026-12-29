@@ -603,5 +603,17 @@ if command -v zsh >/dev/null; then
     'hash make="$TEST_RUN/wrapper targets/make"; make' 38 "$ordinary_error"
 fi
 
+# Even if bellwether is in REX_STATUS_COMMANDS, the wrapper must not recursively wrap it.
+for k in "${shells[@]}"; do
+  case $k in
+    fish) cmd="set -gx REX_STATUS_COMMANDS bellwether; source '$ROOT/shell/rex-status.fish'; bellwether --version >/dev/null" ;;
+    zsh) cmd="REX_STATUS_COMMANDS=bellwether source '$ROOT/shell/rex-status.zsh'; bellwether --version >/dev/null" ;;
+    bash) cmd="REX_STATUS_COMMANDS=bellwether . '$ROOT/shell/rex-status.bash'; bellwether --version >/dev/null" ;;
+  esac
+  run_in "$k" "$cmd"
+  if [ "$RC" = 0 ] && [ -z "$(osc "$LOG")" ]; then ok "$k: bellwether in REX_STATUS_COMMANDS is not recursively wrapped"
+  else bad "$k: bellwether in REX_STATUS_COMMANDS" "rc=$RC" "osc=$(osc "$LOG")"; fi
+done
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

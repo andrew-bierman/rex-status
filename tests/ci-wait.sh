@@ -675,5 +675,19 @@ else
   bad "ci-wait-jobs run directly" "rc=$rc" "$(cat "$RUN/err")"
 fi
 
+for bad_arg_case in "--repo" "--unknown-option"; do
+  if "$CW" run "$bad_arg_case" >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+  if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && [ -s "$RUN/err" ]; then
+    ok "ci-wait rejects $bad_arg_case with exit 2"
+  else
+    bad "ci-wait $bad_arg_case" "rc=$rc" "$(cat "$RUN/err")"
+  fi
+done
+if "$CW" --help >"$RUN/out" 2>"$RUN/err" && grep -Fq 'ci-wait:' "$RUN/out"; then
+  ok "ci-wait --help prints usage and exits 0"
+else
+  bad "ci-wait --help" "$(cat "$RUN/out" "$RUN/err")"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]
