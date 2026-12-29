@@ -145,7 +145,17 @@ for k in "${shells[@]}"; do
   out=$(REX_STATUS_COMMANDS='' "${sh[@]}" 2>&1)
   if [ "$out" = 111 ]; then ok "$k: empty REX_STATUS_COMMANDS uses the default list"
   else bad "$k: empty REX_STATUS_COMMANDS" "$out"; fi
+  out=$(REX_STATUS_COMMANDS='   ' "${sh[@]}" 2>&1)
+  if [ "$out" = 000 ]; then ok "$k: whitespace-only REX_STATUS_COMMANDS defines no wrappers"
+  else bad "$k: whitespace-only REX_STATUS_COMMANDS" "$out"; fi
 done
+
+if "$ROOT/shell/install.sh" --unknown >"$RUN/install.out" 2>"$RUN/install.err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && [ ! -s "$RUN/install.out" ] && grep -Fq "no snippet for '--unknown'" "$RUN/install.err"; then
+  ok "install.sh: unknown shell exits 2"
+else
+  bad "install.sh: unknown shell" "rc=$rc" "$(cat "$RUN/install.err")"
+fi
 
 if command -v zsh >/dev/null; then
   check "ksharrays: wrapped command still reports" zsh 'setopt ksharrays; make ok' 0 "working
