@@ -978,13 +978,25 @@ function M.gather_triage(rex_api, opts, state)
     return nil, "unable to list Rex sessions"
   end
 
+  if type(state.attached_sessions) ~= "table" then
+    state.attached_sessions = {}
+  end
+  local active_sids = {}
   local wt_cache = {}
   local panes = {}
   for _, sess in ipairs(ls.sessions) do
     local sid = type(sess) == "table" and sess.session_id or nil
     if type(sid) == "string" and sid ~= "" then
-      rex_api.call("session.attach", { session_id = sid })
+      active_sids[sid] = true
+      if not state.attached_sessions[sid] then
+        rex_api.call("session.attach", { session_id = sid })
+        state.attached_sessions[sid] = true
+      end
       local listed = rex_api.call("session.list_blocks", { session_id = sid })
+      if type(listed) ~= "table" then
+        rex_api.call("session.attach", { session_id = sid })
+        listed = rex_api.call("session.list_blocks", { session_id = sid })
+      end
       for _, blk in ipairs(type(listed) == "table" and listed.blocks or {}) do
         if type(blk) == "table" and type(blk.block_id) == "string"
           and (blk.creator_name == nil or blk.creator_name == "com.superlogical.terminal")
@@ -997,6 +1009,11 @@ function M.gather_triage(rex_api, opts, state)
           end
         end
       end
+    end
+  end
+  for sid in pairs(state.attached_sessions) do
+    if not active_sids[sid] then
+      state.attached_sessions[sid] = nil
     end
   end
 
