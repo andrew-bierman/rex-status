@@ -1145,4 +1145,32 @@ function M.dispatch_choice(rex_api, data)
   return { ok = false, result = "failed", reason = clean(err2) }
 end
 
+--- Focus a target block (or session fallback) in Rex.
+function M.focus_pane(rex_api, data)
+  if type(rex_api) ~= "table" or type(rex_api.call) ~= "function" then
+    return { ok = false, result = "failed", reason = "rex.call unavailable" }
+  end
+  if type(data) ~= "table" or type(data.session_id) ~= "string" or data.session_id == "" then
+    return { ok = false, result = "failed", reason = "missing session_id" }
+  end
+  local sid = data.session_id
+  local bid = type(data.block_id) == "string" and data.block_id or ""
+
+  if bid ~= "" then
+    local ok_b, err_b = rex_api.call("block.focus", { session_id = sid, block_id = bid })
+    if ok_b then
+      return { ok = true, result = "focused" }
+    end
+    if not is_method_not_found(err_b) then
+      return { ok = false, result = "failed", reason = clean(err_b) }
+    end
+  end
+
+  local ok_s, err_s = rex_api.call("session.focus", { session_id = sid })
+  if ok_s then
+    return { ok = true, result = "focused" }
+  end
+  return { ok = false, result = "failed", reason = clean(err_s) }
+end
+
 return M

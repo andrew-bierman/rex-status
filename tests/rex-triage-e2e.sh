@@ -369,6 +369,94 @@ blk_cls.key(ux_inst, { key = "p" })
 local paused_printed = {}
 blk_cls.draw(ux_inst, { width = 80, height = 24, print = function(_, _, _, s) paused_printed[#paused_printed + 1] = s end })
 assert(paused_printed[1]:find("PAUSED", 1, true) ~= nil, "expected PAUSED indicator in header")
+blk_cls.key(ux_inst, { key = "p" })
+
+-- Inline choice (c -> 1), inline reply (i -> text -> enter), jump-to-pane (o), and error summary
+local interactive_calls = {}
+local focus_err = nil
+local interactive_rex = {
+  block_type = function(def) return { def = def } end,
+  call = function(method, payload)
+    interactive_calls[#interactive_calls + 1] = method
+    if method == "session.list" then
+      return { sessions = { { session_id = "s-need", label = "alpha" }, { session_id = "s-work", label = "beta" } } }
+    elseif method == "session.attach" then
+      return {}
+    elseif method == "session.list_blocks" then
+      if payload.session_id == "s-need" then
+        return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } }
+      end
+      return { blocks = { { block_id = "b2", creator_name = "com.superlogical.terminal" } } }
+    elseif method == "com.superlogical.terminal.program_status" then
+      if payload.block_id == "b1" then
+        return { records = { { state = "blocked", kind = "permission", app = "claude-code", owner = { pid = 7 }, updated_at = "2026-12-27T10:00:00Z" } } }
+      end
+      return { records = { { state = "idle", app = "codex", owner = { pid = 8 }, updated_at = "2026-12-27T10:00:00Z" } } }
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { cmd = "claude", pid = 7 }, cwd = "/tmp" }
+    elseif method == "com.superlogical.terminal.format" then
+      if payload.block_id == "b1" then return { content = perm } end
+      return { content = "Should I ship?" }
+    elseif method == "com.superlogical.terminal.input" then
+      interactive_calls[#interactive_calls + 1] = "sent:" .. rex.json.encode(payload.args.parts)
+      return { bytes_written = 1 }
+    elseif method == "block.focus" then
+      if focus_err then return nil, focus_err end
+      return { ok = true }
+    elseif method == "session.focus" then
+      return { ok = true }
+    end
+    return {}
+  end,
+}
+local icls = block_mod.register(interactive_rex, {})
+assert(icls.methods.focus, "missing focus block method")
+local iinst = { redraw = function() end }
+icls.create(iinst)
+-- Pressing i on blocked pane shows choice hint
+icls.key(iinst, { key = "1" })
+icls.key(iinst, { key = "i" })
+assert(iinst.status_notice and iinst.status_notice.is_error and iinst.status_notice.text:find("press c", 1, true), "expected choice hint on blocked reply")
+-- Pressing c opens choice picker and pressing 1 dispatches choice
+icls.key(iinst, { key = "c" })
+assert(iinst.choice_active, "expected choice_active")
+local choice_printed = {}
+icls.draw(iinst, { width = 90, height = 20, print = function(_, _, _, s) choice_printed[#choice_printed + 1] = s end })
+assert(table.concat(choice_printed, "\n"):find("CHOOSE (alpha):", 1, true) ~= nil, "expected choice picker header")
+icls.key(iinst, { key = "1" })
+assert(not iinst.choice_active, "expected choice_active cleared after dispatch")
+assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Sent choice #1", 1, true), "expected sent choice notice")
+-- Pressing i on replyable pane s-work (idx 2) sends inline reply
+icls.key(iinst, { key = "j" })
+icls.key(iinst, { key = "i" })
+assert(iinst.reply_active, "expected reply_active")
+icls.key(iinst, { key = "g" })
+icls.key(iinst, { key = "o" })
+icls.key(iinst, { key = "x" })
+icls.key(iinst, { key = "backspace" })
+local reply_printed = {}
+icls.draw(iinst, { width = 90, height = 20, print = function(_, _, _, s) reply_printed[#reply_printed + 1] = s end })
+assert(table.concat(reply_printed, "\n"):find("Reply beta: go_", 1, true) ~= nil, "expected inline reply bar")
+icls.key(iinst, { key = "enter" })
+assert(not iinst.reply_active, "expected reply_active cleared after enter")
+assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Sent reply to beta", 1, true), "expected sent reply notice")
+-- Pressing o focuses pane (with session.focus fallback when block.focus is unsupported)
+focus_err = "method_not_found"
+icls.key(iinst, { key = "o" })
+assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Focused beta", 1, true), "expected focus notice")
+eq("focus method fallback", icls.methods.focus.run(iinst, { session_id = "s-work", block_id = "b2" }).result, "focused")
+-- Error summary when gather_triage returns nil
+local err_cls = block_mod.register({
+  block_type = function(def) return { def = def } end,
+  call = function() return nil, "connection refused" end,
+}, {})
+local err_inst = { redraw = function() end }
+err_cls.create(err_inst)
+local err_printed = {}
+err_cls.draw(err_inst, { width = 80, height = 12, print = function(_, _, _, s) err_printed[#err_printed + 1] = s end })
+local err_dump = table.concat(err_printed, "\n")
+assert(err_printed[1]:find("ERR", 1, true) ~= nil, "expected ERR in header")
+assert(err_dump:find("(!) Unable to query Rex sessions", 1, true) ~= nil, "expected error summary banner")
 
 -- Empty commondir falls back to /worktrees/ parent repo
 local empty_wt = "$WORK/wt-empty-commondir"
