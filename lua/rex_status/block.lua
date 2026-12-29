@@ -8,6 +8,13 @@ M.FLAVOR = "andrew-bierman.rex-status.triage"
 local FILTER_CYCLE = { "all", "needs_you", "working", "quiet" }
 local BUCKET_TITLES = { needs_you = "NEEDS YOU", working = "WORKING", quiet = "QUIET" }
 local BUCKET_BY_KEY = { ["1"] = "needs_you", ["2"] = "working", ["3"] = "quiet" }
+local DEFAULT_QUICK_REPLIES = {
+  "Continue",
+  "Yes, proceed",
+  "Run tests",
+  "Commit & push",
+  "Status?",
+}
 local SHORT_HARNESS = {
   ["claude-code"] = "cc",
   codex = "cx",
@@ -177,15 +184,44 @@ local function build_choice_lines(target)
   return lines
 end
 
+local function build_template_lines(target, templates)
+  if type(target) ~= "table" then return {} end
+  local lines = { string.format("QUICK REPLY (%s):", tostring(target.label or "")) }
+  for i, tpl in ipairs(templates or {}) do
+    if i > 9 then break end
+    lines[#lines + 1] = string.format("  [%d] %s", i, tostring(tpl))
+  end
+  return lines
+end
+
+local function build_bucket_bar(counts, bucket_filter)
+  local items = {
+    { key = "1", id = "needs_you", label = "NEEDS YOU", count = counts.needs_you or 0 },
+    { key = "2", id = "working", label = "WORKING", count = counts.working or 0 },
+    { key = "3", id = "quiet", label = "QUIET", count = counts.quiet or 0 },
+  }
+  local parts = {}
+  for _, item in ipairs(items) do
+    if bucket_filter == item.id then
+      parts[#parts + 1] = string.format("*%s:%s %d*", item.key, item.label, item.count)
+    else
+      parts[#parts + 1] = string.format("[%s:%s %d]", item.key, item.label, item.count)
+    end
+  end
+  return table.concat(parts, " ")
+end
+
 local function build_help_lines()
   return {
     "KEYBINDINGS:",
     "  j/k, up/down   Move selection",
     "  1 / 2 / 3      Jump to needs_you / working / quiet",
+    "  n              Jump to next needs_you pane",
     "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
     "  /              Search panes (Esc clears, Enter keeps)",
     "  i / m          Inline reply to selected pane",
-    "  c              Open inline choice picker (1-9 to send)",
+    "  t              Quick-reply preset template (1-9 to send)",
+    "  c / y          Choice picker (1-9) / Quick-approve choice #1",
     "  o              Jump / focus selected pane",
     "  d / enter      Toggle selected pane detail drawer",
     "  g / r          Refresh now",
@@ -201,6 +237,17 @@ function M.register(rex_api, settings)
   settings = type(settings) == "table" and settings or {}
   if type(rex_api) ~= "table" or type(rex_api.block_type) ~= "function" then
     return nil, "rex.block_type requires Rex Server 1.1+"
+  end
+
+  local quick_replies = {}
+  local raw_qr = type(settings.quick_replies) == "table" and settings.quick_replies or DEFAULT_QUICK_REPLIES
+  for _, v in ipairs(raw_qr) do
+    if type(v) == "string" and v ~= "" and #quick_replies < 9 then
+      quick_replies[#quick_replies + 1] = v
+    end
+  end
+  if #quick_replies == 0 then
+    quick_replies = DEFAULT_QUICK_REPLIES
   end
 
   local view_state = {}
@@ -268,6 +315,8 @@ function M.register(rex_api, settings)
     self.reply_active = false
     self.reply_text = ""
     self.reply_target = nil
+    self.template_active = false
+    self.template_target = nil
     self.choice_active = false
     self.choice_target = nil
     self.status_notice = nil
@@ -328,6 +377,28 @@ function M.register(rex_api, settings)
     return false
   end
 
+  local function send_reply_to_target(self, target, text)
+    local res = triage.dispatch_reply(rex_api, {
+      session_id = target.session_id,
+      block_id = target.block_id,
+      text = text,
+      expected_pid = target.pid,
+      expected_state = target.state,
+      expected_updated_at = target.updated_at,
+    })
+    if res and res.ok then
+      set_notice(self, "Sent reply to " .. tostring(target.label or target.session_id), false)
+      refresh(self)
+    else
+      local result = res and res.result or "failed"
+      local reason = res and res.reason or "dispatch failed"
+      set_notice(self, string.format("Reply %s: %s", tostring(result), tostring(reason)), true)
+      if result == "changed" or result == "blocked" or result == "gone" then
+        refresh(self)
+      end
+    end
+  end
+
   local function handle_reply_key(self, key, event)
     if key == "escape" then
       self.reply_active = false
@@ -345,30 +416,32 @@ function M.register(rex_api, settings)
         set_notice(self, "Reply cancelled (empty)", false)
         return true
       end
-      local res = triage.dispatch_reply(rex_api, {
-        session_id = target.session_id,
-        block_id = target.block_id,
-        text = text,
-        expected_pid = target.pid,
-        expected_state = target.state,
-        expected_updated_at = target.updated_at,
-      })
-      if res and res.ok then
-        set_notice(self, "Sent reply to " .. tostring(target.label or target.session_id), false)
-        refresh(self)
-      else
-        local result = res and res.result or "failed"
-        local reason = res and res.reason or "dispatch failed"
-        set_notice(self, string.format("Reply %s: %s", tostring(result), tostring(reason)), true)
-        if result == "changed" or result == "blocked" or result == "gone" then
-          refresh(self)
-        end
-      end
+      send_reply_to_target(self, target, text)
       return true
     end
     local next_text, handled = append_ascii_char(self.reply_text or "", key, event)
     if handled then
       self.reply_text = next_text
+      return true
+    end
+    return false
+  end
+
+  local function handle_template_key(self, key)
+    if key == "escape" or key == "t" then
+      self.template_active = false
+      self.template_target = nil
+      return true
+    end
+    local n = tonumber(key)
+    if n and n >= 1 and n <= #quick_replies and math.floor(n) == n then
+      local target = self.template_target
+      local text = quick_replies[n]
+      self.template_active = false
+      self.template_target = nil
+      if target and text then
+        send_reply_to_target(self, target, text)
+      end
       return true
     end
     return false
@@ -424,6 +497,10 @@ function M.register(rex_api, settings)
   function TriageBlock:key(event)
     local key = type(event) == "table" and tostring(event.key or "") or ""
     if self.reply_active and handle_reply_key(self, key, event) then
+      if type(self.redraw) == "function" then self:redraw() end
+      return
+    end
+    if self.template_active and handle_template_key(self, key) then
       if type(self.redraw) == "function" then self:redraw() end
       return
     end
@@ -486,6 +563,26 @@ function M.register(rex_api, settings)
     elseif key == "f" or key == "tab" then
       self.bucket_filter = cycle_bucket_filter(self.bucket_filter or "all")
       clamp_selection(self)
+    elseif key == "n" then
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      local cur = self.selected or 0
+      local first_match, next_match = nil, nil
+      for idx, pane in ipairs(panes) do
+        if pane.bucket == "needs_you" then
+          if not first_match then first_match = idx end
+          if idx > cur and not next_match then next_match = idx end
+        end
+      end
+      local target_idx = next_match or first_match
+      if not target_idx then
+        set_notice(self, "No panes need you", false)
+      else
+        if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= "needs_you" then
+          self.bucket_filter = "needs_you"
+        end
+        self.selected = target_idx
+        clamp_selection(self)
+      end
     elseif key == "/" then
       self.search_active = true
       self.show_help = false
@@ -509,6 +606,54 @@ function M.register(rex_api, settings)
         }
         self.show_help = false
         self.status_notice = nil
+      end
+    elseif key == "t" then
+      local pane = selected_pane_info(self)
+      if not pane then
+        set_notice(self, "No pane selected", true)
+      elseif not pane.can_reply then
+        local hint = pane.can_choose and "Pane is waiting for a choice (press c or y)" or "Cannot reply to selected pane"
+        set_notice(self, hint, true)
+      else
+        self.template_active = true
+        self.template_target = {
+          session_id = pane.session_id,
+          block_id = pane.block_id,
+          label = pane_label(pane),
+          pid = pane.pid,
+          state = pane.state,
+          updated_at = pane.updated_at,
+        }
+        self.show_help = false
+        self.status_notice = nil
+      end
+    elseif key == "y" then
+      local pane = selected_pane_info(self)
+      if not pane or not pane.can_choose or type(pane.choice) ~= "table"
+        or type(pane.choice.options) ~= "table" or #pane.choice.options == 0
+      then
+        set_notice(self, "No active choice prompt to approve", true)
+      else
+        local first_opt = pane.choice.options[1]
+        local num = tonumber(first_opt and first_opt.num) or 1
+        local res = triage.dispatch_choice(rex_api, {
+          session_id = pane.session_id,
+          block_id = pane.block_id,
+          choice = num,
+          expected_prompt = pane.choice.text,
+          expected_pid = pane.pid,
+          expected_kind = pane.choice.kind,
+          expected_updated_at = pane.choice.updated_at or pane.updated_at,
+        })
+        if res and res.ok then
+          set_notice(self, string.format("Approved #%d on %s", num, pane_label(pane)), false)
+          refresh(self)
+        else
+          local result = res and res.result or "failed"
+          local reason = res and res.reason or "dispatch failed"
+          set_notice(self, string.format("Approve %s: %s", tostring(result), tostring(reason)), true)
+          refresh(self)
+        end
       end
     elseif key == "c" then
       local pane = selected_pane_info(self)
@@ -600,6 +745,11 @@ function M.register(rex_api, settings)
     screen:print(2, y, truncate(header, width - 3))
     y = y + 1
 
+    if width >= 68 and height >= 8 and ((counts.total or 0) > 0 or (self.bucket_filter or "all") ~= "all") then
+      screen:print(2, y, truncate(build_bucket_bar(counts, self.bucket_filter or "all"), width - 3))
+      y = y + 1
+    end
+
     if snap.away_note and snap.away_note.text then
       screen:print(
         2,
@@ -649,6 +799,8 @@ function M.register(rex_api, settings)
     local overlay_lines = {}
     if self.choice_active and self.choice_target then
       overlay_lines = build_choice_lines(self.choice_target)
+    elseif self.template_active and self.template_target then
+      overlay_lines = build_template_lines(self.template_target, quick_replies)
     elseif self.show_detail and selected_pane then
       overlay_lines = build_detail_lines(selected_pane)
     end
@@ -699,14 +851,16 @@ function M.register(rex_api, settings)
     local footer
     if self.reply_active then
       footer = "enter send  backspace delete  esc cancel"
+    elseif self.template_active then
+      footer = "1-9 send template  esc/t cancel"
     elseif self.choice_active then
       footer = "1-9 send choice  esc/c cancel"
     elseif self.search_active then
       footer = "type to filter  enter keep  esc clear"
     elseif width < 55 then
-      footer = "j/k i/c/o f ? help"
+      footer = "j/k n i/t/c/y o ? help"
     else
-      footer = "j/k  1-3 jump  f filter  / search  i reply  c choose  o focus  d detail  p pause  g refresh  ? help"
+      footer = "j/k  n next  1-3/f filter  / search  i reply  t tpl  c/y choose  o focus  d detail  ? help"
     end
     screen:print(2, height, truncate(footer, width - 3))
   end

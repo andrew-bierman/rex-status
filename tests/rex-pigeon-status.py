@@ -3489,6 +3489,45 @@ class ParallelIOTests(unittest.TestCase):
         self.assertEqual(len(results), 12)
         self.assertEqual(len(git_cache), 3)
 
+    def test_git_info_singleflight_deduplicates_concurrent_lookups(self):
+        repo_dir = self.root / "singleflight-repo"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        calls = 0
+        call_lock = MOD.threading.Lock()
+
+        def fake_run(cmd, **kwargs):
+            nonlocal calls
+            with call_lock:
+                calls += 1
+            time.sleep(0.05)
+            return MOD.subprocess.CompletedProcess(cmd, 0, stdout="https://github.com/andrew-bierman/rex-status.git\n", stderr="")
+
+        git_cache: dict[str, tuple[str | None, str]] = {}
+        with mock.patch.object(MOD.subprocess, "run", side_effect=fake_run):
+            results = MOD._parallel_map(
+                lambda _: MOD._git_info_for_cwd(str(repo_dir), git_cache, need_branch=False),
+                range(8),
+                max_workers=8,
+            )
+        self.assertEqual(calls, 1, f"expected singleflight to spawn git once, got {calls}")
+        self.assertEqual(results, [("andrew-bierman/rex-status", "")] * 8)
+
+    def test_resolve_worktree_repo_zero_subprocess_when_config_and_head_present(self):
+        repo_dir = self.root / "fast-repo"
+        git_dir = repo_dir / ".git"
+        git_dir.mkdir(parents=True, exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/feat/fast\n", encoding="utf-8")
+        (git_dir / "config").write_text(
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = git@github.com:andrew-bierman/rex-status.git\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(MOD.subprocess, "run", side_effect=AssertionError("git subprocess should not run")):
+            res = MOD.resolve_worktree_repo(str(repo_dir), {})
+        self.assertEqual(res["repo"], "fast-repo")
+        self.assertEqual(res["repo_slug"], "andrew-bierman/rex-status")
+        self.assertEqual(res["branch"], "feat/fast")
+        self.assertFalse(res["is_worktree"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
