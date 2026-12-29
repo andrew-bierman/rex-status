@@ -154,7 +154,9 @@ check "bellwether with no readable version: warn" 0 '^warn  bellwether: .*not re
 
 run REX_STATUS_BELLWETHER="$RUN/nowhere/bellwether" "$DOC"
 check "REX_STATUS_BELLWETHER points nowhere: fail, but the wrappers' bellwether is ok" 1 \
-  '^fail  bellwether: ' '^ok    wrapper-bellwether: 0\.1\.2 '
+  '^fail  bellwether: .*\(REX_STATUS_BELLWETHER\) not found, so ci-wait sends no reports$' \
+  '=unset it to use bellwether on PATH' '!every command runs unwrapped' '!mise use -g' \
+  '^ok    wrapper-bellwether: 0\.1\.2 '
 mkdir -p -- "$RUN/custom"
 mv -- "$BIN/bellwether" "$RUN/custom/bw"
 run REX_STATUS_BELLWETHER="$RUN/custom/bw" "$DOC"
