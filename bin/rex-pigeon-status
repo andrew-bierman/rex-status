@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import functools
 import hashlib
 import hmac
 import http.client
@@ -39,9 +40,12 @@ MAX_RESET_IN_SECONDS = 365 * 86400
 REX_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 10
 DEFAULT_IO_WORKERS = 8
+DEFAULT_QUOTA_CACHE_TTL_S = 60
+DEFAULT_TRIAGE_TAIL_CACHE_TTL_S = 60
 _GIT_CACHE_LOCK = threading.Lock()
 _GIT_CACHE_COND = threading.Condition()
 _GIT_CACHE_INFLIGHT: dict[int, set[str]] = {}
+_QUOTA_CACHE_LOCK = threading.Lock()
 
 VALID_STATES = frozenset({"working", "idle", "limit_hit", "limit_reset", "exited"})
 VALID_KINDS = frozenset(
@@ -619,16 +623,68 @@ def _fetch_block_rpcs(rex_bin: str, session_id: str, block_id: str) -> tuple[dic
         return ps_future.result(), proc_future.result()
 
 
+_ORIGINAL_FETCH_BLOCK_RPCS = _fetch_block_rpcs
+
+
+def _fetch_all_block_rpcs(
+    rex_bin: str,
+    block_keys: list[tuple[str, str]],
+    *,
+    max_workers: int = DEFAULT_IO_WORKERS,
+) -> list[tuple[dict | None, dict | None]]:
+    """Fetch (program_status, process) RPCs for all blocks using one flat thread pool."""
+    if not block_keys:
+        return []
+    if _fetch_block_rpcs is not _ORIGINAL_FETCH_BLOCK_RPCS:
+        return _parallel_map(
+            lambda key: _fetch_block_rpcs(rex_bin, key[0], key[1]),
+            block_keys,
+            max_workers=max_workers,
+        )
+    workers = max(1, min(max_workers * 2, len(block_keys) * 2))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures: list[tuple[object, object]] = []
+        for session_id, block_id in block_keys:
+            payload = json.dumps({"block_id": block_id, "args": {}})
+            ps_future = executor.submit(
+                run_rex_json,
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                session_id,
+                "com.superlogical.terminal.program_status",
+                payload,
+            )
+            proc_future = executor.submit(
+                run_rex_json,
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                session_id,
+                "com.superlogical.terminal.process",
+                payload,
+            )
+            futures.append((ps_future, proc_future))
+        return [(ps_f.result(), proc_f.result()) for ps_f, proc_f in futures]
+
+
+def _tail_from_text(text: str) -> str:
+    """Slice bounded recent lines from terminal text strictly in memory."""
+    if not text:
+        return ""
+    tail = text[-MAX_CAPTURE_BYTES:]
+    lines = tail.splitlines()[-MAX_CAPTURE_TAIL_LINES:]
+    return "\n".join(lines)
+
+
 def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
     """Read bounded recent terminal lines strictly in memory for local pattern matching."""
     out = run_rex(
         rex_bin, "block", "capture", "-s", session_id, "-b", block_id, "--trim", "--unwrap"
     )
-    if not out:
-        return ""
-    tail = out[-MAX_CAPTURE_BYTES:]
-    lines = tail.splitlines()[-MAX_CAPTURE_TAIL_LINES:]
-    return "\n".join(lines)
+    return _tail_from_text(out or "")
 
 
 def _is_percentage(value: object) -> bool:
@@ -711,6 +767,109 @@ def collect_quotas(now: float) -> dict[str, tuple[float, int]]:
     return quotas
 
 
+_ORIGINAL_COLLECT_QUOTAS = collect_quotas
+
+
+def load_quota_cache(
+    state_dir: Path,
+    now: float,
+    *,
+    ttl_s: int = DEFAULT_QUOTA_CACHE_TTL_S,
+) -> dict[str, tuple[float, int]] | None:
+    """Load fresh content-free quota telemetry from state_dir, or None on miss/expiry."""
+    if ttl_s <= 0:
+        return None
+    path = state_dir / "pigeon-quota-cache.json"
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    if _elapsed(now, loaded.get("cached_at", 0)) >= ttl_s:
+        return None
+    raw_quotas = loaded.get("quotas")
+    if not isinstance(raw_quotas, dict):
+        return None
+    quotas: dict[str, tuple[float, int]] = {}
+    for pid, entry in raw_quotas.items():
+        if not isinstance(pid, str) or not pid:
+            continue
+        if not isinstance(entry, list) or len(entry) != 2:
+            continue
+        used, reset_ts = entry
+        if (
+            not _is_percentage(used)
+            or isinstance(reset_ts, bool)
+            or not isinstance(reset_ts, int)
+            or not (MIN_EPOCH_S <= reset_ts < MAX_EPOCH_S)
+        ):
+            continue
+        used_f = min(float(used), 100.0)
+        if reset_ts <= now:
+            if used_f >= 100.0:
+                # An exhausted window just reset: bypass cache so limit_reset fires promptly.
+                return None
+            continue
+        quotas[pid] = (used_f, reset_ts)
+    return quotas
+
+
+def save_quota_cache(
+    state_dir: Path,
+    quotas: dict[str, tuple[float, int]],
+    now: float,
+) -> None:
+    """Persist numeric quota telemetry atomically with 0600 permissions."""
+    serialized = {
+        pid: [min(float(used), 100.0), int(reset_ts)]
+        for pid, (used, reset_ts) in quotas.items()
+        if isinstance(pid, str)
+        and pid
+        and _is_percentage(used)
+        and not isinstance(reset_ts, bool)
+        and isinstance(reset_ts, int)
+        and MIN_EPOCH_S <= reset_ts < MAX_EPOCH_S
+    }
+    try:
+        save_state(
+            state_dir / "pigeon-quota-cache.json",
+            {"cached_at": int(now), "quotas": serialized},
+        )
+    except OSError:
+        pass
+
+
+def collect_quotas_cached(
+    now: float,
+    state_dir: Path | None = None,
+    *,
+    ttl_s: int = DEFAULT_QUOTA_CACHE_TTL_S,
+    write_cache: bool = True,
+) -> dict[str, tuple[float, int]]:
+    """Collect local quotas with optional persisted TTL caching."""
+    use_disk = (
+        state_dir is not None
+        and ttl_s > 0
+        and collect_quotas is _ORIGINAL_COLLECT_QUOTAS
+    )
+    if use_disk:
+        assert state_dir is not None
+        with _QUOTA_CACHE_LOCK:
+            cached = load_quota_cache(state_dir, now, ttl_s=ttl_s)
+        if cached is not None:
+            return cached
+    quotas = collect_quotas(now)
+    if use_disk and write_cache:
+        assert state_dir is not None
+        with _QUOTA_CACHE_LOCK:
+            if state_dir.is_dir():
+                save_quota_cache(state_dir, quotas, now)
+    return quotas
+
+
 def quota_limit_for_harness(
     harness: str, quotas: dict[str, tuple[float, int]], now: float
 ) -> tuple[bool, str | None]:
@@ -785,9 +944,13 @@ def inspect_block(
     include_all_sessions: bool = False,
     allow_capture: bool = True,
     rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = None,
+    prefetched_rpcs: tuple[dict | None, dict | None] | None = None,
 ) -> tuple[str, str, str | None] | None:
     """Inspect a single terminal block. Returns (harness, state, reset_at) or None."""
-    ps_doc, proc_doc = _fetch_block_rpcs(rex_bin, session_id, block_id)
+    if prefetched_rpcs is not None:
+        ps_doc, proc_doc = prefetched_rpcs
+    else:
+        ps_doc, proc_doc = _fetch_block_rpcs(rex_bin, session_id, block_id)
     if rpc_cache is not None:
         rpc_cache[(session_id, block_id)] = (ps_doc, proc_doc)
     if ps_doc is None and proc_doc is None:
@@ -1011,6 +1174,9 @@ def evaluate_once(
     include_all_sessions: bool = False,
     allow_capture: bool = True,
     scan_cache: dict | None = None,
+    state_dir: Path | None = None,
+    quota_cache_ttl_s: int = DEFAULT_QUOTA_CACHE_TTL_S,
+    write_quota_cache: bool = True,
 ) -> list[dict]:
     """Compare live Rex sessions to stored state and return new validated Pigeon events."""
     ls_doc = run_rex_json(rex_bin, "ls", "--json")
@@ -1034,7 +1200,12 @@ def evaluate_once(
     elif os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
         quotas = {}
     else:
-        quotas = collect_quotas(now)
+        quotas = collect_quotas_cached(
+            now,
+            state_dir=state_dir,
+            ttl_s=quota_cache_ttl_s,
+            write_cache=write_quota_cache,
+        )
 
     active_ids: set[str] = set()
     events: list[dict] = []
@@ -1076,19 +1247,23 @@ def evaluate_once(
         rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = (
             {} if (scan_cache is not None and not watch) else None
         )
+        prefetched_list = _fetch_all_block_rpcs(
+            rex_bin, [(target[0], target[2]) for target in block_targets]
+        )
         block_results = _parallel_map(
-            lambda target: inspect_block(
+            lambda pair: inspect_block(
                 rex_bin,
-                target[0],
-                target[2],
-                tracked.get(target[0]),
+                pair[0][0],
+                pair[0][2],
+                tracked.get(pair[0][0]),
                 quotas,
                 now,
                 include_all_sessions=include_all_sessions,
                 allow_capture=allow_capture,
                 rpc_cache=rpc_cache,
+                prefetched_rpcs=pair[1],
             ),
-            block_targets,
+            list(zip(block_targets, prefetched_list)),
         )
         if scan_cache is not None and not watch and rpc_cache is not None:
             scan_cache["ls_doc"] = ls_doc
@@ -1328,10 +1503,14 @@ def discover_portfolio_repos(
     *,
     discover_rex: bool = True,
     det_state: dict | None = None,
+    now: float | None = None,
+    cache_ttl_s: int = DEFAULT_BOARD_CACHE_TTL_S,
 ) -> list[str]:
     """Build deduplicated portfolio repo list, optionally discovering active rex-* repos.
 
-    The last discovery is kept in det_state and reused when gh fails.
+    When `now` is supplied and `det_state["discovered_repos"]` is fresh within `cache_ttl_s`,
+    cached discoveries are reused without spawning `gh repo list`. The last discovery is also
+    reused as a fallback when `gh` fails.
     """
     by_key: dict[str, str] = {}
     for repo in base_repos:
@@ -1340,6 +1519,21 @@ def discover_portfolio_repos(
             by_key[slug.lower()] = slug
 
     if discover_rex and gh_bin:
+        known = det_state.get("discovered_repos") if det_state is not None else None
+        if (
+            now is not None
+            and cache_ttl_s > 0
+            and isinstance(known, dict)
+            and known.get("owner") == owner
+            and isinstance(known.get("repos"), list)
+            and _elapsed(now, known.get("discovered_at", 0)) < cache_ttl_s
+        ):
+            for raw in known["repos"]:
+                slug = _parse_github_repo_slug(str(raw))
+                if slug:
+                    by_key.setdefault(slug.lower(), slug)
+            return sorted(by_key.values(), key=str.lower)
+
         rows = _run_cmd_json(
             [
                 gh_bin,
@@ -1362,15 +1556,16 @@ def discover_portfolio_repos(
                 if slug and slug.split("/", 1)[1].lower().startswith("rex-"):
                     found.append(slug)
             if det_state is not None:
-                det_state["discovered_repos"] = {"owner": owner, "repos": found}
-        elif det_state is not None:
-            known = det_state.get("discovered_repos")
-            if isinstance(known, dict) and known.get("owner") == owner:
-                repos = known.get("repos")
-                for raw in repos if isinstance(repos, list) else []:
-                    slug = _parse_github_repo_slug(str(raw))
-                    if slug:
-                        found.append(slug)
+                entry: dict = {"owner": owner, "repos": found}
+                if now is not None:
+                    entry["discovered_at"] = int(now)
+                det_state["discovered_repos"] = entry
+        elif isinstance(known, dict) and known.get("owner") == owner:
+            repos = known.get("repos")
+            for raw in repos if isinstance(repos, list) else []:
+                slug = _parse_github_repo_slug(str(raw))
+                if slug:
+                    found.append(slug)
         for slug in found:
             by_key.setdefault(slug.lower(), slug)
 
@@ -1470,116 +1665,157 @@ def collect_github_backlog(
     failed_repos: list[str] = []
     any_success = False
 
-    def _fetch_repo_backlog(repo: str) -> tuple[str, bool, set[int], set[int], bool]:
-        with ThreadPoolExecutor(max_workers=2) as repo_exec:
-            issues_f = repo_exec.submit(
-                _run_cmd_json,
-                [
-                    gh_bin,
-                    "issue",
-                    "list",
-                    "-R",
-                    repo,
-                    "--state",
-                    "open",
-                    "--limit",
-                    "100",
-                    "--json",
-                    "number,labels",
-                ],
-                timeout=5,
-            )
-            prs_f = repo_exec.submit(
-                _run_cmd_json,
-                [
-                    gh_bin,
-                    "pr",
-                    "list",
-                    "-R",
-                    repo,
-                    "--state",
-                    "open",
-                    "--limit",
-                    "50",
-                    "--json",
-                    "closingIssuesReferences",
-                ],
-                timeout=5,
-            )
-            issues = issues_f.result()
-            prs = prs_f.result()
+    last_counts = cache.get("counts") if isinstance(cache, dict) else None
+    if not isinstance(last_counts, dict):
+        last_counts = {}
+    last_failing = cache.get("failing_since") if isinstance(cache, dict) else None
+    if not isinstance(last_failing, dict):
+        last_failing = {}
+    prev_repos_raw = cache.get("repos") if isinstance(cache, dict) else None
+    prev_repos_set = (
+        {r for r in prev_repos_raw if isinstance(r, str)}
+        if isinstance(prev_repos_raw, list)
+        else set()
+    )
+    has_warm_counts = isinstance(cache, dict) and isinstance(cache.get("counts"), dict)
 
-        if not isinstance(issues, list):
-            return repo, True, set(), set(), False
-        open_nums: set[int] = set()
-        repo_excluded: set[int] = set()
-        for issue in issues:
-            if not isinstance(issue, dict):
-                continue
-            num = issue.get("number")
-            if isinstance(num, bool) or not isinstance(num, int):
-                continue
-            raw_labels = issue.get("labels") or []
-            label_names = {
-                str(lbl.get("name") if isinstance(lbl, dict) else lbl).strip().lower()
-                for lbl in raw_labels
-            }
-            if label_names & blocked_labels:
-                repo_excluded.add(num)
-                continue
-            open_nums.add(num)
+    def _is_known_clean(repo: str) -> bool:
+        if not has_warm_counts or repo not in prev_repos_set or repo in last_failing:
+            return False
+        prev = last_counts.get(repo)
+        return not (isinstance(prev, int) and not isinstance(prev, bool) and prev > 0)
 
-        if open_nums:
-            if not isinstance(prs, list):
-                # Without the PRs, issues already being worked on would count as backlog.
-                return repo, True, set(), repo_excluded, False
-            linked: set[int] = set()
-            for pr in prs:
-                if not isinstance(pr, dict):
-                    continue
-                refs = pr.get("closingIssuesReferences") or []
-                if isinstance(refs, list):
-                    for ref in refs:
-                        if (
-                            isinstance(ref, dict)
-                            and isinstance(ref.get("number"), int)
-                            and not isinstance(ref.get("number"), bool)
-                        ):
-                            linked.add(ref["number"])
-            open_nums -= linked
-            repo_excluded.update(linked)
-
-        return repo, False, open_nums, repo_excluded, True
-
-    proj_future = None
-    proj_executor = None
-    if project_number > 0 and project_owner:
-        proj_executor = ThreadPoolExecutor(max_workers=1)
-        proj_future = proj_executor.submit(
-            _fetch_project_open_issues,
+    def _issue_cmd(repo: str) -> list[str]:
+        return [
             gh_bin,
-            project_owner,
-            project_number,
-            canonical_by_key,
-            blocked_labels,
-        )
-    try:
-        repo_results = _parallel_map(_fetch_repo_backlog, repos, max_workers=6)
-        proj_issues = proj_future.result() if proj_future is not None else {}
-    finally:
-        if proj_executor is not None:
-            proj_executor.shutdown(wait=True)
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "100",
+            "--json",
+            "number,labels",
+        ]
 
-    for repo, failed, open_nums, repo_excluded, ok in repo_results:
-        if repo_excluded:
-            excluded.setdefault(repo, set()).update(repo_excluded)
-        if failed:
-            failed_repos.append(repo)
-            continue
-        if ok:
+    def _pr_cmd(repo: str) -> list[str]:
+        return [
+            gh_bin,
+            "pr",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "50",
+            "--json",
+            "closingIssuesReferences",
+        ]
+
+    def _extract_linked_prs(prs: object) -> set[int] | None:
+        if not isinstance(prs, list):
+            return None
+        linked: set[int] = set()
+        for pr in prs:
+            if not isinstance(pr, dict):
+                continue
+            refs = pr.get("closingIssuesReferences") or []
+            if isinstance(refs, list):
+                for ref in refs:
+                    if (
+                        isinstance(ref, dict)
+                        and isinstance(ref.get("number"), int)
+                        and not isinstance(ref.get("number"), bool)
+                    ):
+                        linked.add(ref["number"])
+        return linked
+
+    workers = max(2, min(DEFAULT_IO_WORKERS, max(1, len(repos) * 2 + 1)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        proj_future = (
+            pool.submit(
+                _fetch_project_open_issues,
+                gh_bin,
+                project_owner,
+                project_number,
+                canonical_by_key,
+                blocked_labels,
+            )
+            if project_number > 0 and project_owner
+            else None
+        )
+        issue_futures = {
+            repo: pool.submit(_run_cmd_json, _issue_cmd(repo), timeout=5)
+            for repo in repos
+        }
+        # Speculatively overlap PR lookup for cold/active repos; skip for known-clean repos
+        # until Phase 1 or project items show an open issue.
+        pr_futures = {
+            repo: pool.submit(_run_cmd_json, _pr_cmd(repo), timeout=5)
+            for repo in repos
+            if not _is_known_clean(repo)
+        }
+
+        proj_issues = proj_future.result() if proj_future is not None else {}
+        parsed_open: dict[str, set[int]] = {}
+        ok_repos: set[str] = set()
+
+        for repo in repos:
+            issues = issue_futures[repo].result()
+            if not isinstance(issues, list):
+                failed_repos.append(repo)
+                continue
+            open_nums: set[int] = set()
+            repo_excluded: set[int] = set()
+            for issue in issues:
+                if not isinstance(issue, dict):
+                    continue
+                num = issue.get("number")
+                if isinstance(num, bool) or not isinstance(num, int):
+                    continue
+                raw_labels = issue.get("labels") or []
+                label_names = {
+                    str(lbl.get("name") if isinstance(lbl, dict) else lbl).strip().lower()
+                    for lbl in raw_labels
+                }
+                if label_names & blocked_labels:
+                    repo_excluded.add(num)
+                    continue
+                open_nums.add(num)
+            if repo_excluded:
+                excluded.setdefault(repo, set()).update(repo_excluded)
+            parsed_open[repo] = open_nums
+            ok_repos.add(repo)
+
+        # Fetch PRs lazily only for known-clean repos that turned out to have open/project issues.
+        for repo in ok_repos:
+            if repo in pr_futures:
+                continue
+            proj_nums = proj_issues.get(repo, set()) - excluded.get(repo, set())
+            if parsed_open[repo] or proj_nums:
+                pr_futures[repo] = pool.submit(_run_cmd_json, _pr_cmd(repo), timeout=5)
+
+        for repo in repos:
+            if repo not in ok_repos:
+                continue
+            open_nums = parsed_open[repo]
+            proj_nums = proj_issues.get(repo, set()) - excluded.get(repo, set())
+            if open_nums or proj_nums:
+                pr_fut = pr_futures.get(repo)
+                prs = pr_fut.result() if pr_fut is not None else None
+                linked = _extract_linked_prs(prs)
+                if linked is None:
+                    # Without the PRs, issues already being worked on would count as backlog.
+                    failed_repos.append(repo)
+                    continue
+                open_nums = open_nums - linked
+                excluded.setdefault(repo, set()).update(linked)
             any_success = True
-        if open_nums:
-            issue_sets[repo] = open_nums
+            if open_nums:
+                issue_sets[repo] = open_nums
 
     if proj_issues:
         any_success = True
@@ -1588,9 +1824,6 @@ def collect_github_backlog(
                 continue  # its linked PRs and blocked issues are unknown
             issue_sets.setdefault(repo, set()).update(nums - excluded.get(repo, set()))
 
-    last_counts = cache.get("counts") if isinstance(cache, dict) else None
-    if not isinstance(last_counts, dict):
-        last_counts = {}
     if not any_success:
         return {
             r: int(last_counts[r])
@@ -1603,9 +1836,6 @@ def collect_github_backlog(
     counts = {repo: len(nums) for repo, nums in sorted(issue_sets.items()) if nums}
     # A repo gh could not answer for keeps its last known count instead of dropping to zero.
     # The count expires, so a repo that was deleted or lost access does not alert forever.
-    last_failing = cache.get("failing_since") if isinstance(cache, dict) else None
-    if not isinstance(last_failing, dict):
-        last_failing = {}
     failing_since: dict[str, int] = {}
     for repo in failed_repos:
         since = last_failing.get(repo)
@@ -1631,14 +1861,20 @@ def collect_github_backlog(
     return counts
 
 
+@functools.lru_cache(maxsize=256)
+def _repo_alias_patterns(repo: str) -> tuple[re.Pattern[str], ...]:
+    """Compile and cache case-insensitive boundary regexes for a repo's aliases."""
+    return tuple(
+        re.compile(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", re.IGNORECASE)
+        for alias in _repo_aliases(repo)
+    )
+
+
 def _text_matches_repo(text: str, repo: str) -> bool:
     """Case-insensitive boundary match for repo short name or known alias."""
     if not text:
         return False
-    for alias in _repo_aliases(repo):
-        if re.search(rf"(?<![A-Za-z0-9]){re.escape(alias)}(?![A-Za-z0-9])", text, re.IGNORECASE):
-            return True
-    return False
+    return any(pat.search(text) is not None for pat in _repo_alias_patterns(repo))
 
 
 def _read_origin_slug_from_git_config(config_path: Path) -> str | None:
@@ -1994,9 +2230,8 @@ def inspect_board_sessions(
             target for target in block_targets if (target[0], target[3]) not in cached_rpcs
         ]
         fetched_missing = (
-            _parallel_map(
-                lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
-                missing_targets,
+            _fetch_all_block_rpcs(
+                rex_bin, [(target[0], target[3]) for target in missing_targets]
             )
             if missing_targets
             else []
@@ -2011,9 +2246,8 @@ def inspect_board_sessions(
             for target in block_targets
         ]
     else:
-        block_rpcs = _parallel_map(
-            lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
-            block_targets,
+        block_rpcs = _fetch_all_block_rpcs(
+            rex_bin, [(target[0], target[3]) for target in block_targets]
         )
 
     for (sid, session_label, sess_idle_epoch, bid, block_label), (ps_doc, proc_doc) in zip(
@@ -2086,7 +2320,13 @@ def evaluate_board_starved(
 ) -> list[dict]:
     """Evaluate portfolio backlog vs Rex workers and emit debounced rex.board.starved."""
     portfolio = discover_portfolio_repos(
-        gh_bin, project_owner, repos, discover_rex=discover_rex, det_state=det_state
+        gh_bin,
+        project_owner,
+        repos,
+        discover_rex=discover_rex,
+        det_state=det_state,
+        now=now,
+        cache_ttl_s=cache_ttl_s,
     )
     if not portfolio:
         return []
@@ -3749,15 +3989,25 @@ def collect_triage_snapshot(
     stale_days: int = DEFAULT_TRIAGE_STALE_DAYS,
     away_min_seconds: int = DEFAULT_AWAY_MIN_SECONDS,
     update_state: bool = True,
+    quota_cache_ttl_s: int = DEFAULT_QUOTA_CACHE_TTL_S,
+    tail_cache: dict | None = None,
 ) -> dict | None:
     """Build an attention-sorted 3-bucket triage snapshot with worktree + away-note enrichment."""
     if os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
         ls_doc = run_rex_json(rex_bin, "ls", "--json")
         quotas: dict[str, tuple[float, int]] = {}
     else:
+        if update_state and quota_cache_ttl_s > 0:
+            state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with ThreadPoolExecutor(max_workers=2) as pre_exec:
             ls_fut = pre_exec.submit(run_rex_json, rex_bin, "ls", "--json")
-            quota_fut = pre_exec.submit(collect_quotas, now)
+            quota_fut = pre_exec.submit(
+                collect_quotas_cached,
+                now,
+                state_dir,
+                ttl_s=quota_cache_ttl_s,
+                write_cache=update_state,
+            )
             ls_doc = ls_fut.result()
             quotas = quota_fut.result()
     if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
@@ -3770,14 +4020,14 @@ def collect_triage_snapshot(
         quotas = {}
 
     git_cache: dict[str, tuple[str | None, str]] = {}
+    tail_cache_lock = threading.Lock()
 
     _session_entries, block_targets = _collect_terminal_blocks(
         rex_bin, sessions_list, watch=watch
     )
 
-    block_rpcs = _parallel_map(
-        lambda target: _fetch_block_rpcs(rex_bin, target[0], target[2]),
-        block_targets,
+    block_rpcs = _fetch_all_block_rpcs(
+        rex_bin, [(target[0], target[2]) for target in block_targets]
     )
 
     candidates: list[dict] = []
@@ -3818,40 +4068,76 @@ def collect_triage_snapshot(
                 and harness == "claude-code"
                 and osc_kind in ("permission", "question")
             )
-            if need_screen:
-                with ThreadPoolExecutor(max_workers=2) as io_exec:
-                    screen_f = io_exec.submit(_read_screen_text, rex_bin, sid, bid)
-                    tail_f = io_exec.submit(capture_tail_in_memory, rex_bin, sid, bid)
-                    screen = screen_f.result()
-                    tail = tail_f.result()
-                parsed = parse_choice_prompt(screen, osc_kind)
-                if parsed is not None:
-                    choice = {
-                        "kind": parsed["kind"],
-                        "what": parsed["what"],
-                        "question": parsed["question"],
-                        "options": parsed["options"],
-                        "updated_at": osc_updated_raw,
-                        "prompt_hash": compute_prompt_hash(
-                            parsed["kind"],
-                            str(osc_updated_raw) if osc_updated_raw is not None else None,
-                            parsed["text"],
-                        ),
-                    }
-            else:
-                tail = capture_tail_in_memory(rex_bin, sid, bid)
-            if tail:
-                tail_hash = compute_tail_hash(tail)
-                tail_preview = _extract_tail_preview(tail)
-                if state != "limit_hit" and (cand["ps_state"] is not None or cand["fg_is_harness"]) and LIMIT_RE.search(tail):
+            cache_key = f"{sid}|{bid}"
+            cache_sig = (osc_state, osc_kind, osc_msg, osc_updated_raw, cand["pid"])
+            cached_tail = None
+            if tail_cache is not None and not need_screen and osc_state != "blocked":
+                with tail_cache_lock:
+                    entry = tail_cache.get(cache_key)
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("sig") == cache_sig
+                    and _elapsed(now, entry.get("checked_at", 0)) < DEFAULT_TRIAGE_TAIL_CACHE_TTL_S
+                ):
+                    cached_tail = entry
+
+            if cached_tail is not None:
+                tail_hash = cached_tail.get("tail_hash")
+                tail_preview = cached_tail.get("tail_preview")
+                if state != "limit_hit" and cached_tail.get("limit_hit"):
                     state = "limit_hit"
                     reset_at = resolve_banner_reset_at(
-                        parse_reset_in_seconds(tail), None, None, now
+                        cached_tail.get("reset_in_s"), None, None, now
                     )
-            if state != "limit_hit" and osc_state not in ("blocked", "error"):
-                ask = detect_ask_in_text(osc_msg) if osc_msg else None
-                if ask is None and tail:
-                    ask = detect_ask_in_text(tail)
+                if state != "limit_hit" and osc_state not in ("blocked", "error"):
+                    ask = cached_tail.get("ask")
+            else:
+                if need_screen:
+                    screen = _read_screen_text(rex_bin, sid, bid)
+                    tail = _tail_from_text(screen) if screen else capture_tail_in_memory(rex_bin, sid, bid)
+                    parsed = parse_choice_prompt(screen, osc_kind)
+                    if parsed is not None:
+                        choice = {
+                            "kind": parsed["kind"],
+                            "what": parsed["what"],
+                            "question": parsed["question"],
+                            "options": parsed["options"],
+                            "updated_at": osc_updated_raw,
+                            "prompt_hash": compute_prompt_hash(
+                                parsed["kind"],
+                                str(osc_updated_raw) if osc_updated_raw is not None else None,
+                                parsed["text"],
+                            ),
+                        }
+                else:
+                    tail = capture_tail_in_memory(rex_bin, sid, bid)
+                tail_limit_hit = False
+                tail_reset_in_s: int | None = None
+                if tail:
+                    tail_hash = compute_tail_hash(tail)
+                    tail_preview = _extract_tail_preview(tail)
+                    if state != "limit_hit" and (cand["ps_state"] is not None or cand["fg_is_harness"]) and LIMIT_RE.search(tail):
+                        state = "limit_hit"
+                        tail_limit_hit = True
+                        tail_reset_in_s = parse_reset_in_seconds(tail)
+                        reset_at = resolve_banner_reset_at(
+                            tail_reset_in_s, None, None, now
+                        )
+                if state != "limit_hit" and osc_state not in ("blocked", "error"):
+                    ask = detect_ask_in_text(osc_msg) if osc_msg else None
+                    if ask is None and tail:
+                        ask = detect_ask_in_text(tail)
+                if tail_cache is not None and not need_screen and osc_state != "blocked":
+                    with tail_cache_lock:
+                        tail_cache[cache_key] = {
+                            "sig": cache_sig,
+                            "tail_hash": tail_hash,
+                            "tail_preview": tail_preview,
+                            "limit_hit": tail_limit_hit,
+                            "reset_in_s": tail_reset_in_s,
+                            "ask": ask,
+                            "checked_at": now,
+                        }
         elif state != "working" and state != "limit_hit" and osc_state not in ("blocked", "error") and osc_msg:
             ask = detect_ask_in_text(osc_msg)
 
@@ -4234,6 +4520,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--board-idle-threshold", type=int, help="Idle pane threshold in seconds")
     parser.add_argument("--board-debounce", type=int, help="Board starved reminder interval in seconds")
     parser.add_argument("--board-cache-ttl", type=int, help="GitHub backlog cache TTL in seconds")
+    parser.add_argument("--quota-cache-ttl", type=int, help="Local quota telemetry cache TTL in seconds (default: 60, 0 disables)")
     parser.add_argument("--disable-plugins-health", action="store_true", help="Disable rex.plugins.unhealthy detector")
     parser.add_argument("--plugins-check-interval", type=int, help="Plugin health check interval in seconds")
     parser.add_argument("--plugins-reminder-interval", type=int, help="Plugin unhealthy reminder interval in seconds")
@@ -4266,7 +4553,12 @@ def _run_triage_cli(
         if args.away_min_seconds is not None
         else _cfg_int(cfg, "away_min_seconds", DEFAULT_AWAY_MIN_SECONDS)
     )
-    if stale_days < 0 or away_min_s < 0:
+    quota_cache_ttl_s = (
+        args.quota_cache_ttl
+        if args.quota_cache_ttl is not None
+        else _cfg_int(cfg, "quota_cache_ttl_s", DEFAULT_QUOTA_CACHE_TTL_S)
+    )
+    if stale_days < 0 or away_min_s < 0 or quota_cache_ttl_s < 0:
         print("rex-pigeon-status: negative triage interval", file=sys.stderr)
         return 2
     if shutil.which(str(rex_bin)) is None:
@@ -4282,6 +4574,7 @@ def _run_triage_cli(
         stale_days=stale_days,
         away_min_seconds=away_min_s,
         update_state=not args.no_state_update,
+        quota_cache_ttl_s=quota_cache_ttl_s,
     )
     if snapshot is None:
         print("rex-pigeon-status: unable to query Rex sessions", file=sys.stderr)
@@ -4424,6 +4717,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--board-idle-threshold", args.board_idle_threshold),
         ("--board-debounce", args.board_debounce),
         ("--board-cache-ttl", args.board_cache_ttl),
+        ("--quota-cache-ttl", args.quota_cache_ttl),
         ("--plugins-check-interval", args.plugins_check_interval),
         ("--plugins-reminder-interval", args.plugins_reminder_interval),
     )
@@ -4431,6 +4725,14 @@ def main(argv: list[str] | None = None) -> int:
         if value is not None and value < 0:
             print(f"rex-pigeon-status: {flag} must be non-negative", file=sys.stderr)
             return 2
+    quota_cache_ttl_s = (
+        args.quota_cache_ttl
+        if args.quota_cache_ttl is not None
+        else _cfg_int(cfg, "quota_cache_ttl_s", DEFAULT_QUOTA_CACHE_TTL_S)
+    )
+    if quota_cache_ttl_s < 0:
+        print("rex-pigeon-status: --quota-cache-ttl must be non-negative", file=sys.stderr)
+        return 2
     if shutil.which(str(rex_bin)) is None:
         # Every later query would fail quietly and the run would look healthy forever.
         print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
@@ -4489,6 +4791,9 @@ def main(argv: list[str] | None = None) -> int:
             include_all_sessions=include_all,
             allow_capture=allow_capture,
             scan_cache=scan_cache,
+            state_dir=state_dir,
+            quota_cache_ttl_s=quota_cache_ttl_s,
+            write_quota_cache=not args.dry_run,
         )
 
         det_state = load_detector_state(state_dir)
@@ -4541,7 +4846,7 @@ def main(argv: list[str] | None = None) -> int:
             project_owner = str(board_cfg.get("project_owner") or DEFAULT_BOARD_OWNER)
             board_det_state = {
                 k: det_state[k]
-                for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "portfolio_repos")
+                for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "discovered_repos")
                 if k in det_state
             }
             evs = evaluate_board_starved(
@@ -4560,7 +4865,7 @@ def main(argv: list[str] | None = None) -> int:
                 project_owner=project_owner,
                 scan_cache=scan_cache,
             )
-            for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "portfolio_repos"):
+            for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "discovered_repos"):
                 if k in board_det_state:
                     det_state[k] = board_det_state[k]
                 else:
