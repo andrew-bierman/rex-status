@@ -1458,22 +1458,44 @@ def collect_github_backlog(
     any_success = False
 
     def _fetch_repo_backlog(repo: str) -> tuple[str, bool, set[int], set[int], bool]:
-        issues = _run_cmd_json(
-            [
-                gh_bin,
-                "issue",
-                "list",
-                "-R",
-                repo,
-                "--state",
-                "open",
-                "--limit",
-                "100",
-                "--json",
-                "number,labels",
-            ],
-            timeout=5,
-        )
+        with ThreadPoolExecutor(max_workers=2) as repo_exec:
+            issues_f = repo_exec.submit(
+                _run_cmd_json,
+                [
+                    gh_bin,
+                    "issue",
+                    "list",
+                    "-R",
+                    repo,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "100",
+                    "--json",
+                    "number,labels",
+                ],
+                timeout=5,
+            )
+            prs_f = repo_exec.submit(
+                _run_cmd_json,
+                [
+                    gh_bin,
+                    "pr",
+                    "list",
+                    "-R",
+                    repo,
+                    "--state",
+                    "open",
+                    "--limit",
+                    "50",
+                    "--json",
+                    "closingIssuesReferences",
+                ],
+                timeout=5,
+            )
+            issues = issues_f.result()
+            prs = prs_f.result()
+
         if not isinstance(issues, list):
             return repo, True, set(), set(), False
         open_nums: set[int] = set()
@@ -1495,22 +1517,6 @@ def collect_github_backlog(
             open_nums.add(num)
 
         if open_nums:
-            prs = _run_cmd_json(
-                [
-                    gh_bin,
-                    "pr",
-                    "list",
-                    "-R",
-                    repo,
-                    "--state",
-                    "open",
-                    "--limit",
-                    "50",
-                    "--json",
-                    "closingIssuesReferences",
-                ],
-                timeout=5,
-            )
             if not isinstance(prs, list):
                 # Without the PRs, issues already being worked on would count as backlog.
                 return repo, True, set(), repo_excluded, False
@@ -3444,6 +3450,123 @@ def _summarize_persisted_health(state_dir: Path) -> dict:
     }
 
 
+def _extract_tail_preview(tail_text: str, *, max_lines: int = 2, max_chars: int = 160) -> str | None:
+    """Return a compact, single-string preview of the last non-empty lines of pane tail."""
+    if not tail_text:
+        return None
+    non_empty = [_clean_inline(line) for line in tail_text.splitlines()]
+    non_empty = [line for line in non_empty if line]
+    if not non_empty:
+        return None
+    preview = " | ".join(non_empty[-max_lines:])
+    if len(preview) > max_chars:
+        preview = preview[: max_chars - 1] + "…"
+    return preview
+
+
+def _build_triage_candidate(
+    sid: str,
+    session_label: str,
+    bid: str,
+    block_label: str,
+    ps_doc: dict | None,
+    proc_doc: dict | None,
+    quotas: dict[str, tuple[float, int]],
+    now: float,
+    *,
+    include_all_sessions: bool,
+) -> dict | None:
+    """Classify a single block's base Pigeon state before capture/worktree enrichment."""
+    if ps_doc is None and proc_doc is None:
+        return None
+
+    records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
+    rec_list = records if isinstance(records, list) else []
+    root_rec, background_tasks = _extract_root_and_background(rec_list)
+
+    ps_state: str | None = None
+    ps_harness: str | None = None
+    ps_limit = False
+    ps_all_done = False
+    ps_reset_in_s: int | None = None
+    if rec_list:
+        ps_state, ps_harness, ps_limit, ps_all_done, ps_reset_in_s = fold_program_status(
+            rec_list
+        )
+
+    proc_harness, is_bare_shell, has_last_exit, fg_is_harness = extract_process_harness(
+        proc_doc
+    )
+    harness = ps_harness or proc_harness
+    if harness is None:
+        if not include_all_sessions:
+            return None
+        harness = "unknown"
+
+    osc_state = root_rec.get("state") if isinstance(root_rec, dict) else None
+    osc_kind = root_rec.get("kind") if isinstance(root_rec, dict) else None
+    osc_updated_raw = root_rec.get("updated_at") if isinstance(root_rec, dict) else None
+    updated_epoch = parse_iso_epoch(osc_updated_raw) or 0
+    osc_msg = _clean_inline(
+        (root_rec.get("msg") or root_rec.get("title") or "")
+        if isinstance(root_rec, dict)
+        else ""
+    )
+
+    if proc_harness is not None:
+        base_state = ps_state or "working"
+    elif is_bare_shell:
+        if ps_all_done or has_last_exit:
+            if not include_all_sessions:
+                return None
+            base_state = "exited"
+        elif include_all_sessions:
+            base_state = "idle"
+        else:
+            return None
+    elif has_last_exit and ps_state != "working":
+        if not include_all_sessions:
+            return None
+        base_state = "exited"
+    elif ps_state is not None:
+        base_state = ps_state
+    elif include_all_sessions:
+        base_state = "idle"
+    else:
+        return None
+
+    reset_at: str | None = None
+    state = base_state
+    if base_state != "exited":
+        quota_exhausted, quota_reset_at = quota_limit_for_harness(harness, quotas, now)
+        if quota_exhausted:
+            state, reset_at = "limit_hit", quota_reset_at
+        elif ps_limit and ps_state != "working":
+            state = "limit_hit"
+            reset_at = resolve_banner_reset_at(ps_reset_in_s, quota_reset_at, None, now)
+
+    cwd, pid = _extract_cwd_and_pid(proc_doc, root_rec)
+    return {
+        "sid": sid,
+        "session_label": session_label,
+        "bid": bid,
+        "block_label": block_label,
+        "harness": harness,
+        "fg_is_harness": fg_is_harness,
+        "ps_state": ps_state,
+        "osc_state": osc_state,
+        "osc_kind": osc_kind,
+        "osc_updated_raw": osc_updated_raw,
+        "updated_epoch": updated_epoch,
+        "osc_msg": osc_msg,
+        "background_tasks": background_tasks,
+        "state": state,
+        "reset_at": reset_at,
+        "cwd": cwd or "",
+        "pid": pid,
+    }
+
+
 def collect_triage_snapshot(
     rex_bin: str,
     state_dir: Path,
@@ -3470,7 +3593,6 @@ def collect_triage_snapshot(
         quotas = collect_quotas(now)
 
     git_cache: dict[str, tuple[str | None, str]] = {}
-    panes: list[dict] = []
 
     _session_entries, block_targets = _collect_terminal_blocks(
         rex_bin, sessions_list, watch=watch
@@ -3483,97 +3605,19 @@ def collect_triage_snapshot(
 
     candidates: list[dict] = []
     for (sid, session_label, bid, block_label), (ps_doc, proc_doc) in zip(block_targets, block_rpcs):
-        if ps_doc is None and proc_doc is None:
-            continue
-
-        records = ps_doc.get("records") if isinstance(ps_doc, dict) else None
-        rec_list = records if isinstance(records, list) else []
-        root_rec, background_tasks = _extract_root_and_background(rec_list)
-
-        ps_state: str | None = None
-        ps_harness: str | None = None
-        ps_limit = False
-        ps_all_done = False
-        ps_reset_in_s: int | None = None
-        if rec_list:
-            ps_state, ps_harness, ps_limit, ps_all_done, ps_reset_in_s = fold_program_status(
-                rec_list
-            )
-
-        proc_harness, is_bare_shell, has_last_exit, fg_is_harness = extract_process_harness(
-            proc_doc
+        cand = _build_triage_candidate(
+            sid,
+            session_label,
+            bid,
+            block_label,
+            ps_doc,
+            proc_doc,
+            quotas,
+            now,
+            include_all_sessions=include_all_sessions,
         )
-        harness = ps_harness or proc_harness
-        if harness is None:
-            if not include_all_sessions:
-                continue
-            harness = "unknown"
-
-        osc_state = root_rec.get("state") if isinstance(root_rec, dict) else None
-        osc_kind = root_rec.get("kind") if isinstance(root_rec, dict) else None
-        osc_updated_raw = root_rec.get("updated_at") if isinstance(root_rec, dict) else None
-        updated_epoch = parse_iso_epoch(osc_updated_raw) or 0
-        osc_msg = _clean_inline(
-            (root_rec.get("msg") or root_rec.get("title") or "")
-            if isinstance(root_rec, dict)
-            else ""
-        )
-
-        # Base Pigeon-compatible state.
-        if proc_harness is not None:
-            base_state = ps_state or "working"
-        elif is_bare_shell:
-            if ps_all_done or has_last_exit:
-                if not include_all_sessions:
-                    continue
-                base_state = "exited"
-            elif include_all_sessions:
-                base_state = "idle"
-            else:
-                continue
-        elif has_last_exit and ps_state != "working":
-            if not include_all_sessions:
-                continue
-            base_state = "exited"
-        elif ps_state is not None:
-            base_state = ps_state
-        elif include_all_sessions:
-            base_state = "idle"
-        else:
-            continue
-
-        reset_at: str | None = None
-        state = base_state
-        if base_state != "exited":
-            quota_exhausted, quota_reset_at = quota_limit_for_harness(harness, quotas, now)
-            if quota_exhausted:
-                state, reset_at = "limit_hit", quota_reset_at
-            elif ps_limit and ps_state != "working":
-                state = "limit_hit"
-                reset_at = resolve_banner_reset_at(ps_reset_in_s, quota_reset_at, None, now)
-
-        cwd, pid = _extract_cwd_and_pid(proc_doc, root_rec)
-        candidates.append(
-            {
-                "sid": sid,
-                "session_label": session_label,
-                "bid": bid,
-                "block_label": block_label,
-                "harness": harness,
-                "fg_is_harness": fg_is_harness,
-                "ps_state": ps_state,
-                "osc_state": osc_state,
-                "osc_kind": osc_kind,
-                "osc_updated_raw": osc_updated_raw,
-                "updated_epoch": updated_epoch,
-                "osc_msg": osc_msg,
-                "background_tasks": background_tasks,
-                "state": state,
-                "reset_at": reset_at,
-                "cwd": cwd or "",
-                "pid": pid,
-            }
-        )
+        if cand is not None:
+            candidates.append(cand)
 
     def _enrich_candidate(cand: dict) -> dict:
         sid = cand["sid"]
@@ -3589,6 +3633,7 @@ def collect_triage_snapshot(
         choice: dict | None = None
         ask: tuple[str, str] | None = None
         tail_hash: str | None = None
+        tail_preview: str | None = None
 
         if allow_capture and state != "working" and state != "exited":
             need_screen = (
@@ -3620,6 +3665,7 @@ def collect_triage_snapshot(
                 tail = capture_tail_in_memory(rex_bin, sid, bid)
             if tail:
                 tail_hash = compute_tail_hash(tail)
+                tail_preview = _extract_tail_preview(tail)
                 if state != "limit_hit" and (cand["ps_state"] is not None or cand["fg_is_harness"]) and LIMIT_RE.search(tail):
                     state = "limit_hit"
                     reset_at = resolve_banner_reset_at(
@@ -3682,6 +3728,7 @@ def collect_triage_snapshot(
             "updated_epoch": cand["updated_epoch"],
             "reset_at": reset_at,
             "tail_hash": tail_hash,
+            "tail_preview": tail_preview,
             "can_reply": can_reply,
             "can_choose": can_choose,
         }
@@ -4021,6 +4068,103 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _run_triage_cli(
+    args: argparse.Namespace,
+    cfg: dict,
+    state_dir: Path,
+    rex_bin: str,
+    watch: list[str],
+    *,
+    include_all: bool,
+    allow_capture: bool,
+) -> int:
+    """Execute --triage mode and print JSON or text snapshot."""
+    stale_days = (
+        args.stale_days
+        if args.stale_days is not None
+        else _cfg_int(cfg, "triage_stale_days", DEFAULT_TRIAGE_STALE_DAYS)
+    )
+    away_min_s = (
+        args.away_min_seconds
+        if args.away_min_seconds is not None
+        else _cfg_int(cfg, "away_min_seconds", DEFAULT_AWAY_MIN_SECONDS)
+    )
+    if stale_days < 0 or away_min_s < 0:
+        print("rex-pigeon-status: negative triage interval", file=sys.stderr)
+        return 2
+    if shutil.which(str(rex_bin)) is None:
+        print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
+        return 1
+    snapshot = collect_triage_snapshot(
+        str(rex_bin),
+        state_dir,
+        time.time(),
+        watch_sessions=watch,
+        include_all_sessions=include_all,
+        allow_capture=allow_capture,
+        stale_days=stale_days,
+        away_min_seconds=away_min_s,
+        update_state=not args.no_state_update,
+    )
+    if snapshot is None:
+        print("rex-pigeon-status: unable to query Rex sessions", file=sys.stderr)
+        return 1
+    if args.format == "text":
+        sys.stdout.write(format_triage_text(snapshot))
+    else:
+        print(json.dumps(snapshot, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
+def _run_dispatch_cli(args: argparse.Namespace, rex_bin: str) -> int:
+    """Execute --reply or --choose TOCTOU-safe dispatch mode."""
+    if not args.session or not args.block:
+        print("rex-pigeon-status: --session and --block are required", file=sys.stderr)
+        return 2
+    if not SESSION_ID_RE.fullmatch(args.session) or not SESSION_ID_RE.fullmatch(args.block):
+        print("rex-pigeon-status: invalid --session or --block identifier", file=sys.stderr)
+        return 2
+    if args.reply and args.text is None:
+        print("rex-pigeon-status: --text is required for --reply", file=sys.stderr)
+        return 2
+    if args.choose and (args.choice is None or not args.expected_prompt_hash):
+        print(
+            "rex-pigeon-status: --choice and --expected-prompt-hash are required for --choose",
+            file=sys.stderr,
+        )
+        return 2
+    if shutil.which(str(rex_bin)) is None:
+        print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
+        return 1
+
+    if args.reply:
+        res = dispatch_reply(
+            str(rex_bin),
+            args.session,
+            args.block,
+            args.text,
+            expected_pid=args.expected_pid,
+            expected_updated_at=args.expected_updated_at,
+            expected_state=args.expected_state,
+            expected_tail_hash=args.expected_tail_hash,
+        )
+    else:
+        res = dispatch_choice(
+            str(rex_bin),
+            args.session,
+            args.block,
+            args.choice,
+            args.expected_prompt_hash,
+            expected_pid=args.expected_pid,
+            expected_updated_at=args.expected_updated_at,
+            expected_kind=args.expected_kind,
+        )
+    print(json.dumps(res, separators=(",", ":"), sort_keys=True))
+    if res.get("ok"):
+        return 0
+    return 1 if res.get("result") == "failed" else 3
+
+
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     args = parse_args(argv)
@@ -4059,88 +4203,18 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.triage:
-        stale_days = (
-            args.stale_days
-            if args.stale_days is not None
-            else _cfg_int(cfg, "triage_stale_days", DEFAULT_TRIAGE_STALE_DAYS)
-        )
-        away_min_s = (
-            args.away_min_seconds
-            if args.away_min_seconds is not None
-            else _cfg_int(cfg, "away_min_seconds", DEFAULT_AWAY_MIN_SECONDS)
-        )
-        if stale_days < 0 or away_min_s < 0:
-            print("rex-pigeon-status: negative triage interval", file=sys.stderr)
-            return 2
-        if shutil.which(str(rex_bin)) is None:
-            print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
-            return 1
-        snapshot = collect_triage_snapshot(
-            str(rex_bin),
+        return _run_triage_cli(
+            args,
+            cfg,
             state_dir,
-            time.time(),
-            watch_sessions=watch,
-            include_all_sessions=include_all,
+            str(rex_bin),
+            watch,
+            include_all=include_all,
             allow_capture=allow_capture,
-            stale_days=stale_days,
-            away_min_seconds=away_min_s,
-            update_state=not args.no_state_update,
         )
-        if snapshot is None:
-            print("rex-pigeon-status: unable to query Rex sessions", file=sys.stderr)
-            return 1
-        if args.format == "text":
-            sys.stdout.write(format_triage_text(snapshot))
-        else:
-            print(json.dumps(snapshot, separators=(",", ":"), sort_keys=True))
-        return 0
 
     if args.reply or args.choose:
-        if not args.session or not args.block:
-            print("rex-pigeon-status: --session and --block are required", file=sys.stderr)
-            return 2
-        if not SESSION_ID_RE.fullmatch(args.session) or not SESSION_ID_RE.fullmatch(args.block):
-            print("rex-pigeon-status: invalid --session or --block identifier", file=sys.stderr)
-            return 2
-        if args.reply and args.text is None:
-            print("rex-pigeon-status: --text is required for --reply", file=sys.stderr)
-            return 2
-        if args.choose and (args.choice is None or not args.expected_prompt_hash):
-            print(
-                "rex-pigeon-status: --choice and --expected-prompt-hash are required for --choose",
-                file=sys.stderr,
-            )
-            return 2
-        if shutil.which(str(rex_bin)) is None:
-            print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
-            return 1
-
-        if args.reply:
-            res = dispatch_reply(
-                str(rex_bin),
-                args.session,
-                args.block,
-                args.text,
-                expected_pid=args.expected_pid,
-                expected_updated_at=args.expected_updated_at,
-                expected_state=args.expected_state,
-                expected_tail_hash=args.expected_tail_hash,
-            )
-        else:
-            res = dispatch_choice(
-                str(rex_bin),
-                args.session,
-                args.block,
-                args.choice,
-                args.expected_prompt_hash,
-                expected_pid=args.expected_pid,
-                expected_updated_at=args.expected_updated_at,
-                expected_kind=args.expected_kind,
-            )
-        print(json.dumps(res, separators=(",", ":"), sort_keys=True))
-        if res.get("ok"):
-            return 0
-        return 1 if res.get("result") == "failed" else 3
+        return _run_dispatch_cli(args, str(rex_bin))
 
     source_url = (
         args.source_url

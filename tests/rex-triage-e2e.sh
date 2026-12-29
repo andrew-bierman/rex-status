@@ -461,6 +461,81 @@ icls.key(iinst, { key = "n" })
 eq("n jumped to needs_you", iinst.selected, 1)
 icls.key(iinst, { key = "y" })
 assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Approved #1 on alpha", 1, true), "expected quick-approve notice")
+-- Wave 12: multi-select (x/V/X), sort cycling (s), batch approve (Y), batch quick-reply (T), and rich detail
+icls.key(iinst, { key = "x" })
+assert(iinst.marked["s-need:b1"] == true, "expected s-need:b1 marked")
+icls.key(iinst, { key = "X" })
+assert(next(iinst.marked) == nil, "expected marks cleared on X")
+icls.key(iinst, { key = "V" })
+assert(iinst.marked["s-need:b1"] == true and iinst.marked["s-work:b2"] == true, "expected all visible marked on V")
+icls.key(iinst, { key = "V" })
+assert(next(iinst.marked) == nil, "expected all visible unmarked on second V")
+icls.key(iinst, { key = "s" })
+eq("s cycles to recent", iinst.sort_mode, "recent")
+local sort_printed = {}
+icls.draw(iinst, { width = 100, height = 20, print = function(_, _, _, s) sort_printed[#sort_printed + 1] = s end })
+assert(sort_printed[1]:find("[sort:recent]", 1, true) ~= nil, "expected [sort:recent] in header")
+icls.key(iinst, { key = "s" })
+eq("s cycles to repo", iinst.sort_mode, "repo")
+icls.key(iinst, { key = "s" })
+eq("s cycles back to attention", iinst.sort_mode, "attention")
+icls.key(iinst, { key = "Y" })
+assert(iinst.status_notice and not iinst.status_notice.is_error and iinst.status_notice.text:find("Batch approved 1/1 panes", 1, true), "expected batch approve notice")
+icls.key(iinst, { key = "x" })
+icls.key(iinst, { key = "j" })
+icls.key(iinst, { key = "x" })
+icls.key(iinst, { key = "T" })
+assert(iinst.template_active, "expected batch template_active")
+local btpl_printed = {}
+icls.draw(iinst, { width = 100, height = 20, print = function(_, _, _, s) btpl_printed[#btpl_printed + 1] = s end })
+assert(table.concat(btpl_printed, "\n"):find("QUICK REPLY (beta):", 1, true) ~= nil, "expected batch quick reply header")
+icls.key(iinst, { key = "1" })
+assert(not iinst.template_active, "expected batch template_active cleared")
+-- Rich detail view shows pid, reset_at, tail_preview, and worktree tag
+local rich_cls = block_mod.register({
+  block_type = function(def) return { def = def } end,
+  call = function() return nil end,
+}, {})
+local rich_inst = {
+  redraw = function() end,
+  selected = 1,
+  bucket_filter = "all",
+  sort_mode = "attention",
+  search_query = "",
+  show_detail = true,
+  snapshot = {
+    counts = { needs_you = 1, working = 0, quiet = 0, total = 1 },
+    health = { board_starved = true },
+    panes = {
+      {
+        session_id = "s-rich",
+        session_label = "rich",
+        block_id = "b9",
+        harness = "codex",
+        pid = 999,
+        bucket = "needs_you",
+        state = "limit_hit",
+        reason = "rate limit",
+        reset_at = "2026-12-29T18:00:00Z",
+        tail_preview = "Line 1 | Line 2",
+        repo = "rex-status",
+        branch = "feat-rich",
+        is_worktree = true,
+        updated_epoch = 1700000000,
+        can_reply = true,
+        can_choose = false,
+      },
+    },
+  },
+}
+local rich_printed = {}
+rich_cls.draw(rich_inst, { width = 110, height = 24, print = function(_, _, _, s) rich_printed[#rich_printed + 1] = s end })
+local rich_dump = table.concat(rich_printed, "\n")
+assert(rich_dump:find("[!board]", 1, true) ~= nil, "expected [!board] health badge")
+assert(rich_dump:find("[wt]", 1, true) ~= nil, "expected [wt] worktree badge")
+assert(rich_dump:find("pid=999", 1, true) ~= nil, "expected pid in detail")
+assert(rich_dump:find("reset_at: 2026-12-29T18:00:00Z", 1, true) ~= nil, "expected reset_at in detail")
+assert(rich_dump:find("tail: Line 1 | Line 2", 1, true) ~= nil, "expected tail_preview in detail")
 -- resolve_worktree memoizes repeated cwd lookups in cache table
 local wt_cache = {}
 local wt_cached_1 = triage.resolve_worktree("/home/user/Code/rex-status.worktrees/feat-x/lua", wt_cache)

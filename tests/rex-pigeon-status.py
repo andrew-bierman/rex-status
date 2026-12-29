@@ -3528,6 +3528,35 @@ class ParallelIOTests(unittest.TestCase):
         self.assertEqual(res["branch"], "feat/fast")
         self.assertFalse(res["is_worktree"])
 
+    def test_extract_tail_preview_and_backlog_parallel_issue_pr(self):
+        self.assertIsNone(MOD._extract_tail_preview(""))
+        self.assertIsNone(MOD._extract_tail_preview("\n   \n"))
+        self.assertEqual(
+            MOD._extract_tail_preview("first\n\n  second   line  \n third line \n"),
+            "second line | third line",
+        )
+        long_line = "x" * 200
+        preview = MOD._extract_tail_preview(long_line, max_chars=20)
+        self.assertEqual(len(preview), 20)
+        self.assertTrue(preview.endswith("…"))
+
+        def fake_cmd(cmd, **kwargs):
+            if cmd[1] == "project":
+                return {"items": []}
+            time.sleep(0.05)
+            if cmd[1] == "issue":
+                return [{"number": 1, "labels": []}, {"number": 2, "labels": []}]
+            if cmd[1] == "pr":
+                return [{"closingIssuesReferences": [{"number": 2}]}]
+            return []
+
+        start = time.monotonic()
+        with mock.patch.object(MOD, "_run_cmd_json", side_effect=fake_cmd):
+            counts = MOD.collect_github_backlog("gh", ["o/a"], {}, 1797538000, project_number=0)
+        elapsed = time.monotonic() - start
+        self.assertEqual(counts, {"o/a": 1})
+        self.assertLess(elapsed, 0.095, f"expected parallel issue+pr fetch, took {elapsed:.3f}s")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
