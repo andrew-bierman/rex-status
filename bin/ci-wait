@@ -179,6 +179,7 @@ fi
 # pr mode
 num=$(gh pr view ${target:+"$target"} ${repo[@]+"${repo[@]}"} --json number --jq .number 2>/dev/null)
 [ -z "$cancelled" ] || exit "$cancelled"
+case $num in '' | *[!0-9]*) num= ;; esac
 ID=ci/pr-${num:-checks}
 emit working "Waiting for checks on PR ${num:-?}"
 watch gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --watch

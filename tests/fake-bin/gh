@@ -109,7 +109,7 @@ case "$1 $2" in
     fi
     echo "Run failed"
     exit "${FAKE_GH_WATCH_EXIT:-1}" ;;
-  "pr view") echo 17 ;;
+  "pr view") printf '%s\n' "${FAKE_GH_PR_NUMBER-17}" ;;
   "pr checks")
     case "$*" in
       *--json*)

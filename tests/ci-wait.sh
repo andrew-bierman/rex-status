@@ -123,6 +123,12 @@ done id=ci/pr-17 app=ci msg=PR 17: 3 pass" -- FAKE_GH_LOG="$RUN/no-jobs.log" FAK
 t "pr failure: error, exit 1" 1 \
 "working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
 error id=ci/pr-17 app=ci msg=PR 17: 1 fail, 2 pass (exit 1)" -- FAKE_GH_LOG="$RUN/no-jobs.log" FAKE_GH_CONCLUSION=failure "$CW" pr
+t "pr null number: falls back to ci/pr-checks and PR ?" 0 \
+"working id=ci/pr-checks app=ci msg=Waiting for checks on PR ?
+done id=ci/pr-checks app=ci msg=PR ?: 3 pass" -- FAKE_GH_LOG="$RUN/no-jobs.log" FAKE_GH_PR_NUMBER=null FAKE_GH_CONCLUSION=success "$CW" pr
+t "pr empty number: falls back to ci/pr-checks and PR ?" 0 \
+"working id=ci/pr-checks app=ci msg=Waiting for checks on PR ?
+done id=ci/pr-checks app=ci msg=PR ?: 3 pass" -- FAKE_GH_LOG="$RUN/no-jobs.log" FAKE_GH_PR_NUMBER= FAKE_GH_CONCLUSION=success "$CW" pr
 t "BELLWETHER=0: no reports, same exit status" 1 "" -- \
   FAKE_GH_LOG="$RUN/no-jobs.log" BELLWETHER=0 FAKE_GH_CONCLUSION=failure "$CW" run
 t "missing Bellwether: no reports, same exit status" 1 "" -- \
