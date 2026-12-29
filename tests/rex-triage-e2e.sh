@@ -13,7 +13,7 @@ shift
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="$HOME/triage-e2e"
-mkdir -p "$WORK/wt-empty-commondir/repo/.git/worktrees/wt1" "$WORK/wt-empty-commondir/checkout"
+mkdir -p "$WORK/wt-empty-commondir/repo/.git/worktrees/wt1" "$WORK/wt-empty-commondir/checkout" "$WORK/w16-origin-repo/.git"
 
 # 1. Exercise Lua 5.1 modules directly inside Rex's own Lua 5.1 VM (unit + mock Rex 1.1 rex.plugin/block_type).
 LUA_TEST="$WORK/lua-triage-test.lua"
@@ -945,6 +945,167 @@ eq("w15 tail cached on second draw", w15_tail_calls, tail_calls_before_v + 1)
 w15_cls.key(w15_inst, { key = "escape" })
 w15_cls.key(w15_inst, { key = "escape" })
 assert(w15_inst.show_tail == false, "expected Esc to close show_tail")
+
+-- Wave 16: reset countdown parsing, GitHub slug/URL extraction, open_url, quota header polish & render caching
+eq("w16 reset 2h 15m", triage.parse_reset_in_seconds("You've hit your usage limit. Resets in 2h 15m."), 8100)
+eq("w16 reset compound", triage.parse_reset_in_seconds("Resets in 1d 2h 3m 4s"), 86400 + 7200 + 180 + 4)
+eq("w16 reset rejects hours word", triage.parse_reset_in_seconds("Resets in 3 hours"), nil)
+eq("w16 reset rejects overflow", triage.parse_reset_in_seconds("Resets in 99999999s"), nil)
+eq("w16 format_countdown h+m", triage.format_countdown(8100), "2h15m")
+eq("w16 format_countdown d+h", triage.format_countdown(90000), "1d1h")
+
+eq("w16 slug ssh", triage.parse_github_repo_slug("git@github.com:andrew-bierman/rex-status.git"), "andrew-bierman/rex-status")
+eq("w16 slug https trailing", triage.parse_github_repo_slug("https://github.com/andrew-bierman/rex-status/"), "andrew-bierman/rex-status")
+eq("w16 slug rejects traversal", triage.parse_github_repo_slug("owner/../evil"), nil)
+
+local u_pr, k_pr, n_pr = triage.extract_pr_ci_url("Review https://github.com/andrew-bierman/rex-status/pull/72 now", nil)
+eq("w16 extract pr url", u_pr, "https://github.com/andrew-bierman/rex-status/pull/72")
+eq("w16 extract pr kind", k_pr, "pr")
+eq("w16 extract pr num", n_pr, 72)
+
+local u_ci, k_ci = triage.extract_pr_ci_url("Watch https://github.com/andrew-bierman/rex-status/actions/runs/987654", nil)
+eq("w16 extract ci url", u_ci, "https://github.com/andrew-bierman/rex-status/actions/runs/987654")
+eq("w16 extract ci kind", k_ci, "ci")
+
+local u_ref, k_ref, n_ref = triage.extract_pr_ci_url("Waiting on PR #88 checks", "andrew-bierman/rex-status")
+eq("w16 extract pr ref", u_ref, "https://github.com/andrew-bierman/rex-status/pull/88")
+eq("w16 extract pr ref kind", k_ref, "pr")
+eq("w16 extract pr ref num", n_ref, 88)
+
+assert(not triage.is_safe_https_url("javascript:alert(1)"), "expected javascript URL rejected")
+assert(not triage.is_safe_https_url("http://github.com/a/b"), "expected non-https URL rejected")
+assert(not triage.is_safe_https_url("https://github.com/a/b;rm -rf /"), "expected space/unsafe URL rejected")
+
+-- open_url validation, RPC fallback, and unsupported behavior
+local bad_open = triage.open_url({}, { url = "file:///etc/passwd" })
+eq("w16 open_url rejects file", bad_open.result, "invalid")
+
+local opened_via_sys = nil
+local sys_open = triage.open_url({
+  call = function(method, payload)
+    if method == "ui.open_url" then return nil, "method_not_found" end
+    if method == "system.open_url" then
+      opened_via_sys = payload.url
+      return true
+    end
+    return nil, "unexpected"
+  end,
+}, { url = "https://github.com/andrew-bierman/rex-status/pull/72" })
+eq("w16 open_url system fallback ok", sys_open.ok, true)
+eq("w16 open_url system fallback url", opened_via_sys, "https://github.com/andrew-bierman/rex-status/pull/72")
+
+-- Real .git/config remote origin resolution in resolve_worktree
+local w16_repo = "$WORK/w16-origin-repo"
+local head_f = assert(io.open(w16_repo .. "/.git/HEAD", "w"))
+head_f:write("ref: refs/heads/feat/url-action\n")
+head_f:close()
+local cfg_f = assert(io.open(w16_repo .. "/.git/config", "w"))
+cfg_f:write('[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = git@github.com:andrew-bierman/rex-status.git\n')
+cfg_f:close()
+local w16_wt = triage.resolve_worktree(w16_repo, {})
+eq("w16 wt repo_slug", w16_wt.repo_slug, "andrew-bierman/rex-status")
+eq("w16 wt repo_url", w16_wt.repo_url, "https://github.com/andrew-bierman/rex-status/tree/feat/url-action")
+
+-- Block UX: quota header badge, row hints ([PR#88], limit countdown), u open_url + clipboard fallback, render caches
+local w16_opened, w16_copied = nil, nil
+local w16_now = 1798365660
+local w16_cls = block_mod.register({
+  block_type = function(def) return def end,
+  time = { now = function() return w16_now end },
+  open_url = function(u) w16_opened = u; return true end,
+  set_clipboard = function(v) w16_copied = v end,
+  call = function(method, payload)
+    if method == "session.list" then
+      return {
+        sessions = {
+          { session_id = "s-lim", label = "Lim" },
+          { session_id = "s-pr", label = "PRPane" },
+        },
+      }
+    elseif method == "session.attach" then
+      return {}
+    elseif method == "session.list_blocks" then
+      return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } }
+    elseif method == "com.superlogical.terminal.program_status" then
+      if payload.session_id == "s-lim" then
+        return { records = { { state = "idle", app = "claude-code", msg = "You've hit your usage limit. Resets in 2h 15m.", updated_at = "2026-12-27T10:00:00Z" } } }
+      end
+      return { records = { { state = "idle", app = "codex", msg = "Should I merge PR #88?", updated_at = "2026-12-27T09:59:00Z" } } }
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "codex", pid = 888, cwd = w16_repo } }
+    elseif method == "com.superlogical.terminal.format" then
+      return { content = "ok\n" }
+    end
+    return {}
+  end,
+}, { refresh_seconds = 10 })
+
+local w16_inst = { redraw = function() end }
+w16_cls.create(w16_inst)
+eq("w16 counts.limit_hit", w16_inst.snapshot.counts.limit_hit, 1)
+assert(w16_inst.snapshot.counts.soonest_reset_epoch == w16_now + 8100, "expected soonest_reset_epoch")
+
+local w16_lines = {}
+w16_cls.draw(w16_inst, { width = 110, height = 22, print = function(_, _, _, s) w16_lines[#w16_lines + 1] = s end })
+local w16_dump = table.concat(w16_lines, "\n")
+assert(w16_dump:find("[!1 limit 2h15m]", 1, true) ~= nil, "expected quota limit badge in header: " .. w16_dump)
+assert(w16_dump:find("limit (2h15m)", 1, true) ~= nil, "expected limit countdown in row: " .. w16_dump)
+assert(w16_dump:find("PR#88", 1, true) ~= nil, "expected PR#88 hint in row: " .. w16_dump)
+
+-- Hot-path render caches reuse exact plan & bucket bar tables on steady redraw
+local cached_plan_ref = w16_inst._plan_cache and w16_inst._plan_cache.plan
+local cached_bar_ref = w16_inst._bucket_bar_cache and w16_inst._bucket_bar_cache.bar
+assert(cached_plan_ref ~= nil and cached_bar_ref ~= nil, "expected _plan_cache and _bucket_bar_cache populated")
+w16_cls.draw(w16_inst, { width = 110, height = 22, print = function() end })
+assert(w16_inst._plan_cache.plan == cached_plan_ref, "expected _plan_cache hit on redraw")
+assert(w16_inst._bucket_bar_cache.bar == cached_bar_ref, "expected _bucket_bar_cache hit on redraw")
+
+-- Pressing d shows reset_at + countdown and url in detail drawer
+w16_cls.key(w16_inst, { key = "d" })
+local w16_det = {}
+w16_cls.draw(w16_inst, { width = 110, height = 24, print = function(_, _, _, s) w16_det[#w16_det + 1] = s end })
+local w16_det_dump = table.concat(w16_det, "\n")
+assert(w16_det_dump:find("(in 2h15m)", 1, true) ~= nil, "expected reset countdown in detail drawer: " .. w16_det_dump)
+assert(w16_det_dump:find("url: https://github.com/andrew-bierman/rex-status/tree/feat/url-action", 1, true) ~= nil, "expected repo branch url in detail drawer: " .. w16_det_dump)
+
+-- Move to PRPane (second item) and press u to open PR #88 URL
+w16_cls.key(w16_inst, { key = "j" })
+w16_cls.key(w16_inst, { key = "u" })
+eq("w16 u opened PR URL", w16_opened, "https://github.com/andrew-bierman/rex-status/pull/88")
+assert(w16_inst.status_notice and w16_inst.status_notice.text:find("Opened https://github.com/andrew-bierman/rex-status/pull/88", 1, true) ~= nil, "expected Opened notice")
+
+-- Search haystack caches and matches by URL/PR number
+w16_cls.key(w16_inst, { key = "/" })
+for _, ch in ipairs({ "p", "u", "l", "l", "/", "8", "8" }) do
+  w16_cls.key(w16_inst, { key = ch })
+end
+assert(type(w16_inst._search_haystacks) == "table" and #w16_inst._search_haystacks == 2, "expected search haystacks cached")
+local hs_vis = block_mod._internal.filter_panes(w16_inst.snapshot.panes, "all", "pull/88", "all", "all", false, w16_inst._search_haystacks)
+eq("w16 search matches url", #hs_vis, 1)
+eq("w16 search matched PRPane", hs_vis[1].pane.session_id, "s-pr")
+
+-- Clipboard fallback when open_url RPC is unsupported
+local w16_clip_only = nil
+local w16_fb_cls = block_mod.register({
+  block_type = function(def) return def end,
+  time = { now = function() return w16_now end },
+  set_clipboard = function(v) w16_clip_only = v end,
+  call = function(method)
+    if method == "session.list" then return { sessions = { { session_id = "s-fb", label = "FB" } } } end
+    if method == "session.attach" then return {} end
+    if method == "session.list_blocks" then return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } } end
+    if method == "com.superlogical.terminal.program_status" then
+      return { records = { { state = "working", app = "codex", msg = "CI https://github.com/andrew-bierman/rex-status/actions/runs/555", updated_at = "2026-12-27T10:00:00Z" } } }
+    end
+    if method == "com.superlogical.terminal.process" then return { foreground = { name = "codex", pid = 999, cwd = w16_repo } } end
+    return nil, "method_not_found"
+  end,
+}, { refresh_seconds = 10 })
+local w16_fb_inst = { redraw = function() end }
+w16_fb_cls.create(w16_fb_inst)
+w16_fb_cls.key(w16_fb_inst, { key = "u" })
+eq("w16 u clipboard fallback", w16_clip_only, "https://github.com/andrew-bierman/rex-status/actions/runs/555")
+assert(w16_fb_inst.status_notice and w16_fb_inst.status_notice.text:find("Copied URL:", 1, true) ~= nil, "expected Copied URL notice")
 
 print("PASS_LUA_UNIT")
 EOF
