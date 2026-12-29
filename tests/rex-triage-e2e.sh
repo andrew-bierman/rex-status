@@ -293,6 +293,42 @@ eq("empty commondir repo", wt_empty.repo, "repo")
 eq("empty commondir branch", wt_empty.branch, "fix-commondir")
 eq("empty commondir is_worktree", wt_empty.is_worktree, true)
 
+-- gather_triage: error/blocked panes with limit-hit tail promote to limit_hit, and quiet/working panes do not set ask
+local limit_mock_rex = {
+  call = function(method, payload)
+    if method == "session.list" then
+      return {
+        sessions = {
+          { session_id = "s-err", label = "Err" },
+          { session_id = "s-work", label = "Work" },
+        },
+      }
+    elseif method == "session.attach" then
+      return {}
+    elseif method == "session.list_blocks" then
+      return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } }
+    elseif method == "com.superlogical.terminal.program_status" then
+      if payload.session_id == "s-err" then
+        return { records = { { state = "error", app = "codex", msg = "exited", updated_at = "2026-12-27T10:00:00Z" } } }
+      end
+      return { records = { { state = "working", app = "codex", msg = "Running tests", updated_at = "2026-12-27T10:00:00Z" } } }
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "codex", pid = 99 } }
+    elseif method == "com.superlogical.terminal.format" then
+      return { content = "You've hit your usage limit. Resets in 2h." }
+    end
+    return {}
+  end,
+}
+local limit_snap = triage.gather_triage(limit_mock_rex, { now = 1798365600 }, {})
+eq("limit_snap total", limit_snap.counts.total, 2)
+local by_sid_unit = {}
+for _, p in ipairs(limit_snap.panes) do by_sid_unit[p.session_id] = p end
+eq("error+limit tail state", by_sid_unit["s-err"].state, "limit_hit")
+eq("error+limit tail reason", by_sid_unit["s-err"].reason, "limit_hit")
+eq("error+limit tail bucket", by_sid_unit["s-err"].bucket, "needs_you")
+eq("working pane ask is nil", by_sid_unit["s-work"].ask, nil)
+
 print("PASS_LUA_UNIT")
 EOF
 
