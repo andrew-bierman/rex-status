@@ -50,6 +50,7 @@ jobs:
             bash tests/hygiene.sh
             python3 -I tests/isolated-rex-test.py
             bash tests/shell.sh
+            bash tests/doctor.sh
           BASH
 
   unit-python:
