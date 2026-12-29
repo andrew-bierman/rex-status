@@ -20,7 +20,7 @@ amber.setup({
     {
       "andrew-bierman/rex-status",
       main = "rex_status",
-      version = "^0.2.0",
+      version = "^0.3.0",
       build = 'mkdir -p "$AMBER_PREFIX/bin" && install -m 755 bin/ci-wait bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status "$AMBER_PREFIX/bin/"',
     },
   },
