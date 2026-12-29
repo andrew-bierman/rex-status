@@ -290,6 +290,86 @@ local prefix = utf8_row:sub(1, #utf8_row - 3)
 local last_b = prefix:byte(#prefix)
 assert(not (last_b >= 192 or (last_b >= 128 and last_b < 192 and #prefix >= 1 and prefix:find("[\192-\255][\128-\191]*$") and (#prefix - prefix:find("[\192-\255][\128-\191]*$") + 1) < 3)), "expected valid UTF-8 boundary before ellipsis")
 
+-- Rich block UX: bucket filtering (f), quick jump (1/2/3), search (/), detail drawer (d), help (?), pause (p), responsive layout
+local ux_inst = {
+  selected = 1,
+  snapshot = {
+    counts = { needs_you = 1, working = 1, quiet = 1 },
+    panes = {
+      {
+        session_id = "s-need", session_label = "alpha", block_id = "b1",
+        harness = "claude-code", bucket = "needs_you", state = "idle", reason = "permission",
+        ask = "Allow Bash?", repo = "rex-status", branch = "main",
+        can_reply = false, can_choose = true,
+        choice = { options = { { num = 1, label = "Yes" }, { num = 2, label = "No" } } },
+        background_tasks = { "pytest" },
+      },
+      {
+        session_id = "s-work", session_label = "beta", block_id = "b2",
+        harness = "codex", bucket = "working", state = "working", reason = "working",
+        repo = "pigeon", branch = "feat", can_reply = true, can_choose = false,
+      },
+      {
+        session_id = "s-quiet", session_label = "gamma", block_id = "b3",
+        harness = "agy", bucket = "quiet", state = "idle", reason = "idle",
+        repo = "rex", branch = "main", can_reply = true, can_choose = false,
+      },
+    },
+  },
+}
+-- Quick jump keys 1/2/3
+blk_cls.key(ux_inst, { key = "2" })
+eq("jump 2 working", ux_inst.selected, 2)
+blk_cls.key(ux_inst, { key = "3" })
+eq("jump 3 quiet", ux_inst.selected, 3)
+blk_cls.key(ux_inst, { key = "1" })
+eq("jump 1 needs_you", ux_inst.selected, 1)
+
+-- Bucket filter cycling (f)
+blk_cls.key(ux_inst, { key = "f" })
+eq("filter needs_you", ux_inst.bucket_filter, "needs_you")
+blk_cls.key(ux_inst, { key = "f" })
+eq("filter working", ux_inst.bucket_filter, "working")
+eq("filter working clamps selection", ux_inst.selected, 2)
+blk_cls.key(ux_inst, { key = "escape" })
+eq("escape resets filter", ux_inst.bucket_filter, "all")
+
+-- Search mode (/ -> type -> enter -> escape)
+blk_cls.key(ux_inst, { key = "/" })
+assert(ux_inst.search_active, "expected search_active")
+blk_cls.key(ux_inst, { key = "p" })
+blk_cls.key(ux_inst, { key = "i" })
+blk_cls.key(ux_inst, { key = "g" })
+blk_cls.key(ux_inst, { key = "enter" })
+eq("search keeps query", ux_inst.search_query, "pig")
+eq("search selects matching pane", ux_inst.selected, 2)
+blk_cls.key(ux_inst, { key = "escape" })
+eq("escape clears search", ux_inst.search_query, "")
+
+-- Detail drawer (d) and wide layout hints
+blk_cls.key(ux_inst, { key = "1" })
+blk_cls.key(ux_inst, { key = "d" })
+local wide_printed = {}
+blk_cls.draw(ux_inst, { width = 110, height = 24, print = function(_, _, _, s) wide_printed[#wide_printed + 1] = s end })
+local wide_text = table.concat(wide_printed, "\n")
+assert(wide_text:find("choice:2", 1, true) ~= nil, "expected wide choice hint")
+assert(wide_text:find("bg:1", 1, true) ~= nil, "expected wide bg hint")
+assert(wide_text:find("DETAIL: s-need | b1", 1, true) ~= nil, "expected detail drawer")
+assert(wide_text:find("[1] Yes", 1, true) ~= nil, "expected choice option in detail drawer")
+blk_cls.key(ux_inst, { key = "d" })
+
+-- Help overlay (?) and pause toggle (p)
+blk_cls.key(ux_inst, { key = "?" })
+local help_printed = {}
+blk_cls.draw(ux_inst, { width = 80, height = 24, print = function(_, _, _, s) help_printed[#help_printed + 1] = s end })
+assert(table.concat(help_printed, "\n"):find("KEYBINDINGS:", 1, true) ~= nil, "expected help overlay")
+blk_cls.key(ux_inst, { key = "escape" })
+assert(not ux_inst.show_help, "expected escape to close help")
+blk_cls.key(ux_inst, { key = "p" })
+local paused_printed = {}
+blk_cls.draw(ux_inst, { width = 80, height = 24, print = function(_, _, _, s) paused_printed[#paused_printed + 1] = s end })
+assert(paused_printed[1]:find("PAUSED", 1, true) ~= nil, "expected PAUSED indicator in header")
+
 -- Empty commondir falls back to /worktrees/ parent repo
 local empty_wt = "$WORK/wt-empty-commondir"
 local fh_git = assert(io.open(empty_wt .. "/checkout/.git", "w"))

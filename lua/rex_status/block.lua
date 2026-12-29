@@ -5,6 +5,18 @@ local triage = require("rex_status.triage")
 local M = {}
 M.FLAVOR = "andrew-bierman.rex-status.triage"
 
+local FILTER_CYCLE = { "all", "needs_you", "working", "quiet" }
+local BUCKET_TITLES = { needs_you = "NEEDS YOU", working = "WORKING", quiet = "QUIET" }
+local BUCKET_BY_KEY = { ["1"] = "needs_you", ["2"] = "working", ["3"] = "quiet" }
+local SHORT_HARNESS = {
+  ["claude-code"] = "cc",
+  codex = "cx",
+  opencode = "oc",
+  agy = "agy",
+  pi = "pi",
+  unknown = "?",
+}
+
 local function truncate(text, max_len)
   text = tostring(text or "")
   if max_len <= 0 then return "" end
@@ -24,6 +36,140 @@ local function truncate(text, max_len)
   return text:sub(1, cut) .. "…"
 end
 
+local function format_age_short(epoch, now_ts)
+  local ts = tonumber(epoch)
+  if not ts or ts <= 0 or not now_ts or now_ts <= 0 then return "" end
+  local diff = math.max(0, math.floor(now_ts - ts))
+  if diff < 60 then return string.format("%ds", diff) end
+  if diff < 3600 then return string.format("%dm", math.floor(diff / 60)) end
+  if diff < 86400 then return string.format("%dh", math.floor(diff / 3600)) end
+  return string.format("%dd", math.floor(diff / 86400))
+end
+
+local function pane_matches_search(pane, query_lower)
+  if query_lower == "" then return true end
+  local fields = {
+    pane.harness,
+    pane.session_label,
+    pane.session_id,
+    pane.block_label,
+    pane.repo,
+    pane.branch,
+    pane.ask,
+    pane.reason,
+    pane.state,
+    pane.bucket,
+  }
+  for i = 1, 10 do
+    local v = fields[i]
+    if v and tostring(v):lower():find(query_lower, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function filter_panes(panes, bucket_filter, search_query)
+  local out = {}
+  local q = tostring(search_query or ""):lower()
+  local bf = bucket_filter or "all"
+  for idx, pane in ipairs(panes or {}) do
+    if (bf == "all" or pane.bucket == bf) and pane_matches_search(pane, q) then
+      out[#out + 1] = { orig_idx = idx, pane = pane }
+    end
+  end
+  return out
+end
+
+local function cycle_bucket_filter(current)
+  for i, name in ipairs(FILTER_CYCLE) do
+    if name == current then
+      return FILTER_CYCLE[(i % #FILTER_CYCLE) + 1]
+    end
+  end
+  return "all"
+end
+
+local function format_pane_row(pane, is_selected, width, now_ts)
+  local cursor = is_selected and ">" or " "
+  local harness = tostring(pane.harness or "unknown")
+  local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or tostring(pane.session_id or "")
+  local detail = pane.ask or pane.reason or pane.state or ""
+
+  if width < 55 then
+    return string.format("%s [%s] %s %s", cursor, harness, label, detail)
+  end
+
+  local tag = triage.format_repo_tag(pane.repo, pane.branch)
+  if width >= 95 then
+    local age = format_age_short(pane.updated_epoch, now_ts)
+    local hints = {}
+    if type(pane.choice) == "table" and type(pane.choice.options) == "table" and #pane.choice.options > 0 then
+      hints[#hints + 1] = string.format("choice:%d", #pane.choice.options)
+    elseif pane.can_choose then
+      hints[#hints + 1] = "C"
+    end
+    if type(pane.background_tasks) == "table" and #pane.background_tasks > 0 then
+      hints[#hints + 1] = string.format("bg:%d", #pane.background_tasks)
+    end
+    if pane.can_reply then
+      hints[#hints + 1] = "R"
+    end
+    local hint_str = #hints > 0 and (" [" .. table.concat(hints, " ") .. "]") or ""
+    local age_str = age ~= "" and (" " .. age) or ""
+    return string.format("%s [%s] %s (%s)%s %s%s", cursor, harness, label, tag, age_str, detail, hint_str)
+  end
+
+  return string.format("%s [%s] %s (%s) %s", cursor, harness, label, tag, detail)
+end
+
+local function build_detail_lines(pane)
+  if type(pane) ~= "table" then return {} end
+  local lines = {}
+  local tag = triage.format_repo_tag(pane.repo, pane.branch)
+  lines[#lines + 1] = string.format(
+    "DETAIL: %s | %s | %s",
+    tostring(pane.session_id or ""),
+    tostring(pane.block_id or ""),
+    tag
+  )
+  lines[#lines + 1] = string.format(
+    "  state=%s bucket=%s reason=%s reply=%s choose=%s",
+    tostring(pane.state or ""),
+    tostring(pane.bucket or ""),
+    tostring(pane.reason or ""),
+    tostring(pane.can_reply == true),
+    tostring(pane.can_choose == true)
+  )
+  if pane.ask and pane.ask ~= "" then
+    lines[#lines + 1] = "  ask: " .. tostring(pane.ask)
+  end
+  if type(pane.choice) == "table" and type(pane.choice.options) == "table" then
+    for _, opt in ipairs(pane.choice.options) do
+      lines[#lines + 1] = string.format("    [%s] %s", tostring(opt.num or "?"), tostring(opt.label or ""))
+    end
+  end
+  if type(pane.background_tasks) == "table" and #pane.background_tasks > 0 then
+    lines[#lines + 1] = "  bg: " .. table.concat(pane.background_tasks, ", ")
+  end
+  return lines
+end
+
+local function build_help_lines()
+  return {
+    "KEYBINDINGS:",
+    "  j/k, up/down   Move selection",
+    "  1 / 2 / 3      Jump to needs_you / working / quiet",
+    "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
+    "  /              Search panes (Esc clears, Enter keeps)",
+    "  d / enter      Toggle selected pane detail drawer",
+    "  g / r          Refresh now",
+    "  p              Pause / resume auto-refresh",
+    "  home / G / end Jump to first / last pane",
+    "  ?              Close help",
+  }
+end
+
 --- Register the Rex 1.1+ triage block type against the supplied rex runtime (defaults to _G.rex).
 function M.register(rex_api, settings)
   rex_api = rex_api or _G.rex
@@ -39,25 +185,53 @@ function M.register(rex_api, settings)
     description = "Attention-sorted agent triage (needs_you, working, quiet) with worktree resolution and away-note.",
   })
 
+  local function current_visible(self)
+    local panes = (self.snapshot and self.snapshot.panes) or {}
+    return filter_panes(panes, self.bucket_filter or "all", self.search_query or "")
+  end
+
+  local function clamp_selection(self)
+    local visible = current_visible(self)
+    local count = #visible
+    if count == 0 then
+      self.selected = 0
+      return visible
+    end
+    local cur = self.selected or 0
+    for _, item in ipairs(visible) do
+      if item.orig_idx == cur then
+        return visible
+      end
+    end
+    self.selected = visible[1].orig_idx
+    return visible
+  end
+
   local function refresh(self)
+    self.refreshing = true
     local snap = triage.gather_triage(rex_api, {
       stale_days = settings.stale_days,
       away_min_seconds = settings.away_min_seconds,
       all_sessions = settings.all_sessions,
     }, view_state)
+    self.refreshing = false
     if snap then
       self.snapshot = snap
-      local count = #snap.panes
-      if count == 0 then
-        self.selected = 0
-      elseif (self.selected or 0) < 1 or self.selected > count then
-        self.selected = 1
-      end
+      self.last_refresh_at = triage.now_epoch(rex_api)
+      clamp_selection(self)
     end
   end
 
   function TriageBlock:create()
     self.selected = 1
+    self.bucket_filter = "all"
+    self.search_query = ""
+    self.search_active = false
+    self.show_detail = false
+    self.show_help = false
+    self.paused = false
+    self.refreshing = false
+    self.last_refresh_at = nil
     self.snapshot = {
       counts = { needs_you = 0, working = 0, quiet = 0, total = 0 },
       panes = {},
@@ -66,24 +240,110 @@ function M.register(rex_api, settings)
     if type(self.every) == "function" then
       local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
       self:every(interval, function()
-        refresh(self)
-        if type(self.redraw) == "function" then self:redraw() end
+        if not self.paused then
+          refresh(self)
+          if type(self.redraw) == "function" then self:redraw() end
+        end
       end)
     end
   end
 
+  local function handle_search_key(self, key, event)
+    if key == "escape" then
+      if (self.search_query or "") ~= "" then
+        self.search_query = ""
+      else
+        self.search_active = false
+      end
+      clamp_selection(self)
+      return true
+    elseif key == "enter" or key == "return" then
+      self.search_active = false
+      clamp_selection(self)
+      return true
+    elseif key == "backspace" then
+      local q = self.search_query or ""
+      if #q > 0 then
+        self.search_query = q:sub(1, #q - 1)
+        clamp_selection(self)
+      end
+      return true
+    end
+    local ch = (type(event) == "table" and type(event.text) == "string" and #event.text == 1 and event.text)
+      or (#key == 1 and key)
+    if ch and ch:byte(1) >= 32 and ch:byte(1) <= 126 then
+      self.search_query = (self.search_query or "") .. ch
+      clamp_selection(self)
+      return true
+    end
+    return false
+  end
+
   function TriageBlock:key(event)
-    local key = type(event) == "table" and event.key or ""
-    local total = self.snapshot and #self.snapshot.panes or 0
-    if (key == "j" or key == "down") and total > 0 then
-      self.selected = math.min(total, (self.selected or 1) + 1)
-    elseif (key == "k" or key == "up") and total > 0 then
-      self.selected = math.max(1, (self.selected or 1) - 1)
-    elseif key == "home" and total > 0 then
-      self.selected = 1
-    elseif (key == "end" or key == "G") and total > 0 then
-      self.selected = total
-    elseif key == "g" then
+    local key = type(event) == "table" and tostring(event.key or "") or ""
+    if self.search_active and handle_search_key(self, key, event) then
+      if type(self.redraw) == "function" then self:redraw() end
+      return
+    end
+
+    local visible = current_visible(self)
+    local vcount = #visible
+    local pos = 0
+    for i, item in ipairs(visible) do
+      if item.orig_idx == self.selected then
+        pos = i
+        break
+      end
+    end
+
+    if key == "?" then
+      self.show_help = not self.show_help
+    elseif key == "escape" then
+      if self.show_help then
+        self.show_help = false
+      elseif self.show_detail then
+        self.show_detail = false
+      elseif (self.bucket_filter or "all") ~= "all" or (self.search_query or "") ~= "" then
+        self.bucket_filter = "all"
+        self.search_query = ""
+        clamp_selection(self)
+      end
+    elseif (key == "j" or key == "down") and vcount > 0 then
+      local next_pos = math.min(vcount, math.max(1, pos) + 1)
+      self.selected = visible[next_pos].orig_idx
+    elseif (key == "k" or key == "up") and vcount > 0 then
+      local prev_pos = math.max(1, (pos > 0 and pos or 1) - 1)
+      self.selected = visible[prev_pos].orig_idx
+    elseif key == "home" and vcount > 0 then
+      self.selected = visible[1].orig_idx
+    elseif (key == "end" or key == "G") and vcount > 0 then
+      self.selected = visible[vcount].orig_idx
+    elseif BUCKET_BY_KEY[key] then
+      local target_bucket = BUCKET_BY_KEY[key]
+      if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= target_bucket then
+        self.bucket_filter = target_bucket
+      end
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      for idx, pane in ipairs(panes) do
+        if pane.bucket == target_bucket then
+          self.selected = idx
+          break
+        end
+      end
+      clamp_selection(self)
+    elseif key == "f" or key == "tab" then
+      self.bucket_filter = cycle_bucket_filter(self.bucket_filter or "all")
+      clamp_selection(self)
+    elseif key == "/" then
+      self.search_active = true
+      self.show_help = false
+    elseif key == "d" or key == "enter" or key == "return" or key == "space" then
+      if vcount > 0 then
+        self.show_detail = not self.show_detail
+      end
+    elseif key == "p" then
+      self.paused = not self.paused
+    elseif key == "g" or key == "r" then
       refresh(self)
     end
     if type(self.redraw) == "function" then self:redraw() end
@@ -93,22 +353,47 @@ function M.register(rex_api, settings)
     local snap = self.snapshot or { counts = { needs_you = 0, working = 0, quiet = 0 }, panes = {} }
     local width = math.max(20, (screen and screen.width) or 80)
     local height = math.max(5, (screen and screen.height) or 24)
+    local now_ts = triage.now_epoch(rex_api)
     local y = 1
     local counts = snap.counts or { needs_you = 0, working = 0, quiet = 0 }
-    screen:print(
-      2,
-      y,
-      truncate(
-        string.format(
-          "Rex Status  %d needs you  %d working  %d quiet",
-          counts.needs_you or 0,
-          counts.working or 0,
-          counts.quiet or 0
-        ),
-        width - 3
+
+    local status_parts = {}
+    if self.refreshing then
+      status_parts[#status_parts + 1] = "↻"
+    elseif self.paused then
+      status_parts[#status_parts + 1] = "PAUSED"
+    else
+      local age = format_age_short(self.last_refresh_at, now_ts)
+      status_parts[#status_parts + 1] = age ~= "" and ("● " .. age) or "●"
+    end
+    if (self.bucket_filter or "all") ~= "all" then
+      status_parts[#status_parts + 1] = "[" .. tostring(self.bucket_filter) .. "]"
+    end
+    if self.search_active or (self.search_query or "") ~= "" then
+      local cursor = self.search_active and "_" or ""
+      status_parts[#status_parts + 1] = "[/" .. tostring(self.search_query or "") .. cursor .. "]"
+    end
+
+    local header_base
+    if width < 55 then
+      header_base = string.format(
+        "Rex Status %d! %d~ %d.",
+        counts.needs_you or 0,
+        counts.working or 0,
+        counts.quiet or 0
       )
-    )
+    else
+      header_base = string.format(
+        "Rex Status  %d needs you  %d working  %d quiet",
+        counts.needs_you or 0,
+        counts.working or 0,
+        counts.quiet or 0
+      )
+    end
+    local header = header_base .. "  " .. table.concat(status_parts, " ")
+    screen:print(2, y, truncate(header, width - 3))
     y = y + 1
+
     if snap.away_note and snap.away_note.text then
       screen:print(
         2,
@@ -119,30 +404,52 @@ function M.register(rex_api, settings)
     end
     y = y + 1
 
+    if self.show_help then
+      for _, line in ipairs(build_help_lines()) do
+        if y >= height then break end
+        screen:print(2, y, truncate(line, width - 3))
+        y = y + 1
+      end
+      screen:print(2, height, truncate("? close help  esc back", width - 3))
+      return
+    end
+
+    local visible = filter_panes(snap.panes or {}, self.bucket_filter or "all", self.search_query or "")
     local rows = {}
     local last_bucket = nil
-    local titles = { needs_you = "NEEDS YOU", working = "WORKING", quiet = "QUIET" }
     local selected_row = 1
-    for idx, pane in ipairs(snap.panes or {}) do
+    local selected_pane = nil
+
+    for _, item in ipairs(visible) do
+      local pane = item.pane
+      local idx = item.orig_idx
       if pane.bucket ~= last_bucket then
         last_bucket = pane.bucket
-        rows[#rows + 1] = { text = titles[pane.bucket] or tostring(pane.bucket) }
+        rows[#rows + 1] = { text = BUCKET_TITLES[pane.bucket] or tostring(pane.bucket) }
       end
-      local cursor = idx == self.selected and ">" or " "
-      local tag = triage.format_repo_tag(pane.repo, pane.branch)
-      local detail = pane.ask or pane.reason or pane.state or ""
-      local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or pane.session_id
-      local line = string.format("%s [%s] %s (%s) %s", cursor, tostring(pane.harness or "unknown"), label, tag, detail)
-      rows[#rows + 1] = { text = line, pane_idx = idx }
-      if idx == self.selected then
+      local is_sel = (idx == self.selected)
+      if is_sel then
+        selected_pane = pane
+      end
+      rows[#rows + 1] = {
+        text = format_pane_row(pane, is_sel, width, now_ts),
+        pane_idx = idx,
+      }
+      if is_sel then
         selected_row = #rows
       end
     end
 
-    local avail = math.max(1, height - y)
+    local detail_lines = (self.show_detail and selected_pane) and build_detail_lines(selected_pane) or {}
+    local detail_reserved = #detail_lines > 0 and math.min(#detail_lines, math.max(2, math.floor(height / 3))) or 0
+    local avail = math.max(1, height - y - detail_reserved)
+
     if #rows == 0 then
       if y < height then
-        screen:print(2, y, truncate("No active agent panes.", width - 3))
+        local empty_msg = ((self.bucket_filter or "all") ~= "all" or (self.search_query or "") ~= "")
+          and "No matching agent panes."
+          or "No active agent panes."
+        screen:print(2, y, truncate(empty_msg, width - 3))
       end
     else
       local start_row = 1
@@ -154,7 +461,24 @@ function M.register(rex_api, settings)
         y = y + 1
       end
     end
-    screen:print(2, height, truncate("j/k move  g refresh  G/home/end jump", width - 3))
+
+    if detail_reserved > 0 then
+      for i = 1, detail_reserved do
+        if y >= height then break end
+        screen:print(2, y, truncate(detail_lines[i], width - 3))
+        y = y + 1
+      end
+    end
+
+    local footer
+    if self.search_active then
+      footer = "type to filter  enter keep  esc clear"
+    elseif width < 55 then
+      footer = "j/k f filter / search ? help"
+    else
+      footer = "j/k move  1/2/3 jump  f filter  / search  d detail  p pause  g refresh  ? help"
+    end
+    screen:print(2, height, truncate(footer, width - 3))
   end
 
   TriageBlock.methods = {
