@@ -113,7 +113,7 @@ function M.register(rex_api, settings)
       screen:print(
         2,
         y,
-        truncate("While away (" .. snap.away_note.away_for .. "): " .. snap.away_note.text, width - 3)
+        truncate("While away (" .. (snap.away_note.away_for or "") .. "): " .. snap.away_note.text, width - 3)
       )
       y = y + 1
     end
