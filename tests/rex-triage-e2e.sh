@@ -66,6 +66,9 @@ eq("asks offer rejected", triage.asks("Tell me if you'd rather have it in green.
 local r1, t1 = triage.detect_ask("Done.\n\n\`\`\`\n! sh deploy.sh\n\`\`\`\n❯ \n")
 eq("bang reason", r1, "bang_command")
 eq("bang text", t1, "Run \`! sh deploy.sh\`")
+local r_chrome, t_chrome = triage.detect_ask("Shall I merge now?\n" .. string.rep("═", 20) .. "\nshift+tab to cycle\n")
+eq("chrome stripped reason", r_chrome, "question")
+eq("chrome stripped text", t_chrome, "Shall I merge now?")
 
 -- Choice prompt parser
 local rule = string.rep("─", 50)
@@ -203,6 +206,20 @@ local inst = { redraw = function() end }
 blk_cls.create(inst)
 blk_cls.draw(inst, { width = 80, height = 20, print = function(_, _, _, s) printed[#printed + 1] = s end })
 assert(printed[1]:find("Rex Status", 1, true) ~= nil, "missing block header")
+assert(printed[2]:find("No active agent panes.", 1, true) ~= nil, "missing empty-state message")
+
+local bad_interval_inst = {}
+local every_interval = nil
+local bad_interval_cls = block_mod.register({
+  block_type = function(def) return { def = def } end,
+  call = function(method)
+    if method == "session.list" then return { sessions = {} } end
+    return {}
+  end,
+}, { refresh_seconds = 0 })
+bad_interval_inst.every = function(_, secs) every_interval = secs end
+bad_interval_cls.create(bad_interval_inst)
+eq("clamped refresh_seconds", every_interval, 1)
 
 -- classify_pane background tasks + empty session/block guards + block scrolling
 local bg_bucket, bg_reason = triage.classify_pane({ state = "working", background_tasks = { "make test" } }, 1000, 172800)

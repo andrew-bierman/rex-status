@@ -372,11 +372,16 @@ end
 local function is_chrome_line(line)
   local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
   if trimmed == "" then return true end
-  if trimmed:gsub(RULE, "") == "" and #trimmed >= 10 * #RULE then return true end
-  if trimmed:gsub(DASHES, "") == "" and #trimmed >= 10 * #DASHES then return true end
+  for _, ch in ipairs({ RULE, DASHES, "═", "━" }) do
+    if trimmed:gsub(ch, "") == "" and #trimmed >= 10 * #ch then return true end
+  end
   if trimmed == POINTER or trimmed == ">" or trimmed == "$" or trimmed == "%" then return true end
   local low = trimmed:lower()
-  if low:find("^esc to interrupt") or low:find("^bypass permissions") or low:find("^%?%s+for shortcuts") then
+  if low:find("^esc to interrupt")
+    or low:find("^bypass permissions")
+    or low:find("^%?%s+for shortcuts")
+    or low:find("^shift%+tab to cycle")
+  then
     return true
   end
   return false

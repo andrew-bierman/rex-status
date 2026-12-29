@@ -52,7 +52,8 @@ function M.register(rex_api, settings)
     }
     refresh(self)
     if type(self.every) == "function" then
-      self:every(settings.refresh_seconds or 5, function()
+      local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
+      self:every(interval, function()
         refresh(self)
         if type(self.redraw) == "function" then self:redraw() end
       end)
@@ -115,7 +116,7 @@ function M.register(rex_api, settings)
       local tag = triage.format_repo_tag(pane.repo, pane.branch)
       local detail = pane.ask or pane.reason or pane.state or ""
       local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or pane.session_id
-      local line = string.format("%s [%s] %s (%s) %s", cursor, pane.harness, label, tag, detail)
+      local line = string.format("%s [%s] %s (%s) %s", cursor, tostring(pane.harness or "unknown"), label, tag, detail)
       rows[#rows + 1] = { text = line, pane_idx = idx }
       if idx == self.selected then
         selected_row = #rows
@@ -123,13 +124,19 @@ function M.register(rex_api, settings)
     end
 
     local avail = math.max(1, height - y)
-    local start_row = 1
-    if #rows > avail and selected_row > avail then
-      start_row = selected_row - avail + 1
-    end
-    for r = start_row, math.min(#rows, start_row + avail - 1) do
-      screen:print(2, y, truncate(rows[r].text, width - 3))
-      y = y + 1
+    if #rows == 0 then
+      if y < height then
+        screen:print(2, y, truncate("No active agent panes.", width - 3))
+      end
+    else
+      local start_row = 1
+      if #rows > avail and selected_row > avail then
+        start_row = selected_row - avail + 1
+      end
+      for r = start_row, math.min(#rows, start_row + avail - 1) do
+        screen:print(2, y, truncate(rows[r].text, width - 3))
+        y = y + 1
+      end
     end
     screen:print(2, height, truncate("j/k move  g refresh", width - 3))
   end
