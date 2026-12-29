@@ -393,7 +393,7 @@ local function is_chrome_line(line)
   for _, ch in ipairs({ RULE, DASHES, "═", "━" }) do
     if trimmed:gsub(ch, "") == "" and #trimmed >= 10 * #ch then return true end
   end
-  if trimmed == POINTER or trimmed == ">" or trimmed == "$" or trimmed == "%" then return true end
+  if trimmed == POINTER or trimmed == "›" or trimmed == ">" or trimmed == "$" or trimmed == "%" then return true end
   local low = trimmed:lower()
   if low:find("^esc to interrupt")
     or low:find("^bypass permissions")
@@ -831,7 +831,7 @@ local function extract_process_info(proc_doc, root_pid)
     end
   end
   local fg = type(proc_doc.foreground) == "table" and proc_doc.foreground or {}
-  local fg_name = (tostring(fg.name or ""):match("([^/]+)$") or ""):lower()
+  local fg_name = (tostring(fg.name or ""):match("([^/]+)$") or ""):lower():gsub("^%-", "")
   local is_bare_shell = harness == nil and INTERACTIVE_SHELLS[fg_name] == true
   local pid = root_pid or (type(fg.pid) == "number" and fg.pid or nil)
   return harness, cwd, pid, is_bare_shell
