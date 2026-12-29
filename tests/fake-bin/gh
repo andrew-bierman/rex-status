@@ -11,6 +11,12 @@
 # FAKE_GH_LIST_EMPTY=1 makes it succeed without finding a run.
 # FAKE_GH_LIST_GATE and FAKE_GH_SUMMARY_GATE hold `run list` and the final
 # `pr checks --json` the way FAKE_GH_WATCH_GATE holds the watch.
+# `run list --commit` ignores the LIST variables. It prints FAKE_GH_COMMIT_RUN
+# (default 4242) after FAKE_GH_COMMIT_MISSES empty answers (default 0), counted in
+# the file FAKE_GH_COMMIT_COUNT. A nonzero FAKE_GH_COMMIT_EXIT fails it instead.
+# FAKE_GH_PR_HEADS is a file of `sha<TAB>check count` lines, one per `pr view` of headRefOid; the
+# last line repeats. Its position is kept in FAKE_GH_PR_HEADS.count. Default: HEAD with 3 checks.
+# A nonzero FAKE_GH_PR_HEADS_EXIT fails that call instead.
 # FAKE_GH_WORKFLOW sets the workflow name. FAKE_GH_HOLD="run list" (or "pr checks --json")
 # blocks that call until it is signalled, after creating FAKE_GH_HOLD_READY.
 echo "gh $*" >> "${FAKE_GH_LOG:-/dev/null}"
@@ -49,6 +55,40 @@ jobs_response() {
   printf '{"jobs":[]}\n'
 }
 
+next_call() { # FILE: counts calls in FILE and prints this one's number
+  local n=0
+  if [ -f "$1" ]; then read -r n <"$1"; fi
+  n=$((n + 1))
+  printf '%s\n' "$n" >"$1"
+  printf '%s\n' "$n"
+}
+
+commit_run() {
+  if [ "${FAKE_GH_COMMIT_EXIT:-0}" != 0 ]; then
+    echo 'fake gh: unknown flag: --commit' >&2
+    return "$FAKE_GH_COMMIT_EXIT"
+  fi
+  if [ "${FAKE_GH_COMMIT_MISSES:-0}" != 0 ] &&
+    [ "$(next_call "$FAKE_GH_COMMIT_COUNT")" -le "$FAKE_GH_COMMIT_MISSES" ]; then
+    echo # gh prints an empty line for a jq null
+    return
+  fi
+  echo "${FAKE_GH_COMMIT_RUN:-4242}"
+}
+
+pr_head() {
+  local n total
+  if [ "${FAKE_GH_PR_HEADS_EXIT:-0}" != 0 ]; then return "$FAKE_GH_PR_HEADS_EXIT"; fi
+  if [ -z "${FAKE_GH_PR_HEADS:-}" ]; then
+    printf '%s\t3\n' "$(git rev-parse HEAD)"
+    return
+  fi
+  n=$(next_call "$FAKE_GH_PR_HEADS.count")
+  total=$(($(wc -l <"$FAKE_GH_PR_HEADS")))
+  if [ "$n" -gt "$total" ]; then n=$total; fi
+  sed -n "${n}p" "$FAKE_GH_PR_HEADS"
+}
+
 wait_for_release() {
   local gate=$1 watch_timeout=${FAKE_GH_WATCH_TIMEOUT:-90}
   if ! [[ $watch_timeout =~ ^[1-9][0-9]*$ ]]; then
@@ -78,6 +118,7 @@ fi
 
 case "$1 $2" in
   "run list")
+    case " $* " in *" --commit "*) commit_run; exit ;; esac
     if [ -n "${FAKE_GH_LIST_GATE:-}" ]; then wait_for_release "$FAKE_GH_LIST_GATE"; fi
     if [ "${FAKE_GH_LIST_EXIT:-0}" != 0 ]; then
       echo 'fake gh: To get started with GitHub CLI, please run: gh auth login' >&2
@@ -109,7 +150,11 @@ case "$1 $2" in
     fi
     echo "Run failed"
     exit "${FAKE_GH_WATCH_EXIT:-1}" ;;
-  "pr view") printf '%s\n' "${FAKE_GH_PR_NUMBER-17}" ;;
+  "pr view")
+    case "$*" in
+      *headRefOid*) pr_head ;;
+      *) printf '%s\n' "${FAKE_GH_PR_NUMBER-17}" ;;
+    esac ;;
   "pr checks")
     case "$*" in
       *--json*)
