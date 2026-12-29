@@ -5,7 +5,7 @@ local triage = require("rex_status.triage")
 
 local M = {}
 
-M.version = "0.0.0"
+M.version = "0.3.10"
 
 local VALID_SHELLS = { bash = true, zsh = true, fish = true }
 local triage_state = {}
