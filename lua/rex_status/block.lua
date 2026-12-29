@@ -54,37 +54,56 @@ local function format_age_short(epoch, now_ts)
   return string.format("%dd", math.floor(diff / 86400))
 end
 
-local function pane_matches_search(pane, query_lower)
-  if query_lower == "" then return true end
-  local fields = {
-    pane.harness,
-    pane.session_label,
-    pane.session_id,
-    pane.block_label,
-    pane.repo,
-    pane.branch,
-    pane.ask,
-    pane.reason,
-    pane.state,
-    pane.bucket,
-  }
-  for i = 1, 10 do
-    local v = fields[i]
-    if v and tostring(v):lower():find(query_lower, 1, true) then
-      return true
-    end
-  end
-  return false
+local function field_matches(val, query_lower)
+  return val ~= nil and tostring(val):lower():find(query_lower, 1, true) ~= nil
 end
 
-local function filter_panes(panes, bucket_filter, search_query)
+local function pane_matches_search(pane, query_lower)
+  if query_lower == "" then return true end
+  return field_matches(pane.harness, query_lower)
+    or field_matches(pane.session_label, query_lower)
+    or field_matches(pane.session_id, query_lower)
+    or field_matches(pane.block_label, query_lower)
+    or field_matches(pane.repo, query_lower)
+    or field_matches(pane.branch, query_lower)
+    or field_matches(pane.ask, query_lower)
+    or field_matches(pane.reason, query_lower)
+    or field_matches(pane.state, query_lower)
+    or field_matches(pane.bucket, query_lower)
+end
+
+local function filter_panes(panes, bucket_filter, search_query, repo_filter, harness_filter)
   local out = {}
   local q = tostring(search_query or ""):lower()
   local bf = bucket_filter or "all"
+  local rf = repo_filter or "all"
+  local hf = harness_filter or "all"
   for idx, pane in ipairs(panes or {}) do
-    if (bf == "all" or pane.bucket == bf) and pane_matches_search(pane, q) then
+    if (bf == "all" or pane.bucket == bf)
+      and (rf == "all" or tostring(pane.repo or "") == rf)
+      and (hf == "all" or tostring(pane.harness or "") == hf)
+      and pane_matches_search(pane, q)
+    then
       out[#out + 1] = { orig_idx = idx, pane = pane }
     end
+  end
+  return out
+end
+
+local function collect_filter_values(panes, field)
+  local seen = {}
+  local vals = {}
+  for _, pane in ipairs(panes or {}) do
+    local v = pane[field]
+    if type(v) == "string" and v ~= "" and not seen[v] then
+      seen[v] = true
+      vals[#vals + 1] = v
+    end
+  end
+  table.sort(vals, function(a, b) return a:lower() < b:lower() end)
+  local out = { "all" }
+  for _, v in ipairs(vals) do
+    out[#out + 1] = v
   end
   return out
 end
@@ -103,9 +122,15 @@ local function pane_key(pane)
   return tostring(pane.session_id or "") .. ":" .. tostring(pane.block_id or "")
 end
 
-local function sort_visible_items(items, sort_mode)
+local function sort_visible_items(items, sort_mode, pinned)
+  local has_pinned = type(pinned) == "table" and next(pinned) ~= nil
   if sort_mode == "recent" then
     table.sort(items, function(a, b)
+      if has_pinned then
+        local pa = pinned[pane_key(a.pane)] == true
+        local pb = pinned[pane_key(b.pane)] == true
+        if pa ~= pb then return pa end
+      end
       local ua = tonumber(a.pane.updated_epoch) or 0
       local ub = tonumber(b.pane.updated_epoch) or 0
       if ua ~= ub then return ua > ub end
@@ -116,9 +141,21 @@ local function sort_visible_items(items, sort_mode)
       local ra = tostring(a.pane.repo or ""):lower()
       local rb = tostring(b.pane.repo or ""):lower()
       if ra ~= rb then return ra < rb end
+      if has_pinned then
+        local pa = pinned[pane_key(a.pane)] == true
+        local pb = pinned[pane_key(b.pane)] == true
+        if pa ~= pb then return pa end
+      end
       local ba = tostring(a.pane.branch or ""):lower()
       local bb = tostring(b.pane.branch or ""):lower()
       if ba ~= bb then return ba < bb end
+      return a.orig_idx < b.orig_idx
+    end)
+  elseif has_pinned then
+    table.sort(items, function(a, b)
+      local pa = pinned[pane_key(a.pane)] == true
+      local pb = pinned[pane_key(b.pane)] == true
+      if pa ~= pb then return pa end
       return a.orig_idx < b.orig_idx
     end)
   end
@@ -141,8 +178,9 @@ local function build_row_hints(pane, compact)
   return #hints > 0 and (" [" .. table.concat(hints, " ") .. "]") or ""
 end
 
-local function format_pane_row(pane, is_selected, width, now_ts, is_marked)
-  local cursor = (is_selected and ">" or " ") .. (is_marked and "*" or "")
+local function format_pane_row(pane, is_selected, width, now_ts, is_marked, is_pinned)
+  local badge = (is_pinned and "★" or "") .. (is_marked and "*" or "")
+  local cursor = (is_selected and ">" or " ") .. badge
   local harness = tostring(pane.harness or "unknown")
   local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or tostring(pane.session_id or "")
   local detail = pane.ask or pane.reason or pane.state or ""
@@ -167,8 +205,8 @@ local function format_pane_row(pane, is_selected, width, now_ts, is_marked)
   return string.format("%s [%s] %s (%s)%s %s%s", cursor, harness, label, tag, age_str, detail, hint_str)
 end
 
-local function build_display_rows(visible, sort_mode, selected_idx, marked, width, now_ts)
-  local rows = {}
+local function plan_display_rows(visible, sort_mode, selected_idx, pinned)
+  local plan = {}
   local last_group = nil
   local selected_row = 1
   local selected_pane = nil
@@ -185,30 +223,55 @@ local function build_display_rows(visible, sort_mode, selected_idx, marked, widt
   for _, item in ipairs(visible) do
     local pane = item.pane
     local idx = item.orig_idx
-    if mode == "attention" and pane.bucket ~= last_group then
-      last_group = pane.bucket
-      rows[#rows + 1] = { text = BUCKET_TITLES[pane.bucket] or tostring(pane.bucket) }
+    local is_pinned = (pinned and pinned[pane_key(pane)] == true) or false
+    if mode == "attention" then
+      local group_key = is_pinned and "__pinned__" or pane.bucket
+      if group_key ~= last_group then
+        last_group = group_key
+        plan[#plan + 1] = {
+          header = is_pinned and "PINNED" or (BUCKET_TITLES[pane.bucket] or tostring(pane.bucket)),
+        }
+      end
     elseif mode == "repo" then
       local rname = (pane.repo and pane.repo ~= "") and tostring(pane.repo) or "(no repo)"
       if rname ~= last_group then
         last_group = rname
-        rows[#rows + 1] = { text = string.format("REPO: %s (%d)", rname, repo_counts[rname] or 1) }
+        plan[#plan + 1] = { header = string.format("REPO: %s (%d)", rname, repo_counts[rname] or 1) }
       end
     end
     local is_sel = (idx == selected_idx)
     if is_sel then
       selected_pane = pane
     end
-    local is_marked = (marked and marked[pane_key(pane)] == true) or false
-    rows[#rows + 1] = {
-      text = format_pane_row(pane, is_sel, width, now_ts, is_marked),
+    plan[#plan + 1] = {
+      pane = pane,
       pane_idx = idx,
+      is_sel = is_sel,
+      is_pinned = is_pinned,
     }
     if is_sel then
-      selected_row = #rows
+      selected_row = #plan
     end
   end
 
+  return plan, selected_row, selected_pane
+end
+
+local function build_display_rows(visible, sort_mode, selected_idx, marked, width, now_ts, pinned)
+  local plan, selected_row, selected_pane = plan_display_rows(visible, sort_mode, selected_idx, pinned)
+  local rows = {}
+  for i = 1, #plan do
+    local entry = plan[i]
+    if entry.header then
+      rows[i] = { text = entry.header }
+    else
+      local is_marked = (marked and marked[pane_key(entry.pane)] == true) or false
+      rows[i] = {
+        text = format_pane_row(entry.pane, entry.is_sel, width, now_ts, is_marked, entry.is_pinned),
+        pane_idx = entry.pane_idx,
+      }
+    end
+  end
   return rows, selected_row, selected_pane
 end
 
@@ -297,7 +360,7 @@ local function build_template_lines(targets, templates)
   return lines
 end
 
-local function build_bucket_bar(counts, bucket_filter)
+local function build_bucket_bar(counts, bucket_filter, panes, width)
   local items = {
     { key = "1", id = "needs_you", label = "NEEDS YOU", count = counts.needs_you or 0 },
     { key = "2", id = "working", label = "WORKING", count = counts.working or 0 },
@@ -311,7 +374,38 @@ local function build_bucket_bar(counts, bucket_filter)
       parts[#parts + 1] = string.format("[%s:%s %d]", item.key, item.label, item.count)
     end
   end
-  return table.concat(parts, " ")
+  local bar = table.concat(parts, " ")
+  if type(panes) == "table" and #panes > 0 and (width == nil or width >= 85) then
+    local hcounts = {}
+    local horder = {}
+    local repos = {}
+    local repo_n = 0
+    for _, p in ipairs(panes) do
+      local h = tostring(p.harness or "unknown")
+      if not hcounts[h] then
+        hcounts[h] = 0
+        horder[#horder + 1] = h
+      end
+      hcounts[h] = hcounts[h] + 1
+      if type(p.repo) == "string" and p.repo ~= "" and not repos[p.repo] then
+        repos[p.repo] = true
+        repo_n = repo_n + 1
+      end
+    end
+    table.sort(horder)
+    local hparts = {}
+    for _, h in ipairs(horder) do
+      local short = SHORT_HARNESS[h] or h
+      hparts[#hparts + 1] = string.format("%s:%d", short, hcounts[h])
+    end
+    if repo_n > 0 then
+      hparts[#hparts + 1] = string.format("%dr", repo_n)
+    end
+    if #hparts > 0 then
+      bar = bar .. " | " .. table.concat(hparts, " ")
+    end
+  end
+  return bar
 end
 
 local function build_help_lines()
@@ -321,7 +415,9 @@ local function build_help_lines()
     "  1 / 2 / 3      Jump to needs_you / working / quiet",
     "  n              Jump to next needs_you pane",
     "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
+    "  R / H          Cycle repo filter / harness filter",
     "  s              Cycle sort mode (attention/recent/repo)",
+    "  P              Pin / unpin selected pane (floats to top)",
     "  x / V / X      Toggle mark / mark all visible / clear marks",
     "  /              Search panes (Esc clears, Enter keeps)",
     "  i / m          Inline reply to selected pane",
@@ -364,8 +460,38 @@ function M.register(rex_api, settings)
 
   local function current_visible(self)
     local panes = (self.snapshot and self.snapshot.panes) or {}
-    local visible = filter_panes(panes, self.bucket_filter or "all", self.search_query or "")
-    return sort_visible_items(visible, self.sort_mode or "attention")
+    local snap_seq = self._snapshot_seq or 0
+    local pin_seq = self._pin_seq or 0
+    local bf = self.bucket_filter or "all"
+    local rf = self.repo_filter or "all"
+    local hf = self.harness_filter or "all"
+    local sq = self.search_query or ""
+    local sm = self.sort_mode or "attention"
+    local cache = self._visible_cache
+    if cache
+      and cache.snap_seq == snap_seq
+      and cache.pin_seq == pin_seq
+      and cache.bf == bf
+      and cache.rf == rf
+      and cache.hf == hf
+      and cache.sq == sq
+      and cache.sm == sm
+    then
+      return cache.visible
+    end
+    local visible = filter_panes(panes, bf, sq, rf, hf)
+    sort_visible_items(visible, sm, self.pinned)
+    self._visible_cache = {
+      snap_seq = snap_seq,
+      pin_seq = pin_seq,
+      bf = bf,
+      rf = rf,
+      hf = hf,
+      sq = sq,
+      sm = sm,
+      visible = visible,
+    }
+    return visible
   end
 
   local function clamp_selection(self)
@@ -414,6 +540,7 @@ function M.register(rex_api, settings)
     end
     if snap then
       self.snapshot = snap
+      self._snapshot_seq = (self._snapshot_seq or 0) + 1
       self.last_error = nil
       self.last_refresh_at = triage.now_epoch(rex_api)
       self.last_refresh_ms = elapsed_ms
@@ -427,8 +554,14 @@ function M.register(rex_api, settings)
     local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
     self.selected = 1
     self.bucket_filter = "all"
+    self.repo_filter = "all"
+    self.harness_filter = "all"
     self.sort_mode = "attention"
     self.marked = {}
+    self.pinned = {}
+    self._snapshot_seq = 0
+    self._pin_seq = 0
+    self._visible_cache = nil
     self.search_query = ""
     self.search_active = false
     self.reply_active = false
@@ -710,8 +843,14 @@ function M.register(rex_api, settings)
         self.show_help = false
       elseif self.show_detail then
         self.show_detail = false
-      elseif (self.bucket_filter or "all") ~= "all" or (self.search_query or "") ~= "" then
+      elseif (self.bucket_filter or "all") ~= "all"
+        or (self.repo_filter or "all") ~= "all"
+        or (self.harness_filter or "all") ~= "all"
+        or (self.search_query or "") ~= ""
+      then
         self.bucket_filter = "all"
+        self.repo_filter = "all"
+        self.harness_filter = "all"
         self.search_query = ""
         clamp_selection(self)
       end
@@ -741,6 +880,31 @@ function M.register(rex_api, settings)
     elseif key == "f" or key == "tab" then
       self.bucket_filter = cycle_in_list(FILTER_CYCLE, self.bucket_filter or "all")
       clamp_selection(self)
+    elseif key == "R" then
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      local repos = collect_filter_values(panes, "repo")
+      self.repo_filter = cycle_in_list(repos, self.repo_filter or "all")
+      clamp_selection(self)
+    elseif key == "H" then
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      local harnesses = collect_filter_values(panes, "harness")
+      self.harness_filter = cycle_in_list(harnesses, self.harness_filter or "all")
+      clamp_selection(self)
+    elseif key == "P" then
+      local pane = selected_pane_info(self)
+      if pane then
+        local k = pane_key(pane)
+        self.pinned = self.pinned or {}
+        if self.pinned[k] then
+          self.pinned[k] = nil
+          set_notice(self, "Unpinned " .. pane_label(pane), false)
+        else
+          self.pinned[k] = true
+          set_notice(self, "Pinned " .. pane_label(pane), false)
+        end
+        self._pin_seq = (self._pin_seq or 0) + 1
+        clamp_selection(self)
+      end
     elseif key == "s" then
       self.sort_mode = cycle_in_list(SORT_CYCLE, self.sort_mode or "attention")
       clamp_selection(self)
@@ -983,8 +1147,22 @@ function M.register(rex_api, settings)
     if (self.bucket_filter or "all") ~= "all" then
       status_parts[#status_parts + 1] = "[" .. tostring(self.bucket_filter) .. "]"
     end
+    if (self.repo_filter or "all") ~= "all" then
+      status_parts[#status_parts + 1] = "[R:" .. tostring(self.repo_filter) .. "]"
+    end
+    if (self.harness_filter or "all") ~= "all" then
+      local hf_name = tostring(self.harness_filter)
+      status_parts[#status_parts + 1] = "[H:" .. (SHORT_HARNESS[hf_name] or hf_name) .. "]"
+    end
     if (self.sort_mode or "attention") ~= "attention" then
       status_parts[#status_parts + 1] = "[sort:" .. tostring(self.sort_mode) .. "]"
+    end
+    local pin_count = 0
+    for _ in pairs(self.pinned or {}) do
+      pin_count = pin_count + 1
+    end
+    if pin_count > 0 then
+      status_parts[#status_parts + 1] = string.format("[★%d]", pin_count)
     end
     local mark_count = 0
     for _ in pairs(self.marked or {}) do
@@ -1019,7 +1197,7 @@ function M.register(rex_api, settings)
     y = y + 1
 
     if width >= 68 and height >= 8 and ((counts.total or 0) > 0 or (self.bucket_filter or "all") ~= "all") then
-      screen:print(2, y, truncate(build_bucket_bar(counts, self.bucket_filter or "all"), width - 3))
+      screen:print(2, y, truncate(build_bucket_bar(counts, self.bucket_filter or "all", snap.panes, width), width - 3))
       y = y + 1
     end
 
@@ -1044,13 +1222,11 @@ function M.register(rex_api, settings)
     end
 
     local visible = current_visible(self)
-    local rows, selected_row, selected_pane = build_display_rows(
+    local plan, selected_row, selected_pane = plan_display_rows(
       visible,
       self.sort_mode or "attention",
       self.selected,
-      self.marked,
-      width,
-      now_ts
+      self.pinned
     )
 
     local overlay_lines = {}
@@ -1082,20 +1258,38 @@ function M.register(rex_api, settings)
     local notice_reserved = (notice_line and height >= 5) and 1 or 0
     local avail = math.max(1, height - y - overlay_reserved - notice_reserved)
 
-    if #rows == 0 then
+    local scroll_tag = ""
+    if #plan == 0 then
       if y < height then
-        local empty_msg = ((self.bucket_filter or "all") ~= "all" or (self.search_query or "") ~= "")
+        local has_filter = (self.bucket_filter or "all") ~= "all"
+          or (self.repo_filter or "all") ~= "all"
+          or (self.harness_filter or "all") ~= "all"
+          or (self.search_query or "") ~= ""
+        local empty_msg = has_filter
           and "No matching agent panes."
           or "No active agent panes."
         screen:print(2, y, truncate(empty_msg, width - 3))
       end
     else
       local start_row = 1
-      if #rows > avail and selected_row > avail then
+      if #plan > avail and selected_row > avail then
         start_row = selected_row - avail + 1
       end
-      for r = start_row, math.min(#rows, start_row + avail - 1) do
-        screen:print(2, y, truncate(rows[r].text, width - 3))
+      local end_row = math.min(#plan, start_row + avail - 1)
+      if #plan > avail then
+        scroll_tag = string.format("[%d-%d/%d] ", start_row, end_row, #plan)
+      end
+      local marked = self.marked
+      for r = start_row, end_row do
+        local entry = plan[r]
+        local line_text
+        if entry.header then
+          line_text = entry.header
+        else
+          local is_marked = (marked and marked[pane_key(entry.pane)] == true) or false
+          line_text = format_pane_row(entry.pane, entry.is_sel, width, now_ts, is_marked, entry.is_pinned)
+        end
+        screen:print(2, y, truncate(line_text, width - 3))
         y = y + 1
       end
     end
@@ -1122,9 +1316,9 @@ function M.register(rex_api, settings)
     elseif self.search_active then
       footer = "type to filter  enter keep  esc clear"
     elseif width < 55 then
-      footer = "j/k n i/t/c/y Y o ? help"
+      footer = scroll_tag .. "j/k n i/t/c/y Y o ? help"
     else
-      footer = "j/k n 1-3/f s x mark i/t/c/y Y/T batch o d ? help"
+      footer = scroll_tag .. "j/k n 1-3/f R/H P s x mark i/t/c/y Y/T batch o d ? help"
     end
     screen:print(2, height, truncate(footer, width - 3))
   end
@@ -1162,10 +1356,13 @@ end
 
 M._internal = {
   format_pane_row = format_pane_row,
+  plan_display_rows = plan_display_rows,
   build_display_rows = build_display_rows,
   build_bucket_bar = build_bucket_bar,
   build_detail_lines = build_detail_lines,
   sort_visible_items = sort_visible_items,
+  filter_panes = filter_panes,
+  collect_filter_values = collect_filter_values,
 }
 
 -- Auto-register when loaded directly as a Rex 1.1+ rex.plugin module.

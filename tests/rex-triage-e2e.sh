@@ -566,6 +566,107 @@ assert(compact_dump:find("rex-status*", 1, true) ~= nil, "expected compact workt
 local compact_row = block_mod._internal.format_pane_row(rich_inst.snapshot.panes[2], false, 45, 1700000010, false)
 assert(compact_row:find("[C R]", 1, true) ~= nil, "expected compact action hints")
 
+-- Wave 14: Pin/unpin (P), Repo filter (R), Harness filter (H), richer summary bar, scroll tag, visible cache, attach dedup
+local w14_cls = block_mod.register({
+  block_type = function(def) return { def = def } end,
+  call = function(method)
+    if method == "session.list" then return { sessions = {} } end
+    return {}
+  end,
+}, {})
+local w14_inst = { redraw = function() end }
+w14_cls.create(w14_inst)
+w14_inst.snapshot = {
+  counts = { needs_you = 1, working = 2, quiet = 1, total = 4 },
+  panes = {
+    { session_id = "s1", session_label = "one", block_id = "b1", harness = "claude-code", state = "blocked", bucket = "needs_you", reason = "blocked", repo = "alpha-repo", branch = "main", updated_epoch = 100 },
+    { session_id = "s2", session_label = "two", block_id = "b2", harness = "codex", state = "working", bucket = "working", reason = "working", repo = "beta-repo", branch = "feat", updated_epoch = 200 },
+    { session_id = "s3", session_label = "three", block_id = "b3", harness = "opencode", state = "working", bucket = "working", reason = "working", repo = "alpha-repo", branch = "fix", updated_epoch = 150 },
+    { session_id = "s4", session_label = "four", block_id = "b4", harness = "codex", state = "idle", bucket = "quiet", reason = "idle", repo = "gamma-repo", branch = "main", updated_epoch = 50 },
+  },
+}
+w14_inst._snapshot_seq = 1
+w14_inst.selected = 1
+-- Richer summary bar includes harness counts + repo count
+local bar_rich = block_mod._internal.build_bucket_bar(w14_inst.snapshot.counts, "all", w14_inst.snapshot.panes, 100)
+assert(bar_rich:find("cc:1", 1, true) ~= nil, "expected cc:1 in summary bar: " .. bar_rich)
+assert(bar_rich:find("cx:2", 1, true) ~= nil, "expected cx:2 in summary bar: " .. bar_rich)
+assert(bar_rich:find("oc:1", 1, true) ~= nil, "expected oc:1 in summary bar: " .. bar_rich)
+assert(bar_rich:find("3r", 1, true) ~= nil, "expected 3r in summary bar: " .. bar_rich)
+
+-- Pin pane #4 (quiet) and verify it floats to top under PINNED with ★ badge and [★1] pill
+w14_inst.selected = 4
+w14_cls.key(w14_inst, { key = "P" })
+assert(w14_inst.pinned["s4:b4"] == true, "expected s4:b4 pinned")
+local w14_printed = {}
+w14_cls.draw(w14_inst, { width = 100, height = 20, print = function(_, _, _, s) w14_printed[#w14_printed + 1] = s end })
+local w14_dump = table.concat(w14_printed, "\n")
+assert(w14_dump:find("[★1]", 1, true) ~= nil, "expected [★1] header pill")
+assert(w14_dump:find("PINNED", 1, true) ~= nil, "expected PINNED group header")
+assert(w14_dump:find(">★ [codex] four", 1, true) ~= nil, "expected pinned row badge at top")
+-- Cache identity is preserved across repeated draw calls when filters/snapshot unchanged
+local cached_ref = w14_inst._visible_cache.visible
+w14_cls.draw(w14_inst, { width = 100, height = 20, print = function() end })
+assert(w14_inst._visible_cache.visible == cached_ref, "expected _visible_cache reuse across draw()")
+
+-- Repo filter (R) cycles through distinct repos
+w14_cls.key(w14_inst, { key = "R" })
+eq("repo filter cycles to alpha-repo", w14_inst.repo_filter, "alpha-repo")
+local rf_printed = {}
+w14_cls.draw(w14_inst, { width = 100, height = 20, print = function(_, _, _, s) rf_printed[#rf_printed + 1] = s end })
+local rf_dump = table.concat(rf_printed, "\n")
+assert(rf_dump:find("[R:alpha-repo]", 1, true) ~= nil, "expected [R:alpha-repo] pill")
+assert(rf_dump:find("two", 1, true) == nil, "beta-repo pane should be filtered out")
+
+-- Harness filter (H) cycles through distinct harnesses
+w14_cls.key(w14_inst, { key = "H" })
+eq("harness filter cycles to claude-code", w14_inst.harness_filter, "claude-code")
+local hf_printed = {}
+w14_cls.draw(w14_inst, { width = 110, height = 20, print = function(_, _, _, s) hf_printed[#hf_printed + 1] = s end })
+local hf_dump = table.concat(hf_printed, "\n")
+assert(hf_dump:find("[H:cc]", 1, true) ~= nil, "expected [H:cc] pill")
+assert(hf_dump:find("three", 1, true) == nil, "opencode pane should be filtered out")
+
+-- Esc clears notice first, then repo/harness filters
+w14_cls.key(w14_inst, { key = "escape" })
+w14_cls.key(w14_inst, { key = "escape" })
+eq("esc clears repo_filter", w14_inst.repo_filter, "all")
+eq("esc clears harness_filter", w14_inst.harness_filter, "all")
+
+-- Viewport scroll indicator appears when height is small
+local small_printed = {}
+w14_cls.draw(w14_inst, { width = 80, height = 7, print = function(_, _, _, s) small_printed[#small_printed + 1] = s end })
+local small_footer = small_printed[#small_printed]
+assert(small_footer:find("%[%d+%-%d+/%d+%]") ~= nil, "expected scroll indicator in footer: " .. tostring(small_footer))
+
+-- triage.gather_triage avoids redundant session.attach calls across ticks
+local attach_count = 0
+local list_blocks_fail_once = false
+local attach_rex = {
+  call = function(method, payload)
+    if method == "session.list" then
+      return { sessions = { { session_id = "s-att", label = "att" } } }
+    elseif method == "session.attach" then
+      attach_count = attach_count + 1
+      return {}
+    elseif method == "session.list_blocks" then
+      if list_blocks_fail_once then
+        list_blocks_fail_once = false
+        return nil, "not attached"
+      end
+      return { blocks = {} }
+    end
+    return {}
+  end,
+}
+local att_state = {}
+triage.gather_triage(attach_rex, {}, att_state)
+triage.gather_triage(attach_rex, {}, att_state)
+eq("session.attach called once across two ticks", attach_count, 1)
+list_blocks_fail_once = true
+triage.gather_triage(attach_rex, {}, att_state)
+eq("session.attach retried on list_blocks failure", attach_count, 2)
+
 local cd_tick_cb = nil
 local cd_calls = 0
 local cd_cls = block_mod.register({
