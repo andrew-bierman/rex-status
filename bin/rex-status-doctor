@@ -95,8 +95,14 @@ install_hint() {
 check_bellwether() { # CHECK COMMAND
   local check=$1 path out rc re='([0-9]+\.[0-9]+\.[0-9]+)' version
   if ! path=$(type -P -- "$2"); then
-    fail "$check" "'$2' not found, so every command runs unwrapped"
-    install_hint
+    if [ "$2" = bellwether ]; then
+      fail "$check" "'$2' not found, so every command runs unwrapped"
+      install_hint
+    else
+      # Only ci-wait reads REX_STATUS_BELLWETHER, and it stays silent when the binary is missing.
+      fail "$check" "'$2' (REX_STATUS_BELLWETHER) not found, so ci-wait sends no reports"
+      hint "Point REX_STATUS_BELLWETHER at the bellwether binary, or unset it to use bellwether on PATH."
+    fi
     return 1
   fi
   out=$("$path" --version 2>&1 </dev/null); rc=$?

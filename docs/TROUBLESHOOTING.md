@@ -8,7 +8,7 @@ When something the wrappers need is missing, they run your command unwrapped and
 ~/.local/share/rex-status/bin/rex-status-doctor
 ```
 
-With an Amber install, the command is in the plugin's own `bin` directory. The `rex_status_info` action returns that path as `bin_dir`.
+With an Amber install, the command is in the plugin's own `bin` directory, if the installed release includes it. The `rex_status_info` action returns that directory as `bin_dir` (`rex do rex_status_info --json`).
 
 It checks the shell named by `$SHELL`. Pass `bash`, `zsh` or `fish` to check another. It edits nothing, and exits 0 when no check failed, 1 when one did, and 2 on a usage error.
 
