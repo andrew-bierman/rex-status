@@ -50,6 +50,20 @@ jobs:
             bash tests/hygiene.sh
             python3 -I tests/isolated-rex-test.py
             bash tests/shell.sh
+          BASH
+
+  unit-python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Python unit fixtures
+        timeout-minutes: 6
+        run: |
+          test_home=$(mktemp -d "$RUNNER_TEMP/rs.XXXXXX")
+          env -i HOME="$test_home" TMPDIR="$test_home" PATH="$PATH" LC_ALL=C bash -e /dev/fd/3 3<<'BASH' </dev/null
             python3 -I tests/rex-omni.py
             python3 -I tests/rex-pigeon-status.py
           BASH
@@ -148,7 +162,7 @@ jobs:
 
   fixtures:
     if: always()
-    needs: [unit-shell, unit-presets, unit-ci-wait, e2e]
+    needs: [unit-shell, unit-python, unit-presets, unit-ci-wait, e2e]
     outputs:
       unit: ${{ steps.summary.outputs.unit }}
       e2e: ${{ steps.summary.outputs.e2e }}
@@ -160,17 +174,18 @@ jobs:
         id: summary
         env:
           SHELL_RES: ${{ needs.unit-shell.result }}
+          PYTHON_RES: ${{ needs.unit-python.result }}
           PRESETS_RES: ${{ needs.unit-presets.result }}
           CI_WAIT_RES: ${{ needs.unit-ci-wait.result }}
           E2E_RES: ${{ needs.e2e.result }}
         run: |
-          if [ "$SHELL_RES/$PRESETS_RES/$CI_WAIT_RES" = "success/success/success" ]; then
+          if [ "$SHELL_RES/$PYTHON_RES/$PRESETS_RES/$CI_WAIT_RES" = "success/success/success/success" ]; then
             echo "unit=success" >> "$GITHUB_OUTPUT"
           else
             echo "unit=failure" >> "$GITHUB_OUTPUT"
           fi
           echo "e2e=$E2E_RES" >> "$GITHUB_OUTPUT"
-          test "$SHELL_RES/$PRESETS_RES/$CI_WAIT_RES/$E2E_RES" = "success/success/success/success"
+          test "$SHELL_RES/$PYTHON_RES/$PRESETS_RES/$CI_WAIT_RES/$E2E_RES" = "success/success/success/success/success"
 
   factory-proof:
     if: always()
