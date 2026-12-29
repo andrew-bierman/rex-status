@@ -627,6 +627,8 @@ PY
 }
 lookup_signal "SIGINT during gh run list: exit 130, not a gh failure" run "run list" SIGINT 130 ""
 lookup_signal "SIGTERM during gh run list: exit 143, not a gh failure" run "run list" SIGTERM 143 ""
+lookup_signal "SIGINT during gh run view: exit 130, no working report" run "run view" SIGINT 130 ""
+lookup_signal "SIGTERM during gh pr view: exit 143, no working report" pr "pr view" SIGTERM 143 ""
 lookup_signal "SIGINT during the PR summary: idle, exit 130" pr "pr checks --json" SIGINT 130 \
 "working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
 idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI"
@@ -634,6 +636,9 @@ idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI"
 t "workflow name starting with a hyphen: reports are not dropped" 0 \
 "working id=ci/lint app=ci msg=-lint: Add feature
 done id=ci/lint app=ci msg=-lint: success" -- FAKE_GH_WORKFLOW=-lint "$CW" run
+t "workflow name with newline: slugged to single-line id" 0 \
+"working id=ci/Build-Test app=ci msg=Build Test: Add feature
+done id=ci/Build-Test app=ci msg=Build Test: success" -- FAKE_GH_WORKFLOW=$'Build\nTest' "$CW" run
 # ci-wait killed outright cannot stop its job reporter; the reporter must notice and exit
 # instead of polling gh forever.
 gate=$RUN/orphan

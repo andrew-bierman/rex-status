@@ -184,7 +184,8 @@ for k in "${shells[@]}"; do
     "0 pnpm --filter-prod web build" "0 pnpm --reporter append-only install" "0 pnpm --store-dir s install" \
     "1 pnpm --reporter build dev" "0 bun -F web build" "1 bun -F build dev" \
     "0 nix --extra-experimental-features nix-command build .#x" "0 nix --option cores 2 build .#x" \
-    "0 nix -j 4 --log-format raw build" "1 nix --option build flake eval x"; do
+    "0 nix -j 4 --log-format raw build" "1 nix --option build flake eval x" \
+    "1 git -- push" "1 npm -- install" "1 git -C /repo -- push"; do
     exp=${row%% *}; rest=${row#* }
     # shellcheck disable=SC2086
     want "$k" "$exp" $rest

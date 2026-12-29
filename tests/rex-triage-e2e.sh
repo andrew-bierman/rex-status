@@ -159,6 +159,13 @@ local c_chg = triage.dispatch_choice(mock_rex, {
 eq("lua choice TOCTOU abort", c_chg.result, "changed")
 eq("lua choice TOCTOU calls", #calls, 0)
 
+for _, bad_n in ipairs({ 0, 10, 1.5, 0 / 0, math.huge }) do
+  local c_bad = triage.dispatch_choice(mock_rex, {
+    session_id = "s", block_id = "b", choice = bad_n, expected_prompt = parsed.text,
+  })
+  eq("lua choice invalid " .. tostring(bad_n), c_bad.result, "changed")
+end
+
 -- Reply blocked abort + Rex 1.0 paste/enter fallback
 calls, input_err, live_state = {}, nil, "blocked"
 eq("lua reply blocked", triage.dispatch_reply(mock_rex, { session_id = "s", block_id = "b", text = "hi", expected_pid = 7 }).result, "blocked")
