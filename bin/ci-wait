@@ -10,13 +10,21 @@
 # status is theirs (0 passed, non-zero failed). Ctrl-C / SIGTERM: reports idle (cancelled) and
 # exits 130 / 143.
 #
+# Right after `git push`, GitHub has not registered the new commit's run or checks yet. Without an
+# explicit target or repository, and when HEAD equals its upstream, ci-wait waits for them first
+# instead of reporting the previous commit's result.
+#
 # Environment: BELLWETHER=0 silences reports (bellwether's own switch).
+#   REX_STATUS_CI_WAIT_GRACE=SECONDS  longest wait for the pushed commit's CI (default 30, 0 disables)
 #   REX_STATUS_EMIT_ARGS="--stdout"   pass extra flags to `bellwether emit` (used by the tests)
 #   REX_STATUS_BELLWETHER=PATH        bellwether binary (default: bellwether on PATH)
 set -u
 # Empty-array expansions use ${repo[@]+"${repo[@]}"}: plain "${repo[@]}" aborts under set -u on bash < 4.4.
 
 BW=${REX_STATUS_BELLWETHER:-bellwether}
+grace=${REX_STATUS_CI_WAIT_GRACE:-30}
+case $grace in *[!0-9]*) grace=30 ;; esac
+grace=$((10#$grace)) # 08 is not octal
 mode=run mode_set=0 target= target_set=0 repo=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -71,9 +79,11 @@ slug() {
 
 child=
 job_reporter=
+sleeper=
 cancelled=
 on_signal() {
   cancelled=$1
+  [ -n "$sleeper" ] && kill -TERM "$sleeper" 2>/dev/null
   [ -n "$child" ] && kill -TERM "$child" 2>/dev/null
   [ -n "$job_reporter" ] && kill -TERM "$job_reporter" 2>/dev/null
 }
@@ -138,6 +148,63 @@ watch() { # runs the gh watch command in the background so a signal can be handl
   return "$rc"
 }
 
+# Prints HEAD's sha when CI for it can be expected: it is what the upstream branch points at. A
+# target, -R or GH_REPO may name something unrelated to this checkout.
+pushed_head() {
+  [ "$grace" -gt 0 ] && [ "$target_set" = 0 ] && [ -z "${repo[1]:-}" ] && [ -z "${GH_REPO:-}" ] || return 1
+  local head upstream
+  head=$(git rev-parse -q --verify HEAD 2>/dev/null) || return 1
+  upstream=$(git rev-parse -q --verify '@{upstream}' 2>/dev/null) || return 1
+  [ "$head" = "$upstream" ] && printf '%s' "$head"
+}
+
+pause() { # SECONDS: a sleep that a signal ends early
+  # bash prints a "Terminated" notice when it reaps the killed sleep, so reap it in here.
+  {
+    sleep "$1" &
+    sleeper=$!
+    if [ -n "$cancelled" ]; then kill -TERM "$sleeper"; fi
+    wait "$sleeper"
+    # a trapped signal interrupts `wait` itself
+    if [ -n "$cancelled" ]; then wait "$sleeper"; fi
+  } 2>/dev/null
+  sleeper=
+}
+
+# await_ci WHAT PROBE...: repeats PROBE (0 found, 1 not yet, 2 cannot tell) until it stops saying
+# "not yet". Returns 1 only when the grace ran out. The caller checks $cancelled.
+await_ci() {
+  local what=$1 deadline=$((SECONDS + grace)) left said= rc
+  shift
+  while :; do
+    "$@"; rc=$?
+    [ "$rc" = 1 ] && [ -z "$cancelled" ] || return 0
+    left=$((deadline - SECONDS))
+    [ "$left" -gt 0 ] || return 1
+    [ -n "$said" ] || echo "ci-wait: waiting up to ${grace}s for $what" >&2
+    said=1
+    [ "$left" -le 2 ] || left=2
+    pause "$left"
+    [ -z "$cancelled" ] || return 0
+  done
+}
+
+# A failing probe (old gh, auth, network) stays silent: the lookup or watch that follows reports it.
+probe_run() { # SHA: sets target to its newest run
+  local id
+  id=$(gh run list ${branch:+--branch "$branch"} --commit "$1" --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null) || return 2
+  case $id in '' | *[!0-9]*) return 1 ;; esac
+  target=$id
+}
+
+probe_pr_checks() { # SHA: is it the PR's head, with at least one check registered?
+  local seen
+  # `gh pr checks --json` would be the obvious call, but gh 2.45 (Ubuntu 24.04) does not have it.
+  seen=$(gh pr view --json headRefOid,statusCheckRollup --jq '.headRefOid + "\t" + (.statusCheckRollup | length | tostring)' 2>/dev/null) || return 2
+  case $seen in "$1"$'\t'[1-9]*) return 0 ;; esac
+  return 1
+}
+
 finish_cancelled() {
   emit idle "Cancelled while waiting for CI"
   exit "$cancelled"
@@ -146,6 +213,14 @@ finish_cancelled() {
 if [ "$mode" = run ]; then
   if [ -z "$target" ]; then
     branch=$(git branch --show-current 2>/dev/null)
+    if head=$(pushed_head); then
+      await_ci "a run of ${head:0:7}" probe_run "$head" ||
+        echo "ci-wait: no run for ${head:0:7} after ${grace}s; watching the newest run${branch:+ of $branch}" >&2
+      # Nothing has been reported yet, so there is no record to set idle.
+      [ -z "$cancelled" ] || exit "$cancelled"
+    fi
+  fi
+  if [ -z "$target" ]; then
     gh_err=$(mktemp) || exit 1
     target=$(gh run list ${repo[@]+"${repo[@]}"} ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>"$gh_err")
     list_rc=$?
@@ -187,6 +262,11 @@ num=$(gh pr view ${target:+"$target"} ${repo[@]+"${repo[@]}"} --json number --jq
 case $num in '' | *[!0-9]*) num= ;; esac
 ID=ci/pr-${num:-checks}
 emit working "Waiting for checks on PR ${num:-?}"
+if head=$(pushed_head); then
+  await_ci "checks on ${head:0:7}" probe_pr_checks "$head" ||
+    echo "ci-wait: no checks on ${head:0:7} after ${grace}s; watching the pull request as it is" >&2
+fi
+[ -n "$cancelled" ] && finish_cancelled
 watch gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --watch
 rc=$?
 [ -n "$cancelled" ] && finish_cancelled
