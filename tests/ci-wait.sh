@@ -529,6 +529,7 @@ usage_error() { # name want_stderr args...
 }
 usage_error "-R without a value: usage error" "ci-wait: -R needs OWNER/REPO" run -R
 usage_error "--repo with an empty value: usage error" "ci-wait: --repo needs OWNER/REPO" --repo ''
+usage_error "--repo= with an empty value: usage error" "ci-wait: --repo needs OWNER/REPO" --repo=
 usage_error "unknown option: usage error" "ci-wait: unknown option --nope" --nope
 if "$CW" --help >"$RUN/out" 2>"$RUN/err" && grep -q '^  ci-wait pr ' "$RUN/out" && [ ! -s "$RUN/err" ]; then
   ok "--help prints the header usage"
