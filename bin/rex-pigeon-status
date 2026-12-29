@@ -3401,10 +3401,10 @@ def collect_triage_snapshot(
                         reset_at = resolve_banner_reset_at(
                             parse_reset_in_seconds(tail), None, None, now
                         )
-                    elif state != "limit_hit" and osc_state not in ("blocked", "error"):
-                        ask = detect_ask_in_text(osc_msg) if osc_msg else None
-                        if ask is None:
-                            ask = detect_ask_in_text(tail)
+                if state != "limit_hit" and osc_state not in ("blocked", "error"):
+                    ask = detect_ask_in_text(osc_msg) if osc_msg else None
+                    if ask is None and tail:
+                        ask = detect_ask_in_text(tail)
             elif state != "working" and state != "limit_hit" and osc_state not in ("blocked", "error") and osc_msg:
                 ask = detect_ask_in_text(osc_msg)
 
@@ -3830,56 +3830,64 @@ def main(argv: list[str] | None = None) -> int:
         or "rex"
     )
 
-    if args.triage or args.reply or args.choose:
+    if args.triage:
+        stale_days = (
+            args.stale_days
+            if args.stale_days is not None
+            else _cfg_int(cfg, "triage_stale_days", DEFAULT_TRIAGE_STALE_DAYS)
+        )
+        away_min_s = (
+            args.away_min_seconds
+            if args.away_min_seconds is not None
+            else _cfg_int(cfg, "away_min_seconds", DEFAULT_AWAY_MIN_SECONDS)
+        )
+        if stale_days < 0 or away_min_s < 0:
+            print("rex-pigeon-status: negative triage interval", file=sys.stderr)
+            return 2
         if shutil.which(str(rex_bin)) is None:
             print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
             return 1
+        snapshot = collect_triage_snapshot(
+            str(rex_bin),
+            state_dir,
+            time.time(),
+            watch_sessions=watch,
+            include_all_sessions=include_all,
+            allow_capture=allow_capture,
+            stale_days=stale_days,
+            away_min_seconds=away_min_s,
+            update_state=not args.no_state_update,
+        )
+        if snapshot is None:
+            print("rex-pigeon-status: unable to query Rex sessions", file=sys.stderr)
+            return 1
+        if args.format == "text":
+            sys.stdout.write(format_triage_text(snapshot))
+        else:
+            print(json.dumps(snapshot, separators=(",", ":"), sort_keys=True))
+        return 0
 
-        if args.triage:
-            stale_days = (
-                args.stale_days
-                if args.stale_days is not None
-                else _cfg_int(cfg, "triage_stale_days", DEFAULT_TRIAGE_STALE_DAYS)
-            )
-            away_min_s = (
-                args.away_min_seconds
-                if args.away_min_seconds is not None
-                else _cfg_int(cfg, "away_min_seconds", DEFAULT_AWAY_MIN_SECONDS)
-            )
-            if stale_days < 0 or away_min_s < 0:
-                print("rex-pigeon-status: negative triage interval", file=sys.stderr)
-                return 2
-            snapshot = collect_triage_snapshot(
-                str(rex_bin),
-                state_dir,
-                time.time(),
-                watch_sessions=watch,
-                include_all_sessions=include_all,
-                allow_capture=allow_capture,
-                stale_days=stale_days,
-                away_min_seconds=away_min_s,
-                update_state=not args.no_state_update,
-            )
-            if snapshot is None:
-                print("rex-pigeon-status: unable to query Rex sessions", file=sys.stderr)
-                return 1
-            if args.format == "text":
-                sys.stdout.write(format_triage_text(snapshot))
-            else:
-                print(json.dumps(snapshot, separators=(",", ":"), sort_keys=True))
-            return 0
-
+    if args.reply or args.choose:
         if not args.session or not args.block:
             print("rex-pigeon-status: --session and --block are required", file=sys.stderr)
             return 2
         if not SESSION_ID_RE.fullmatch(args.session) or not SESSION_ID_RE.fullmatch(args.block):
             print("rex-pigeon-status: invalid --session or --block identifier", file=sys.stderr)
             return 2
+        if args.reply and args.text is None:
+            print("rex-pigeon-status: --text is required for --reply", file=sys.stderr)
+            return 2
+        if args.choose and (args.choice is None or not args.expected_prompt_hash):
+            print(
+                "rex-pigeon-status: --choice and --expected-prompt-hash are required for --choose",
+                file=sys.stderr,
+            )
+            return 2
+        if shutil.which(str(rex_bin)) is None:
+            print(f"rex-pigeon-status: rex not found: {rex_bin}", file=sys.stderr)
+            return 1
 
         if args.reply:
-            if args.text is None:
-                print("rex-pigeon-status: --text is required for --reply", file=sys.stderr)
-                return 2
             res = dispatch_reply(
                 str(rex_bin),
                 args.session,
@@ -3891,12 +3899,6 @@ def main(argv: list[str] | None = None) -> int:
                 expected_tail_hash=args.expected_tail_hash,
             )
         else:
-            if args.choice is None or not args.expected_prompt_hash:
-                print(
-                    "rex-pigeon-status: --choice and --expected-prompt-hash are required for --choose",
-                    file=sys.stderr,
-                )
-                return 2
             res = dispatch_choice(
                 str(rex_bin),
                 args.session,

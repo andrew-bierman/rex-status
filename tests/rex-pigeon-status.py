@@ -3321,6 +3321,41 @@ else:
             )
             self.assertTrue(res["ok"], res)
 
+        # osc_msg ask detection still runs when allow_capture=True and screen tail is empty.
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td)
+            sid = "session:01a20000-0000-7000-8000-000000000001"
+            bid = "block:01a20000-0000-7000-8000-000000000001"
+            def fake_rex_json(_rex, *args):
+                if args == ("ls", "--json"):
+                    return {"sessions": [{"session_id": sid, "label": "empty-tail"}]}
+                if args[:2] == ("block", "ls"):
+                    return {"blocks": [{"block_id": bid, "label": "main"}]}
+                if "com.superlogical.terminal.program_status" in args:
+                    return {"records": [{"state": "idle", "app": "claude-code", "msg": "Ready to deploy?", "updated_at": "2026-12-27T10:00:00Z"}]}
+                if "com.superlogical.terminal.process" in args:
+                    return {"foreground": {"pid": 42, "name": "claude"}}
+                return None
+            with mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex_json), \
+                 mock.patch.object(MOD, "capture_tail_in_memory", return_value=""), \
+                 mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}):
+                snap = MOD.collect_triage_snapshot("rex", state_dir, 1798365660.0, allow_capture=True)
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap["counts"]["needs_you"], 1)
+            self.assertEqual(snap["panes"][0]["reason"], "question")
+            self.assertEqual(snap["panes"][0]["ask"], "Ready to deploy?")
+
+        # Missing required --reply / --choose flags exit 2 even when rex is missing from PATH.
+        with mock.patch.object(MOD.shutil, "which", return_value=None):
+            for argv in (
+                ["--reply", "--rex-bin", "missing-rex"],
+                ["--reply", "--session", "s", "--block", "b", "--rex-bin", "missing-rex"],
+                ["--choose", "--session", "s", "--block", "b", "--rex-bin", "missing-rex"],
+            ):
+                with self.subTest(argv=argv):
+                    rc = MOD.main(argv)
+                    self.assertEqual(rc, 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
