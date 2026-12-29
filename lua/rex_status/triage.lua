@@ -602,14 +602,16 @@ end
 function M.classify_pane(pane, now, stale_seconds)
   stale_seconds = stale_seconds or (M.DEFAULT_STALE_DAYS * 86400)
   if pane.other then return "quiet", "other" end
-  if pane.state == "working" then return "working", "working" end
+  local has_bg = type(pane.background_tasks) == "table" and #pane.background_tasks > 0
+  if pane.state == "working" then
+    return "working", has_bg and "background" or "working"
+  end
   if pane.state == "limit_hit" then return "needs_you", "limit_hit" end
   if pane.state == "blocked" or pane.state == "error" then
     return "needs_you", (pane.kind and pane.kind ~= "" and pane.kind or pane.state)
   end
   local updated = pane.updated_epoch or 0
   local is_stale = updated > 0 and now >= updated and (now - updated) > stale_seconds
-  local has_bg = type(pane.background_tasks) == "table" and #pane.background_tasks > 0
   if is_stale then
     return has_bg and "working" or "quiet", has_bg and "background" or "stale"
   end
@@ -875,7 +877,13 @@ function M.gather_triage(rex_api, opts, state)
                   local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true })
                   if type(fmt) == "table" and type(fmt.content) == "string" then
                     local tail = fmt.content
-                    if #tail > 4096 then tail = tail:sub(-4096) end
+                    if #tail > 4096 then
+                      tail = tail:sub(-4096)
+                      local nl = tail:find("\n", 1, true)
+                      if nl and nl < 512 then
+                        tail = tail:sub(nl + 1)
+                      end
+                    end
                     if M.is_limit_text(tail) then
                       pane_state = "limit_hit"
                     else
@@ -909,7 +917,7 @@ function M.gather_triage(rex_api, opts, state)
             }
             pane.bucket, pane.reason = M.classify_pane(pane, now, stale_seconds)
             pane.can_choose = choice ~= nil and osc_state == "blocked"
-            pane.can_reply = (not other) and osc_state ~= "blocked" and harness ~= "opencode"
+            pane.can_reply = (not other) and pane_state ~= "exited" and osc_state ~= "blocked" and harness ~= "opencode"
             panes[#panes + 1] = pane
           end
         end
@@ -940,7 +948,8 @@ end
 
 --- TOCTOU-safe reply dispatch: re-reads target pane right before pasting + Enter.
 function M.dispatch_reply(rex_api, data)
-  if type(data) ~= "table" or type(data.session_id) ~= "string" or type(data.block_id) ~= "string"
+  if type(data) ~= "table" or type(data.session_id) ~= "string" or data.session_id == ""
+    or type(data.block_id) ~= "string" or data.block_id == ""
     or type(data.text) ~= "string"
   then
     return { ok = false, result = "failed", reason = "missing session_id, block_id, or text" }
@@ -1012,7 +1021,8 @@ end
 
 --- TOCTOU-safe numbered choice dispatch: re-reads program_status + live screen right before key.
 function M.dispatch_choice(rex_api, data)
-  if type(data) ~= "table" or type(data.session_id) ~= "string" or type(data.block_id) ~= "string"
+  if type(data) ~= "table" or type(data.session_id) ~= "string" or data.session_id == ""
+    or type(data.block_id) ~= "string" or data.block_id == ""
     or type(data.choice) ~= "number" or type(data.expected_prompt) ~= "string"
   then
     return { ok = false, result = "failed", reason = "missing session_id, block_id, choice, or expected_prompt" }

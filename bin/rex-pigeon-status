@@ -2009,7 +2009,7 @@ def discover_installed_plugins(
             rhs = atuin_line_match.group(1).split(",")[0].split("}")[0]
             rhs = re.sub(
                 r"""os\.getenv\(\s*["']HOME["']\s*\)""",
-                repr(str(Path.home())),
+                lambda _: repr(str(Path.home())),
                 rhs,
             )
             parts = re.findall(r"""["']([^"']*)["']""", rhs)
@@ -3708,7 +3708,7 @@ def dispatch_reply(
 
     if expected_tail_hash is not None:
         live_tail = capture_tail_in_memory(rex_bin, session_id, block_id)
-        if not hmac.compare_digest(compute_tail_hash(live_tail), expected_tail_hash):
+        if not hmac.compare_digest(compute_tail_hash(live_tail), expected_tail_hash.strip().lower()):
             return {"ok": False, "result": "changed", "reason": "terminal output changed before reply"}
 
     rc, _, err = run_rex_result(

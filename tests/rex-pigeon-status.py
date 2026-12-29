@@ -3311,6 +3311,16 @@ else:
                 self.assertEqual(res["result"], "changed")
                 self.assertIn("choice out of range", res["reason"])
 
+        tail_hash = MOD.compute_tail_hash("Should I merge?")
+        with mock.patch.object(MOD, "run_rex_json", return_value={"records": [{"state": "idle", "owner": {"pid": 7}}]}), \
+             mock.patch.object(MOD, "capture_tail_in_memory", return_value="Should I merge?"), \
+             mock.patch.object(MOD, "run_rex_result", return_value=(0, "", "")):
+            res = MOD.dispatch_reply(
+                "rex", "session:x", "block:x", "yes",
+                expected_tail_hash=f"  {tail_hash.upper()}  ",
+            )
+            self.assertTrue(res["ok"], res)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
