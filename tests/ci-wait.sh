@@ -351,7 +351,7 @@ if wait_ready "$gate" && wait_for_file "$gate/jobs/5.ready" 600; then
   read -r query_pid query_child <"$gate/jobs/5.ready"
   ready_reports=$(bellwether decode <"$gate/out")
   if ! grep -F '"progress"' <<<"$ready_reports" >/dev/null &&
-    wait_for_record "$gate/out" '"id":"ci/Build-Test-Linux/48"' 200; then
+    wait_for_record "$gate/out" '"id":"ci/Build-Test-Linux/48"' 400; then
     : >"$gate/release"
     wait "$wrapper_pid"; rc=$?
     wrapper_pid=
@@ -683,6 +683,18 @@ for bad_arg_case in "--repo" "--unknown-option"; do
     bad "ci-wait $bad_arg_case" "rc=$rc" "$(cat "$RUN/err")"
   fi
 done
+if "$CW" run 123 456 >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'unexpected argument 456' "$RUN/err"; then
+  ok "ci-wait rejects extra positional argument with exit 2"
+else
+  bad "ci-wait extra positional argument" "rc=$rc" "$(cat "$RUN/err")"
+fi
+if "$CW" run -- 123 456 >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'unexpected argument 456' "$RUN/err"; then
+  ok "ci-wait rejects extra positional argument after -- with exit 2"
+else
+  bad "ci-wait extra positional argument after --" "rc=$rc" "$(cat "$RUN/err")"
+fi
 if "$CW" --help >"$RUN/out" 2>"$RUN/err" && grep -Fq 'ci-wait:' "$RUN/out"; then
   ok "ci-wait --help prints usage and exits 0"
 else

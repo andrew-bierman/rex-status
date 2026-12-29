@@ -4,6 +4,12 @@
 #
 #   shell/install.sh [bash|zsh|fish]      (default: the shell named by $SHELL)
 set -eu
+case ${1-} in
+  -h | --help)
+    sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'
+    exit 0
+    ;;
+esac
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname "$here")
 sh_name=${1:-$(basename "${SHELL:-bash}")}
