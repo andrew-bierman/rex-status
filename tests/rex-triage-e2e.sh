@@ -13,7 +13,7 @@ shift
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="$HOME/triage-e2e"
-mkdir -p "$WORK"
+mkdir -p "$WORK/wt-empty-commondir/repo/.git/worktrees/wt1" "$WORK/wt-empty-commondir/checkout"
 
 # 1. Exercise Lua 5.1 modules directly inside Rex's own Lua 5.1 VM (unit + mock Rex 1.1 rex.plugin/block_type).
 LUA_TEST="$WORK/lua-triage-test.lua"
@@ -247,6 +247,52 @@ for _, line in ipairs(scroll_printed) do
   if line:find("> [codex] four", 1, true) then found_four = true end
 end
 assert(found_four, "expected selected pane 'four' scrolled into view")
+
+-- Block key navigation (j/k/G/home/end) and UTF-8 safe truncation
+blk_cls.key(scroll_inst, { key = "home" })
+eq("key home", scroll_inst.selected, 1)
+blk_cls.key(scroll_inst, { key = "G" })
+eq("key G", scroll_inst.selected, 4)
+blk_cls.key(scroll_inst, { key = "k" })
+eq("key k", scroll_inst.selected, 3)
+
+local utf8_inst = {
+  selected = 1,
+  snapshot = {
+    counts = { needs_you = 1, working = 0, quiet = 0 },
+    panes = {
+      { session_id = "s1", session_label = "長長長長長長長長長長", harness = "codex", bucket = "needs_you", state = "idle", reason = "question", ask = "Shall we proceed?" },
+    },
+  },
+}
+local utf8_printed = {}
+blk_cls.draw(utf8_inst, { width = 22, height = 6, print = function(_, _, _, s) utf8_printed[#utf8_printed + 1] = s end })
+local utf8_row = nil
+for _, line in ipairs(utf8_printed) do
+  if line:find("> [codex]", 1, true) then utf8_row = line end
+end
+assert(utf8_row ~= nil, "expected utf8 row")
+assert(utf8_row:sub(-3) == "…", "expected ellipsis suffix on truncated utf8 row")
+local prefix = utf8_row:sub(1, #utf8_row - 3)
+local last_b = prefix:byte(#prefix)
+assert(not (last_b >= 192 or (last_b >= 128 and last_b < 192 and #prefix >= 1 and prefix:find("[\192-\255][\128-\191]*$") and (#prefix - prefix:find("[\192-\255][\128-\191]*$") + 1) < 3)), "expected valid UTF-8 boundary before ellipsis")
+
+-- Empty commondir falls back to /worktrees/ parent repo
+local empty_wt = "$WORK/wt-empty-commondir"
+local fh_git = assert(io.open(empty_wt .. "/checkout/.git", "w"))
+fh_git:write("gitdir: " .. empty_wt .. "/repo/.git/worktrees/wt1\n")
+fh_git:close()
+local fh_head = assert(io.open(empty_wt .. "/repo/.git/worktrees/wt1/HEAD", "w"))
+fh_head:write("ref: refs/heads/fix-commondir\n")
+fh_head:close()
+local fh_common = assert(io.open(empty_wt .. "/repo/.git/worktrees/wt1/commondir", "w"))
+fh_common:write("\n")
+fh_common:close()
+local wt_empty = triage.resolve_worktree(empty_wt .. "/checkout")
+eq("empty commondir repo", wt_empty.repo, "repo")
+eq("empty commondir branch", wt_empty.branch, "fix-commondir")
+eq("empty commondir is_worktree", wt_empty.is_worktree, true)
+
 print("PASS_LUA_UNIT")
 EOF
 

@@ -7,9 +7,21 @@ M.FLAVOR = "andrew-bierman.rex-status.triage"
 
 local function truncate(text, max_len)
   text = tostring(text or "")
+  if max_len <= 0 then return "" end
   if #text <= max_len then return text end
-  if max_len <= 1 then return text:sub(1, max_len) end
-  return text:sub(1, max_len - 1) .. "…"
+  if max_len == 1 then
+    local b = text:byte(1)
+    return (b and b < 128) and text:sub(1, 1) or ""
+  end
+  local cut = max_len - 1
+  while cut > 0 do
+    local next_b = text:byte(cut + 1)
+    if not next_b or next_b < 128 or next_b >= 192 then
+      break
+    end
+    cut = cut - 1
+  end
+  return text:sub(1, cut) .. "…"
 end
 
 --- Register the Rex 1.1+ triage block type against the supplied rex runtime (defaults to _G.rex).
@@ -67,6 +79,10 @@ function M.register(rex_api, settings)
       self.selected = math.min(total, (self.selected or 1) + 1)
     elseif (key == "k" or key == "up") and total > 0 then
       self.selected = math.max(1, (self.selected or 1) - 1)
+    elseif key == "home" and total > 0 then
+      self.selected = 1
+    elseif (key == "end" or key == "G") and total > 0 then
+      self.selected = total
     elseif key == "g" then
       refresh(self)
     end
@@ -138,7 +154,7 @@ function M.register(rex_api, settings)
         y = y + 1
       end
     end
-    screen:print(2, height, truncate("j/k move  g refresh", width - 3))
+    screen:print(2, height, truncate("j/k move  g refresh  G/home/end jump", width - 3))
   end
 
   TriageBlock.methods = {
