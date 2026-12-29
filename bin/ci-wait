@@ -24,9 +24,9 @@ while [ $# -gt 0 ]; do
       [ "$mode_set" = 0 ] && [ "$target_set" = 0 ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
       mode=$1 mode_set=1 ;;
     -R | --repo)
-      [ -n "${2:-}" ] || { echo "ci-wait: $1 needs OWNER/REPO" >&2; exit 2; }
+      case ${2:-} in '' | -*) echo "ci-wait: $1 needs OWNER/REPO" >&2; exit 2 ;; esac
       repo=(-R "$2"); shift ;;
-    --repo=) echo "ci-wait: --repo needs OWNER/REPO" >&2; exit 2 ;;
+    --repo= | --repo=-*) echo "ci-wait: --repo needs OWNER/REPO" >&2; exit 2 ;;
     --repo=?*) repo=(-R "${1#--repo=}") ;;
     --)
       shift
@@ -87,7 +87,12 @@ resolve_self_dir() {
     target=$(readlink "$self" 2>/dev/null) || break
     case $target in
       /*) self=$target ;;
-      *) self=${self%/*}/$target ;;
+      *)
+        case $self in
+          */*) self=${self%/*}/$target ;;
+          *) self=$target ;;
+        esac
+        ;;
     esac
   done
   if [[ $self = */* ]]; then

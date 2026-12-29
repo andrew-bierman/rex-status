@@ -681,7 +681,7 @@ else
   bad "ci-wait-jobs run directly" "rc=$rc" "$(cat "$RUN/err")"
 fi
 
-for bad_arg_case in "--repo" "--unknown-option"; do
+for bad_arg_case in "--repo" "--repo=" "--repo=-bad" "--unknown-option"; do
   if "$CW" run "$bad_arg_case" >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
   if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && [ -s "$RUN/err" ]; then
     ok "ci-wait rejects $bad_arg_case with exit 2"
@@ -689,6 +689,47 @@ for bad_arg_case in "--repo" "--unknown-option"; do
     bad "ci-wait $bad_arg_case" "rc=$rc" "$(cat "$RUN/err")"
   fi
 done
+if "$CW" run -R --help >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'needs OWNER/REPO' "$RUN/err"; then
+  ok "ci-wait rejects -R --help with exit 2"
+else
+  bad "ci-wait -R --help" "rc=$rc" "$(cat "$RUN/err")"
+fi
+
+mkdir -p "$RUN/relsym/real" "$RUN/relsym/sub" "$RUN/relsym/jobs" || exit 2
+ln -s "$CW" "$RUN/relsym/real/ci-wait"
+ln -s "$ROOT/bin/ci-wait-jobs" "$RUN/relsym/real/ci-wait-jobs"
+ln -s ../real/ci-wait "$RUN/relsym/sub/ci-wait"
+cat >"$RUN/relsym/jobs/1.json" <<'JSON'
+{"jobs":[{"databaseId":101,"name":"unit","status":"in_progress"},{"databaseId":102,"name":"lint","status":"queued"}]}
+JSON
+rel_gate=$RUN/relsym
+(
+  cd "$rel_gate/sub" || exit 2
+  FAKE_GH_JOBS_DIR="$rel_gate/jobs" \
+    FAKE_GH_LOG="$rel_gate/gh.log" \
+    FAKE_GH_WATCH_GATE="$rel_gate" \
+    FAKE_GH_WATCH_TIMEOUT=90 \
+    FAKE_GH_CONCLUSION=success \
+    bash ci-wait "${target[@]}" >"$rel_gate/out" 2>"$rel_gate/err"
+) &
+wrapper_pid=$!
+if wait_ready "$rel_gate" && wait_for_record "$rel_gate/out" '"id":"ci/Build-Test-Linux/101"' 100; then
+  : >"$rel_gate/release"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  bellwether decode <"$rel_gate/out" >"$rel_gate/records"
+  if [ "$rc" = 0 ] &&
+    grep -Fq '"id":"ci/Build-Test-Linux/101"' "$rel_gate/records" &&
+    grep -Fq '"msg":"unit: in_progress"' "$rel_gate/records"; then
+    ok "relative symlink ci-wait without slash resolves ci-wait-jobs"
+  else
+    bad "relative symlink ci-wait without slash resolves ci-wait-jobs" "rc=$rc" "$(cat "$rel_gate/records")"
+  fi
+else
+  stop_wrapper
+  bad "relative symlink ci-wait without slash resolves ci-wait-jobs" "ci-wait-jobs did not emit child job records"
+fi
 if "$CW" run 123 456 >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
 if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'unexpected argument 456' "$RUN/err"; then
   ok "ci-wait rejects extra positional argument with exit 2"
