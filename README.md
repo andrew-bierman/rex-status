@@ -75,6 +75,7 @@ done     -         make  Finished in <T>
 
 ## Also in the box
 
+- `rex-status-doctor`: says why nothing shows in the tab. Run `~/.local/share/rex-status/bin/rex-status-doctor` (Amber: see [Troubleshooting](docs/TROUBLESHOOTING.md))
 - `ci-wait` / `ci-wait-jobs`: watch GitHub Actions runs and individual job statuses from a Rex tab
 - `rex-omni` / `rex-pigeon-status`: Omnigent and content-free Pigeon status integrations
 - `lua/rex_status/triage.lua`: attention triage, away-note tracking, and TOCTOU-safe dispatch
@@ -83,7 +84,7 @@ done     -         make  Finished in <T>
 ## Docs
 
 - Configuration, allowlist, PATH shims, and `ci-wait`: [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
-- Zsh slow command hook: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+- Nothing shows in the tab, and the Zsh slow command hook: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - Omnigent and Pigeon integrations: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)
 - Verification matrix and limitations: [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
 - Design notes: [docs/DESIGN.md](docs/DESIGN.md)
