@@ -107,7 +107,7 @@ function M.parse_iso_epoch(raw, rex_api)
     return nil
   end
   local offset = 0
-  if rest ~= "" and rest ~= "Z" then
+  if rest ~= "" and rest ~= "Z" and rest ~= "z" then
     local sign, oh, om = rest:match("^([+-])(%d%d):(%d%d)$")
     oh, om = tonumber(oh), tonumber(om)
     if not oh or oh > 23 or om > 59 then return nil end
@@ -908,6 +908,14 @@ function M.gather_triage(rex_api, opts, state)
                         local nl = tail:find("\n", 1, true)
                         if nl and nl < 512 then
                           tail = tail:sub(nl + 1)
+                        else
+                          local idx = 1
+                          while idx <= #tail do
+                            local b = tail:byte(idx)
+                            if b < 128 or b >= 192 then break end
+                            idx = idx + 1
+                          end
+                          if idx > 1 then tail = tail:sub(idx) end
                         end
                       end
                       if (osc_state ~= nil or proc_harness ~= nil) and M.is_limit_text(tail) then
