@@ -3357,5 +3357,138 @@ else:
                     self.assertEqual(rc, 2)
 
 
+class ParallelIOTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_collect_triage_snapshot_parallelizes_session_and_pane_io(self):
+        sessions = [{"session_id": f"sess-{i:02d}", "label": f"S{i}"} for i in range(6)]
+        delay = 0.08
+
+        def fake_rex(_rex_bin, *args):
+            time.sleep(delay)
+            if args[:2] == ("ls", "--json"):
+                return {"sessions": sessions}
+            if args[:2] == ("block", "ls"):
+                sid = args[3]
+                return {
+                    "blocks": [
+                        {
+                            "block_id": f"blk-{sid}",
+                            "creator_name": "com.superlogical.terminal",
+                            "label": "main",
+                        }
+                    ]
+                }
+            if args[:2] == ("api", "call"):
+                method = args[4]
+                if method == "com.superlogical.terminal.program_status":
+                    return {
+                        "records": [
+                            {
+                                "state": "idle",
+                                "app": "codex",
+                                "updated_at": "2026-12-29T12:00:00Z",
+                            }
+                        ]
+                    }
+                if method == "com.superlogical.terminal.process":
+                    return {
+                        "foreground": {"pid": 100, "name": "codex"},
+                        "cwd": str(self.root),
+                    }
+            return None
+
+        def fake_tail(_rex_bin, _sid, _bid):
+            time.sleep(delay)
+            return "Should I proceed?\n"
+
+        state_dir = self.root / "state"
+        t0 = time.monotonic()
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex), \
+             mock.patch.object(MOD, "capture_tail_in_memory", side_effect=fake_tail):
+            snap = MOD.collect_triage_snapshot("rex", state_dir, 1798545600.0, allow_capture=True)
+        elapsed = time.monotonic() - t0
+
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["counts"]["total"], 6)
+        self.assertEqual(snap["counts"]["needs_you"], 6)
+        # Sequential would be >= 1 (ls) + 6 (block ls) + 12 (rpcs) + 6 (tail) = 25 * 0.08s = 2.0s.
+        # Parallel should complete in ~4 stages (< 0.8s).
+        self.assertLess(elapsed, 0.9, f"expected parallel triage I/O, took {elapsed:.3f}s")
+
+    def test_evaluate_once_and_board_sessions_parallelize_io(self):
+        sessions = [{"session_id": f"sess-{i:02d}", "label": f"S{i}"} for i in range(6)]
+        delay = 0.08
+
+        def fake_rex(_rex_bin, *args):
+            time.sleep(delay)
+            if args[:2] == ("ls", "--json"):
+                return {"sessions": sessions}
+            if args[:2] == ("block", "ls"):
+                sid = args[3]
+                return {
+                    "blocks": [
+                        {"block_id": f"blk-{sid}", "creator_name": "com.superlogical.terminal"}
+                    ]
+                }
+            if args[:2] == ("api", "call"):
+                method = args[4]
+                if method == "com.superlogical.terminal.program_status":
+                    return {"records": [{"state": "working", "app": "codex"}]}
+                if method == "com.superlogical.terminal.process":
+                    return {"foreground": {"pid": 100, "name": "codex"}, "cwd": str(self.root)}
+            return None
+
+        state = {"sessions": {}}
+        t0 = time.monotonic()
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex):
+            events = MOD.evaluate_once("rex", state, "mbp", 1798545600.0)
+        elapsed_eval = time.monotonic() - t0
+        self.assertEqual(sum(1 for e in events if e["kind"] == "rex.session.working"), 6)
+        self.assertLess(elapsed_eval, 0.8, f"expected parallel evaluate_once, took {elapsed_eval:.3f}s")
+
+        det_state: dict = {}
+        t1 = time.monotonic()
+        with mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex):
+            res = MOD.inspect_board_sessions("rex", [], det_state, {}, 1798545600.0, 1800)
+        elapsed_board = time.monotonic() - t1
+        self.assertIsNotNone(res)
+        self.assertLess(elapsed_board, 0.8, f"expected parallel board inspection, took {elapsed_board:.3f}s")
+
+    def test_collect_github_backlog_parallelizes_repos(self):
+        repos = [f"owner/repo-{i}" for i in range(6)]
+        delay = 0.08
+
+        def fake_cmd(argv, timeout=5):
+            time.sleep(delay)
+            if argv[1] == "issue":
+                return [{"number": 1, "labels": []}]
+            if argv[1] == "pr":
+                return []
+            return None
+
+        t0 = time.monotonic()
+        with mock.patch.object(MOD, "_run_cmd_json", side_effect=fake_cmd):
+            counts = MOD.collect_github_backlog(
+                "gh", repos, {}, 1798545600.0, project_number=0, project_owner=""
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(len(counts), 6)
+        # Sequential: 12 * 0.08s = 0.96s; parallel (6 workers): ~0.16s.
+        self.assertLess(elapsed, 0.55, f"expected parallel backlog fetch, took {elapsed:.3f}s")
+
+    def test_git_info_for_cwd_thread_safe_cache(self):
+        git_cache: dict[str, tuple[str | None, str]] = {}
+        cwds = [str(self.root / f"dir-{i % 3}") for i in range(12)]
+        results = MOD._parallel_map(lambda c: MOD._git_info_for_cwd(c, git_cache), cwds, max_workers=6)
+        self.assertEqual(len(results), 12)
+        self.assertEqual(len(git_cache), 3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
