@@ -695,6 +695,15 @@ if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'unexpected argument 456' "$
 else
   bad "ci-wait extra positional argument after --" "rc=$rc" "$(cat "$RUN/err")"
 fi
+for dup_mode in "run pr" "pr run" "123 pr"; do
+  # shellcheck disable=SC2086
+  if "$CW" $dup_mode >"$RUN/out" 2>"$RUN/err"; then rc=0; else rc=$?; fi
+  if [ "$rc" = 2 ] && [ ! -s "$RUN/out" ] && grep -Fq 'unexpected argument' "$RUN/err"; then
+    ok "ci-wait rejects '$dup_mode' with exit 2"
+  else
+    bad "ci-wait '$dup_mode'" "rc=$rc" "$(cat "$RUN/err")"
+  fi
+done
 if "$CW" --help >"$RUN/out" 2>"$RUN/err" && grep -Fq 'ci-wait:' "$RUN/out"; then
   ok "ci-wait --help prints usage and exits 0"
 else
