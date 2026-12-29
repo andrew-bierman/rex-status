@@ -224,20 +224,29 @@ function M.resolve_worktree(cwd)
         end
       end
       local common_raw = read_first_line(git_dir .. "/commondir")
-      if common_raw then
+      if common_raw ~= nil then
         is_worktree = true
         common_raw = common_raw:gsub("%s+$", "")
-        local common_dir
-        if common_raw:sub(1, 1) == "/" then
-          common_dir = normalize_path(common_raw)
+        local common_dir = nil
+        if common_raw ~= "" then
+          if common_raw:sub(1, 1) == "/" then
+            common_dir = normalize_path(common_raw)
+          else
+            common_dir = normalize_path(git_dir .. "/" .. common_raw)
+          end
         else
-          common_dir = normalize_path(git_dir .. "/" .. common_raw)
+          local wt_parent = git_dir:match("^(.*)/worktrees/[^/]+$")
+          if wt_parent and wt_parent ~= "" then
+            common_dir = wt_parent
+          end
         end
-        local base = basename(common_dir)
-        if base:sub(1, 1) == "." then
-          git_repo = basename(dirname(common_dir))
-        else
-          git_repo = base:gsub("%.git$", "")
+        if common_dir then
+          local base = basename(common_dir)
+          if base:sub(1, 1) == "." then
+            git_repo = basename(dirname(common_dir))
+          else
+            git_repo = base:gsub("%.git$", "")
+          end
         end
       elseif head_known then
         git_repo = basename(cur)
@@ -825,7 +834,7 @@ function M.gather_triage(rex_api, opts, state)
   state = type(state) == "table" and state or {}
   local include_all = opts.all_sessions == true
   local stale_seconds = math.max(0, tonumber(opts.stale_days) or M.DEFAULT_STALE_DAYS) * 86400
-  local away_min_seconds = opts.away_min_seconds ~= nil and tonumber(opts.away_min_seconds) or M.DEFAULT_AWAY_MIN_SECONDS
+  local away_min_seconds = opts.away_min_seconds ~= nil and math.max(0, tonumber(opts.away_min_seconds) or M.DEFAULT_AWAY_MIN_SECONDS) or M.DEFAULT_AWAY_MIN_SECONDS
   local now = opts.now or now_epoch(rex_api)
 
   local ls = rex_api.call("session.list", {})
