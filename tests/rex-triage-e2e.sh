@@ -56,6 +56,7 @@ local iso_cases = {
 for _, c in ipairs(iso_cases) do
   eq("parse_iso_epoch " .. c[1], triage.parse_iso_epoch(c[1]), c[2])
 end
+eq("parse_iso_epoch lowercase z", triage.parse_iso_epoch("2026-01-01T00:00:00z"), 1767225600)
 eq("parse_iso_epoch numeric", triage.parse_iso_epoch(1767225600), 1767225600)
 eq("parse_iso_epoch negative", triage.parse_iso_epoch(-5), nil)
 
@@ -337,6 +338,50 @@ eq("error+limit tail state", by_sid_unit["s-err"].state, "limit_hit")
 eq("error+limit tail reason", by_sid_unit["s-err"].reason, "limit_hit")
 eq("error+limit tail bucket", by_sid_unit["s-err"].bucket, "needs_you")
 eq("working pane ask is nil", by_sid_unit["s-work"].ask, nil)
+
+-- Block away_note rendering (including nil away_for) and j/down/up/end/g navigation
+local away_inst = {
+  selected = 1,
+  snapshot = {
+    counts = { needs_you = 1, working = 1, quiet = 0 },
+    away_note = { text = "1 finished" },
+    panes = {
+      { session_id = "s1", session_label = "one", harness = "codex", bucket = "needs_you", state = "idle", reason = "question", ask = "Proceed?" },
+      { session_id = "s2", session_label = "two", harness = "codex", bucket = "working", state = "working", reason = "working" },
+    },
+  },
+}
+local away_printed = {}
+blk_cls.draw(away_inst, { width = 80, height = 10, print = function(_, _, _, s) away_printed[#away_printed + 1] = s end })
+assert(away_printed[2]:find("While away (): 1 finished", 1, true) ~= nil, "expected away_note with nil away_for")
+blk_cls.key(away_inst, { key = "j" })
+eq("key j", away_inst.selected, 2)
+blk_cls.key(away_inst, { key = "up" })
+eq("key up", away_inst.selected, 1)
+blk_cls.key(away_inst, { key = "end" })
+eq("key end", away_inst.selected, 2)
+blk_cls.key(away_inst, { key = "down" })
+eq("key down clamped", away_inst.selected, 2)
+
+-- gather_triage UTF-8 tail slicing (>4096 bytes of multi-byte UTF-8 without newlines)
+local utf8_tail_rex = {
+  call = function(method)
+    if method == "session.list" then return { sessions = { { session_id = "s-utf8", label = "U" } } } end
+    if method == "session.attach" then return {} end
+    if method == "session.list_blocks" then return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } } end
+    if method == "com.superlogical.terminal.program_status" then
+      return { records = { { state = "idle", app = "codex", msg = "Done", updated_at = "2026-12-27T10:00:00Z" } } }
+    end
+    if method == "com.superlogical.terminal.process" then return { foreground = { name = "codex", pid = 99 } } end
+    if method == "com.superlogical.terminal.format" then
+      return { content = string.rep("長", 1500) .. " Shall we ship?" }
+    end
+    return {}
+  end,
+}
+local utf8_tail_snap = triage.gather_triage(utf8_tail_rex, { now = 1798365600 }, {})
+eq("utf8 tail ask bucket", utf8_tail_snap.panes[1].bucket, "needs_you")
+eq("utf8 tail ask reason", utf8_tail_snap.panes[1].reason, "question")
 
 print("PASS_LUA_UNIT")
 EOF
