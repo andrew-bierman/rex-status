@@ -74,6 +74,9 @@ local function days_in_month(y, mo)
   return ({ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 })[mo]
 end
 
+local iso_epoch_cache = {}
+local iso_epoch_cache_count = 0
+
 function M.parse_iso_epoch(raw, rex_api)
   if type(raw) == "number" then
     if raw ~= raw or raw < MIN_EPOCH_S or raw >= MAX_EPOCH_S then return nil end
@@ -82,35 +85,48 @@ function M.parse_iso_epoch(raw, rex_api)
   if type(raw) ~= "string" or raw == "" then
     return nil
   end
+  local cached = iso_epoch_cache[raw]
+  if cached ~= nil then
+    return cached ~= false and cached or nil
+  end
+  local function cache_put(val)
+    if iso_epoch_cache_count >= 512 then
+      iso_epoch_cache = {}
+      iso_epoch_cache_count = 0
+    end
+    iso_epoch_cache[raw] = val ~= nil and val or false
+    iso_epoch_cache_count = iso_epoch_cache_count + 1
+    return val
+  end
   if type(rex_api) == "table" and type(rex_api.time) == "table" and type(rex_api.time.parse) == "function" then
     local ok, parsed = pcall(rex_api.time.parse, raw)
     if ok and type(parsed) == "number" and parsed == parsed
       and parsed >= MIN_EPOCH_S and parsed < MAX_EPOCH_S then
-      return math.floor(parsed)
+      return cache_put(math.floor(parsed))
     end
   end
   local y, mo, d, h, mi, s, rest = raw:match(
     "^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
   if not y then
-    return nil
+    return cache_put(nil)
   end
   -- Lua patterns have no optional groups, so strip a fractional part first.
   if rest:sub(1, 1) == "." then
     local frac_rest = rest:match("^%.%d+(.*)$")
-    if not frac_rest then return nil end
+    if not frac_rest then return cache_put(nil) end
     rest = frac_rest
   end
   y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
   h, mi, s = tonumber(h), tonumber(mi), tonumber(s)
   if mo < 1 or mo > 12 or d < 1 or d > days_in_month(y, mo)
     or h > 23 or mi > 59 or s > 59 then
-    return nil
+    return cache_put(nil)
   end
   local offset = 0
   if rest ~= "" and rest ~= "Z" and rest ~= "z" then
     local sign, oh, om = rest:match("^([+-])(%d%d):(%d%d)$")
     oh, om = tonumber(oh), tonumber(om)
-    if not oh or oh > 23 or om > 59 then return nil end
+    if not oh or oh > 23 or om > 59 then return cache_put(nil) end
     offset = (oh * 3600 + om * 60) * (sign == "-" and -1 or 1)
   end
   if mo < 3 then
@@ -120,8 +136,8 @@ function M.parse_iso_epoch(raw, rex_api)
   local days = 365 * y + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400)
     + math.floor((153 * mo - 457) / 5) + d - 719469
   local epoch = days * 86400 + h * 3600 + mi * 60 + s - offset
-  if epoch < MIN_EPOCH_S or epoch >= MAX_EPOCH_S then return nil end
-  return epoch
+  if epoch < MIN_EPOCH_S or epoch >= MAX_EPOCH_S then return cache_put(nil) end
+  return cache_put(epoch)
 end
 
 function M.format_age(seconds)
@@ -781,7 +797,27 @@ local function is_method_not_found(err)
   return s:find("method_not_found", 1, true) ~= nil or s:find("method not found", 1, true) ~= nil
 end
 
-local function terminal_call(rex_api, session_id, block_id, method, args)
+local function terminal_call(rex_api, session_id, block_id, method, args, attached_sessions)
+  if type(attached_sessions) == "table" then
+    if not attached_sessions[session_id] then
+      rex_api.call("session.attach", { session_id = session_id })
+      attached_sessions[session_id] = true
+    end
+    local res, err = rex_api.call("com.superlogical.terminal." .. method, {
+      session_id = session_id,
+      block_id = block_id,
+      args = args or {},
+    })
+    if res == nil then
+      rex_api.call("session.attach", { session_id = session_id })
+      res, err = rex_api.call("com.superlogical.terminal." .. method, {
+        session_id = session_id,
+        block_id = block_id,
+        args = args or {},
+      })
+    end
+    return res, err
+  end
   rex_api.call("session.attach", { session_id = session_id })
   return rex_api.call("com.superlogical.terminal." .. method, {
     session_id = session_id,
@@ -869,10 +905,10 @@ local function tail_utf8_slice(content, max_bytes)
   return tail
 end
 
-local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache)
+local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache, attached_sessions, tail_cache)
   local bid = blk.block_id
-  local status = terminal_call(rex_api, sid, bid, "program_status", {})
-  local proc = terminal_call(rex_api, sid, bid, "process", {})
+  local status = terminal_call(rex_api, sid, bid, "program_status", {}, attached_sessions)
+  local proc = terminal_call(rex_api, sid, bid, "process", {}, attached_sessions)
   local root, bg = extract_root_and_bg(type(status) == "table" and status.records or {})
   local root_pid = (root and type(root.owner) == "table" and type(root.owner.pid) == "number")
     and root.owner.pid or nil
@@ -893,15 +929,31 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
   local updated_epoch = M.parse_iso_epoch(updated_at, rex_api) or 0
   local osc_msg = root and clean(root.msg or root.title) or ""
   local pane_state = osc_state or (proc_harness and "working" or "idle")
+  local cache_key = tostring(sid) .. "|" .. tostring(bid)
 
   local choice, ask_reason, ask_text = nil, nil, nil
   if pane_state ~= "working" and not other then
-    if osc_msg ~= "" and M.is_limit_text(osc_msg) then
+    local cached = type(tail_cache) == "table" and tail_cache[cache_key] or nil
+    if cached
+      and osc_state ~= "blocked"
+      and cached.osc_state == osc_state
+      and cached.osc_kind == osc_kind
+      and cached.osc_msg == osc_msg
+      and cached.updated_at == updated_at
+      and cached.pid == pid
+      and (now - (cached.checked_at or 0)) < 60
+    then
+      if cached.limit_hit then
+        pane_state = "limit_hit"
+      end
+      ask_reason = cached.ask_reason
+      ask_text = cached.ask_text
+    elseif osc_msg ~= "" and M.is_limit_text(osc_msg) then
       pane_state = "limit_hit"
     else
       local trim_content = nil
       if osc_state == "blocked" and harness == "claude-code" and (osc_kind == "permission" or osc_kind == "question") then
-        local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true })
+        local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true }, attached_sessions)
         if type(fmt) == "table" and type(fmt.content) == "string" and fmt.id == nil then
           trim_content = fmt.content
           choice = M.read_choice_prompt(trim_content, osc_kind)
@@ -916,7 +968,7 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
         if not ask_reason then
           local raw_content = trim_content
           if raw_content == nil then
-            local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true })
+            local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true, unwrap = true }, attached_sessions)
             if type(fmt) == "table" and type(fmt.content) == "string" then
               raw_content = fmt.content
             end
@@ -929,6 +981,19 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
               ask_reason, ask_text = M.detect_ask(tail)
             end
           end
+        end
+        if type(tail_cache) == "table" and osc_state ~= "blocked" then
+          tail_cache[cache_key] = {
+            osc_state = osc_state,
+            osc_kind = osc_kind,
+            osc_msg = osc_msg,
+            updated_at = updated_at,
+            pid = pid,
+            limit_hit = (pane_state == "limit_hit"),
+            ask_reason = ask_reason,
+            ask_text = ask_text,
+            checked_at = now,
+          }
         end
       end
     end
@@ -981,8 +1046,16 @@ function M.gather_triage(rex_api, opts, state)
   if type(state.attached_sessions) ~= "table" then
     state.attached_sessions = {}
   end
+  if type(state.wt_cache) ~= "table" or (now - (state.wt_cache_at or 0)) >= 30 then
+    state.wt_cache = {}
+    state.wt_cache_at = now
+  end
+  if type(state.tail_cache) ~= "table" then
+    state.tail_cache = {}
+  end
   local active_sids = {}
-  local wt_cache = {}
+  local wt_cache = state.wt_cache
+  local tail_cache = opts.use_tail_cache == false and nil or state.tail_cache
   local panes = {}
   for _, sess in ipairs(ls.sessions) do
     local sid = type(sess) == "table" and sess.session_id or nil
@@ -1002,7 +1075,7 @@ function M.gather_triage(rex_api, opts, state)
           and (blk.creator_name == nil or blk.creator_name == "com.superlogical.terminal")
         then
           local pane = inspect_triage_pane(
-            rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache
+            rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache, state.attached_sessions, tail_cache
           )
           if pane then
             panes[#panes + 1] = pane
@@ -1225,6 +1298,42 @@ function M.focus_pane(rex_api, data)
     return { ok = true, result = "focused" }
   end
   return { ok = false, result = "failed", reason = clean(err_s) }
+end
+
+--- Fetch the last N non-empty lines of a terminal block for live tail preview.
+function M.fetch_pane_tail(rex_api, session_id, block_id, max_lines, attached_sessions)
+  if type(rex_api) ~= "table" or type(rex_api.call) ~= "function" then
+    return nil, "rex.call unavailable"
+  end
+  if type(session_id) ~= "string" or session_id == "" or type(block_id) ~= "string" or block_id == "" then
+    return nil, "missing target"
+  end
+  local limit = math.max(1, math.min(40, tonumber(max_lines) or 10))
+  local fmt, err = terminal_call(
+    rex_api,
+    session_id,
+    block_id,
+    "format",
+    { trim = true, unwrap = true },
+    attached_sessions
+  )
+  if type(fmt) ~= "table" or type(fmt.content) ~= "string" then
+    return nil, clean(err or "unable to read terminal")
+  end
+  local tail = tail_utf8_slice(fmt.content, 8192)
+  local all_lines = {}
+  for line in (tail .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    local cleaned = plain(line):gsub("%s+$", "")
+    if cleaned ~= "" then
+      all_lines[#all_lines + 1] = cleaned
+    end
+  end
+  local out = {}
+  local start_idx = math.max(1, #all_lines - limit + 1)
+  for i = start_idx, #all_lines do
+    out[#out + 1] = all_lines[i]
+  end
+  return out
 end
 
 return M

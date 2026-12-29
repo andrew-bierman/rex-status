@@ -834,6 +834,118 @@ local utf8_tail_snap = triage.gather_triage(utf8_tail_rex, { now = 1798365600 },
 eq("utf8 tail ask bucket", utf8_tail_snap.panes[1].bucket, "needs_you")
 eq("utf8 tail ask reason", utf8_tail_snap.panes[1].reason, "question")
 
+-- Wave 15: terminal_call attach dedup, tail_cache smart skip, and wt_cache persistence
+local w15_attach_count, w15_format_count = 0, 0
+local w15_triage_rex = {
+  call = function(method)
+    if method == "session.list" then
+      return { sessions = { { session_id = "s-w15", label = "W15" } } }
+    elseif method == "session.attach" then
+      w15_attach_count = w15_attach_count + 1
+      return {}
+    elseif method == "session.list_blocks" then
+      return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } }
+    elseif method == "com.superlogical.terminal.program_status" then
+      return { records = { { state = "idle", app = "codex", msg = "Ready", updated_at = "2026-12-27T10:00:00Z" } } }
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "codex", pid = 4242, cwd = "/home/user/Code/rex-status.worktrees/w15-branch" } }
+    elseif method == "com.superlogical.terminal.format" then
+      w15_format_count = w15_format_count + 1
+      return { content = "line1\nline2\nShould we proceed?\n" }
+    end
+    return {}
+  end,
+}
+local w15_state = {}
+local w15_snap1 = triage.gather_triage(w15_triage_rex, { now = 1798365600 }, w15_state)
+eq("w15 attach count first", w15_attach_count, 1)
+eq("w15 format count first", w15_format_count, 1)
+eq("w15 snap1 bucket", w15_snap1.panes[1].bucket, "needs_you")
+-- Second refresh 5s later with unchanged updated_at/state/pid skips session.attach and terminal.format
+local w15_snap2 = triage.gather_triage(w15_triage_rex, { now = 1798365605 }, w15_state)
+eq("w15 attach count second", w15_attach_count, 1)
+eq("w15 format count second (tail_cache hit)", w15_format_count, 1)
+eq("w15 snap2 bucket preserved", w15_snap2.panes[1].bucket, "needs_you")
+assert(type(w15_state.wt_cache) == "table" and next(w15_state.wt_cache) ~= nil, "expected wt_cache populated")
+
+-- Wave 15: block.lua focus mode (z), prev needs_you (N), live tail preview (v), and copy target (w)
+local w15_copied, w15_tail_calls = nil, 0
+local w15_cls = block_mod.register({
+  block_type = function(def) return def end,
+  time = { now = function() return 1798365660 end },
+  set_clipboard = function(val) w15_copied = val end,
+  call = function(method, payload)
+    if method == "session.list" then
+      return {
+        sessions = {
+          { session_id = "s-n1", label = "N1" },
+          { session_id = "s-w1", label = "W1" },
+          { session_id = "s-n2", label = "N2" },
+          { session_id = "s-q1", label = "Q1" },
+        },
+      }
+    elseif method == "session.attach" then
+      return {}
+    elseif method == "session.list_blocks" then
+      return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } }
+    elseif method == "com.superlogical.terminal.program_status" then
+      local sid = payload.session_id
+      if sid == "s-n1" then
+        return { records = { { state = "idle", app = "codex", msg = "Approve?", updated_at = "2026-12-27T10:00:00Z" } } }
+      elseif sid == "s-n2" then
+        return { records = { { state = "idle", app = "claude-code", msg = "Merge PR?", updated_at = "2026-12-27T09:59:00Z" } } }
+      elseif sid == "s-w1" then
+        return { records = { { state = "working", app = "codex", msg = "Testing", updated_at = "2026-12-27T10:01:00Z" } } }
+      else
+        return { records = { { state = "idle", app = "codex", msg = "Idle", updated_at = "2026-12-27T09:00:00Z" } } }
+      end
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "codex", pid = 777, cwd = "/home/user/Code/rex-status" } }
+    elseif method == "com.superlogical.terminal.format" then
+      w15_tail_calls = w15_tail_calls + 1
+      return { content = "first\nsecond\nfinal output line\n" }
+    end
+    return {}
+  end,
+}, { refresh_seconds = 10 })
+local w15_inst = { redraw = function() end }
+w15_cls.create(w15_inst)
+-- z toggles focus mode (hides quiet pane)
+w15_cls.key(w15_inst, { key = "z" })
+assert(w15_inst.hide_quiet == true, "expected hide_quiet enabled")
+local z_out = {}
+w15_cls.draw(w15_inst, { width = 90, height = 20, print = function(_, _, _, s) z_out[#z_out + 1] = s end })
+local z_dump = table.concat(z_out, "\n")
+assert(z_dump:find("[focus]", 1, true) ~= nil, "expected [focus] header pill")
+assert(z_dump:find("Q1", 1, true) == nil, "expected quiet pane Q1 hidden in focus mode")
+w15_cls.key(w15_inst, { key = "escape" })
+w15_cls.key(w15_inst, { key = "escape" })
+assert(not w15_inst.hide_quiet, "expected Esc to clear focus mode")
+-- N jumps backward to previous needs_you pane (wraps from 1 to 2nd needs_you)
+eq("w15 needs_you count", w15_inst.snapshot.counts.needs_you, 2)
+eq("w15 initial selected", w15_inst.selected, 1)
+w15_cls.key(w15_inst, { key = "N" })
+eq("w15 N wrapped to second needs_you", w15_inst.selected, 2)
+-- w copies session_id:block_id
+w15_cls.key(w15_inst, { key = "w" })
+eq("w15 copied target", w15_copied, "s-n2:b1")
+assert(w15_inst.status_notice and w15_inst.status_notice.text:find("Copied s-n2:b1", 1, true) ~= nil, "expected copy notice")
+-- v opens live tail preview and caches across redraws
+local tail_calls_before_v = w15_tail_calls
+w15_cls.key(w15_inst, { key = "v" })
+assert(w15_inst.show_tail == true, "expected show_tail enabled")
+local v_out = {}
+w15_cls.draw(w15_inst, { width = 90, height = 20, print = function(_, _, _, s) v_out[#v_out + 1] = s end })
+local v_dump = table.concat(v_out, "\n")
+assert(v_dump:find("TAIL (N2", 1, true) ~= nil, "expected TAIL header")
+assert(v_dump:find("final output line", 1, true) ~= nil, "expected terminal tail line")
+eq("w15 tail fetched once", w15_tail_calls, tail_calls_before_v + 1)
+w15_cls.draw(w15_inst, { width = 90, height = 20, print = function() end })
+eq("w15 tail cached on second draw", w15_tail_calls, tail_calls_before_v + 1)
+w15_cls.key(w15_inst, { key = "escape" })
+w15_cls.key(w15_inst, { key = "escape" })
+assert(w15_inst.show_tail == false, "expected Esc to close show_tail")
+
 print("PASS_LUA_UNIT")
 EOF
 
