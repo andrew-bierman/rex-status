@@ -562,8 +562,9 @@ assert(repo_dump:find("REPO: rex-status (2)", 1, true) ~= nil, "expected repo gr
 local compact_printed = {}
 rich_cls.draw(rich_inst, { width = 45, height = 24, print = function(_, _, _, s) compact_printed[#compact_printed + 1] = s end })
 local compact_dump = table.concat(compact_printed, "\n")
-assert(compact_dump:find("[cc]", 1, true) ~= nil, "expected compact SHORT_HARNESS [cc]")
-assert(compact_dump:find("[cx]", 1, true) ~= nil, "expected compact SHORT_HARNESS [cx]")
+assert(compact_dump:find("rex-status*", 1, true) ~= nil, "expected compact worktree marker")
+local compact_row = block_mod._internal.format_pane_row(rich_inst.snapshot.panes[2], false, 45, 1700000010, false)
+assert(compact_row:find("[C R]", 1, true) ~= nil, "expected compact action hints")
 
 local cd_tick_cb = nil
 local cd_calls = 0

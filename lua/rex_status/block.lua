@@ -151,11 +151,10 @@ local function format_pane_row(pane, is_selected, width, now_ts, is_marked)
   local age_str = age ~= "" and (" " .. age) or ""
 
   if width < 55 then
-    local short_h = SHORT_HARNESS[harness] or harness
     local repo_part = (pane.repo and pane.repo ~= "") and (" " .. tostring(pane.repo)) or ""
     local wt_part = pane.is_worktree and "*" or ""
     local hint_str = build_row_hints(pane, true)
-    return string.format("%s [%s] %s%s%s %s%s", cursor, short_h, label, repo_part, wt_part, detail, hint_str)
+    return string.format("%s [%s] %s%s%s %s%s", cursor, harness, label, repo_part, wt_part, detail, hint_str)
   end
 
   if width >= 95 then
