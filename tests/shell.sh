@@ -201,6 +201,15 @@ after=$(cd "$fakehome" && find . -type f -exec sha256sum {} + | sort)
 if [ "$before" = "$after" ]; then ok "install.sh leaves rc files and config untouched"; else bad "install.sh modified files"; fi
 case $out in *"source '"*"/shell/rex-status.bash'"*"rex-status.zsh"*"rex-status.fish"*) ok "install.sh prints a source line for each shell" ;; *) bad "install.sh output missing source lines" "$out" ;; esac
 if HOME=$fakehome "$ROOT/shell/install.sh" tcsh >/dev/null 2>&1; then bad "install.sh accepted an unknown shell"; else ok "install.sh rejects an unknown shell"; fi
+if HOME=$fakehome "$ROOT/shell/install.sh" bash extra >/dev/null 2>&1; then bad "install.sh accepted extra argument"; else ok "install.sh rejects extra argument"; fi
+if HOME=$fakehome "$ROOT/shell/install.sh" "" >/dev/null 2>&1; then bad "install.sh accepted empty shell"; else ok "install.sh rejects empty shell"; fi
+if command -v zsh >/dev/null; then
+  if zsh -f -c "IFS=:; REX_STATUS_COMMANDS='make git'; source '$ROOT/shell/rex-status.zsh'; (( \${+functions[make]} && \${+functions[git]} )) && [[ \$IFS == : ]]"; then
+    ok "zsh: custom IFS does not break REX_STATUS_COMMANDS splitting"
+  else
+    bad "zsh: custom IFS broke REX_STATUS_COMMANDS splitting"
+  fi
+fi
 
 # The printed lines must work as pasted, whatever the checkout path contains.
 odd="$RUN/a b\$HOME\`echo x\`\"q'r\\\\s\\t!u"

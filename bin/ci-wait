@@ -17,11 +17,11 @@ set -u
 # Empty-array expansions use ${repo[@]+"${repo[@]}"}: plain "${repo[@]}" aborts under set -u on bash < 4.4.
 
 BW=${REX_STATUS_BELLWETHER:-bellwether}
-mode=run mode_set=0 target= repo=()
+mode=run mode_set=0 target= target_set=0 repo=()
 while [ $# -gt 0 ]; do
   case $1 in
     run | pr)
-      [ "$mode_set" = 0 ] && [ -z "$target" ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
+      [ "$mode_set" = 0 ] && [ "$target_set" = 0 ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
       mode=$1 mode_set=1 ;;
     -R | --repo)
       [ -n "${2:-}" ] || { echo "ci-wait: $1 needs OWNER/REPO" >&2; exit 2; }
@@ -32,15 +32,18 @@ while [ $# -gt 0 ]; do
       shift
       [ $# -le 1 ] || { echo "ci-wait: unexpected argument $2" >&2; exit 2; }
       if [ $# -eq 1 ]; then
-        [ -z "$target" ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
-        target=$1
+        [ "$target_set" = 0 ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
+        [ -n "$1" ] || { echo "ci-wait: target must not be empty" >&2; exit 2; }
+        case $1 in -*) echo "ci-wait: invalid target $1" >&2; exit 2 ;; esac
+        target=$1 target_set=1
       fi
       break ;;
     -h | --help) sed -n '2,/^set -u/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
     -*) echo "ci-wait: unknown option $1" >&2; exit 2 ;;
     *)
-      [ -z "$target" ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
-      target=$1 ;;
+      [ "$target_set" = 0 ] || { echo "ci-wait: unexpected argument $1" >&2; exit 2; }
+      [ -n "$1" ] || { echo "ci-wait: target must not be empty" >&2; exit 2; }
+      target=$1 target_set=1 ;;
   esac
   shift
 done
