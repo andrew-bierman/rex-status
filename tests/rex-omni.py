@@ -146,6 +146,24 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["id"], ID)
 
+    def test_non_json_content_type_rejected(self):
+        self.server.replies[SNAPSHOT] = (
+            200, f"<html>{PRIVATE}</html>".encode(), {"Content-Type": "text/html; charset=utf-8"},
+        )
+        self.assert_error(self.call(), 3)
+
+    def test_keep_alive_remote_disconnected_reconnects(self):
+        # Simulate an HTTP/1.0-style server closing the socket after /openapi.json.
+        self.server.replies["/openapi.json"] = (
+            200,
+            {"paths": {"/v1/sessions/{session_id}": {"get": {"parameters": self.parameters}}}},
+            {"Connection": "close"},
+        )
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests, ["/openapi.json", SNAPSHOT])
+        self.assertEqual(json.loads(result.stdout)["id"], ID)
+
     def test_openapi_gate(self):
         self.parameters[-1]["in"] = "header"
         self.assert_error(self.call(), 3)
