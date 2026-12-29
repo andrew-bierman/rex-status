@@ -646,7 +646,8 @@ lookup_signal "SIGINT during the PR summary: idle, exit 130" pr "pr checks --jso
 idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI"
 
 # Right after `git push`, GitHub still lists the previous commit's run and checks. This repository
-# has a pushed HEAD. Run 777 belongs to that commit; 4242 is the branch's newest run.
+# has a pushed HEAD. The lookup by commit answers 777 and the branch's newest run is 4242: the first
+# only decides how long to wait, so 777 must never be the run that is watched.
 pushed=$RUN/pushed
 pushed_git() {
   git -C "$pushed" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
@@ -684,12 +685,15 @@ after_push() {
   check_result "$name" 0 "$want" "$rc" <"$dir/out"
 }
 
-after_push "after a push: waits until the commit's run appears, then watches that run" "$working
+after_push "after a push: waits until the commit has a run, then looks up the branch's newest" "$working
 $done_report" "$waiting_run" "$list_commit
-gh run watch 777 --exit-status" FAKE_GH_COMMIT_MISSES=1 "$CW"
-after_push "after a push: a run that is already there is watched at once" "$working
+$list_branch
+gh run watch 4242 --exit-status" FAKE_GH_COMMIT_MISSES=1 "$CW"
+# Also a checkout that has not fetched a merge: its HEAD has an old run, the branch a newer one.
+after_push "commit that already has a run: no wait, and the branch's newest run is the one watched" "$working
 $done_report" "" "$list_commit
-gh run watch 777 --exit-status" "$CW" run
+$list_branch
+gh run watch 4242 --exit-status" "$CW" run
 after_push "grace expiry: says so and watches the branch's newest run" "$working
 $done_report" "ci-wait: waiting up to 3s for a run of $sha7
 ci-wait: no run for $sha7 after 3s; watching the newest run of topic" "$list_commit
@@ -697,7 +701,8 @@ $list_branch
 gh run watch 4242 --exit-status" REX_STATUS_CI_WAIT_GRACE=3 FAKE_GH_COMMIT_MISSES=99 "$CW" run
 after_push "a grace that is not a number falls back to 30 seconds" "$working
 $done_report" "$waiting_run" "$list_commit
-gh run watch 777 --exit-status" REX_STATUS_CI_WAIT_GRACE=soon FAKE_GH_COMMIT_MISSES=1 "$CW" run
+$list_branch
+gh run watch 4242 --exit-status" REX_STATUS_CI_WAIT_GRACE=soon FAKE_GH_COMMIT_MISSES=1 "$CW" run
 after_push "grace 0: the branch's newest run, no lookup by commit" "$working
 $done_report" "" "$list_branch
 gh run watch 4242 --exit-status" REX_STATUS_CI_WAIT_GRACE=0 "$CW" run
@@ -764,14 +769,21 @@ grace_signal "SIGTERM while waiting for the run: exit 143, nothing reported" run
 grace_signal "SIGTERM while waiting for PR checks: idle, exit 143" pr "$pr_working
 idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI" "$waiting_checks"
 
-# Without proof of a push there is nothing to wait for. These two change $pushed, so they run last.
+# Without proof of a push there is nothing to wait for. These change $pushed, so they run last.
 pushed_git commit -q --allow-empty -m unpushed || exit 2
 after_push "unpushed commit: no lookup by commit" "$working
 $done_report" "" "$list_branch
 gh run watch 4242 --exit-status" "$CW" run
-pushed_git checkout -q -b local-only || exit 2
+after_push "pr with an unpushed commit: straight to the watch" "$pr_working
+$pr_done" "" "gh pr checks --watch" "$CW" pr
+pushed_git checkout -q --no-track -b local-only || exit 2
 after_push "branch without an upstream: no lookup by commit" "$working
 $done_report" "" "gh run list --branch local-only --limit 1
+gh run watch 4242 --exit-status" "$CW" run
+# HEAD equals this upstream, but a local branch is not a push.
+pushed_git checkout -q --track -b tracks-local local-only || exit 2
+after_push "upstream that is a local branch: no lookup by commit" "$working
+$done_report" "" "gh run list --branch tracks-local --limit 1
 gh run watch 4242 --exit-status" "$CW" run
 
 t "workflow name starting with a hyphen: reports are not dropped" 0 \

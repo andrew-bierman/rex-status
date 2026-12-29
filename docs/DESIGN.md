@@ -136,13 +136,16 @@ its exit status is the watch's.
 
 For a few seconds after `git push`, the newest run of the branch is still the previous commit's.
 `gh run watch` returns at once for a finished run, so `git push && ci-wait` would report `done` for a
-commit CI has not started on. When HEAD equals `@{upstream}`, `ci-wait` therefore polls
-`gh run list --commit` every 2 s, for at most `REX_STATUS_CI_WAIT_GRACE` seconds, before it falls
-back to the branch's newest run. In PR mode it polls `gh pr view` until the PR's head is that commit
-and has a check, because `gh pr checks --watch` would show the old commit's checks or fail with "no
-checks reported". Run mode reports nothing to the tab during this wait: the record id needs the
-workflow name, and a `working` report on a placeholder id would never be cleared. If a poll fails,
-`ci-wait` stops polling and lets the normal lookup report the error.
+commit CI has not started on. When HEAD equals `@{upstream}` and that is a remote-tracking branch,
+`ci-wait` therefore polls `gh run list --commit` every 2 s, for at most `REX_STATUS_CI_WAIT_GRACE`
+seconds, before it looks up the branch's newest run. The poll only delays that lookup; it does not
+choose the run. HEAD equal to its upstream does not prove the remote branch has not moved on, and
+in a checkout that has not fetched a merge the run of HEAD is an old, finished one. In PR mode it
+polls `gh pr view` until the PR's head is that commit and has a check, because
+`gh pr checks --watch` would show the old commit's checks or fail with "no checks reported". Run
+mode reports nothing to the tab during this wait: the record id needs the workflow name, and a
+`working` report on a placeholder id would never be cleared. If a poll fails, `ci-wait` stops
+polling and lets the normal lookup report the error.
 
 ## The golden harness
 
