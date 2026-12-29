@@ -125,37 +125,92 @@ local function sort_visible_items(items, sort_mode)
   return items
 end
 
+local function build_row_hints(pane, compact)
+  local hints = {}
+  if type(pane.choice) == "table" and type(pane.choice.options) == "table" and #pane.choice.options > 0 then
+    hints[#hints + 1] = compact and "C" or string.format("choice:%d", #pane.choice.options)
+  elseif pane.can_choose then
+    hints[#hints + 1] = "C"
+  end
+  if type(pane.background_tasks) == "table" and #pane.background_tasks > 0 then
+    hints[#hints + 1] = string.format("bg:%d", #pane.background_tasks)
+  end
+  if pane.can_reply then
+    hints[#hints + 1] = "R"
+  end
+  return #hints > 0 and (" [" .. table.concat(hints, " ") .. "]") or ""
+end
+
 local function format_pane_row(pane, is_selected, width, now_ts, is_marked)
   local cursor = (is_selected and ">" or " ") .. (is_marked and "*" or "")
   local harness = tostring(pane.harness or "unknown")
   local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or tostring(pane.session_id or "")
   local detail = pane.ask or pane.reason or pane.state or ""
+  local tag = triage.format_repo_tag(pane.repo, pane.branch)
+  local age = format_age_short(pane.updated_epoch, now_ts)
+  local age_str = age ~= "" and (" " .. age) or ""
 
   if width < 55 then
-    return string.format("%s [%s] %s %s", cursor, harness, label, detail)
+    local short_h = SHORT_HARNESS[harness] or harness
+    local repo_part = (pane.repo and pane.repo ~= "") and (" " .. tostring(pane.repo)) or ""
+    local wt_part = pane.is_worktree and "*" or ""
+    local hint_str = build_row_hints(pane, true)
+    return string.format("%s [%s] %s%s%s %s%s", cursor, short_h, label, repo_part, wt_part, detail, hint_str)
   end
 
-  local tag = triage.format_repo_tag(pane.repo, pane.branch)
   if width >= 95 then
-    local age = format_age_short(pane.updated_epoch, now_ts)
-    local hints = {}
-    if type(pane.choice) == "table" and type(pane.choice.options) == "table" and #pane.choice.options > 0 then
-      hints[#hints + 1] = string.format("choice:%d", #pane.choice.options)
-    elseif pane.can_choose then
-      hints[#hints + 1] = "C"
-    end
-    if type(pane.background_tasks) == "table" and #pane.background_tasks > 0 then
-      hints[#hints + 1] = string.format("bg:%d", #pane.background_tasks)
-    end
-    if pane.can_reply then
-      hints[#hints + 1] = "R"
-    end
-    local hint_str = #hints > 0 and (" [" .. table.concat(hints, " ") .. "]") or ""
-    local age_str = age ~= "" and (" " .. age) or ""
-    return string.format("%s [%s] %s (%s)%s %s%s", cursor, harness, label, tag, age_str, detail, hint_str)
+    local wt_tag = pane.is_worktree and " [wt]" or ""
+    local hint_str = build_row_hints(pane, false)
+    return string.format("%s [%s] %s (%s)%s%s %s%s", cursor, harness, label, tag, wt_tag, age_str, detail, hint_str)
   end
 
-  return string.format("%s [%s] %s (%s) %s", cursor, harness, label, tag, detail)
+  local hint_str = build_row_hints(pane, true)
+  return string.format("%s [%s] %s (%s)%s %s%s", cursor, harness, label, tag, age_str, detail, hint_str)
+end
+
+local function build_display_rows(visible, sort_mode, selected_idx, marked, width, now_ts)
+  local rows = {}
+  local last_group = nil
+  local selected_row = 1
+  local selected_pane = nil
+  local mode = sort_mode or "attention"
+
+  local repo_counts = {}
+  if mode == "repo" then
+    for _, item in ipairs(visible) do
+      local rname = (item.pane.repo and item.pane.repo ~= "") and tostring(item.pane.repo) or "(no repo)"
+      repo_counts[rname] = (repo_counts[rname] or 0) + 1
+    end
+  end
+
+  for _, item in ipairs(visible) do
+    local pane = item.pane
+    local idx = item.orig_idx
+    if mode == "attention" and pane.bucket ~= last_group then
+      last_group = pane.bucket
+      rows[#rows + 1] = { text = BUCKET_TITLES[pane.bucket] or tostring(pane.bucket) }
+    elseif mode == "repo" then
+      local rname = (pane.repo and pane.repo ~= "") and tostring(pane.repo) or "(no repo)"
+      if rname ~= last_group then
+        last_group = rname
+        rows[#rows + 1] = { text = string.format("REPO: %s (%d)", rname, repo_counts[rname] or 1) }
+      end
+    end
+    local is_sel = (idx == selected_idx)
+    if is_sel then
+      selected_pane = pane
+    end
+    local is_marked = (marked and marked[pane_key(pane)] == true) or false
+    rows[#rows + 1] = {
+      text = format_pane_row(pane, is_sel, width, now_ts, is_marked),
+      pane_idx = idx,
+    }
+    if is_sel then
+      selected_row = #rows
+    end
+  end
+
+  return rows, selected_row, selected_pane
 end
 
 local function build_detail_lines(pane, now_ts)
@@ -338,7 +393,11 @@ function M.register(rex_api, settings)
   end
 
   local function set_notice(self, text, is_error)
-    self.status_notice = { text = tostring(text or ""), is_error = is_error == true }
+    self.status_notice = {
+      text = tostring(text or ""),
+      is_error = is_error == true,
+      at = triage.now_epoch(rex_api),
+    }
   end
 
   local function refresh(self)
@@ -351,6 +410,9 @@ function M.register(rex_api, settings)
     }, view_state)
     local elapsed_ms = math.max(0, math.floor((os.clock() - started) * 1000))
     self.refreshing = false
+    if self.refresh_interval then
+      self.countdown = self.refresh_interval
+    end
     if snap then
       self.snapshot = snap
       self.last_error = nil
@@ -363,6 +425,7 @@ function M.register(rex_api, settings)
   end
 
   function TriageBlock:create()
+    local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
     self.selected = 1
     self.bucket_filter = "all"
     self.sort_mode = "attention"
@@ -382,6 +445,8 @@ function M.register(rex_api, settings)
     self.show_help = false
     self.paused = false
     self.refreshing = false
+    self.refresh_interval = interval
+    self.countdown = interval
     self.last_refresh_at = nil
     self.last_refresh_ms = nil
     self.snapshot = {
@@ -390,12 +455,17 @@ function M.register(rex_api, settings)
     }
     refresh(self)
     if type(self.every) == "function" then
-      local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
-      self:every(interval, function()
-        if not self.paused then
+      self:every(1, function()
+        if self.paused then return end
+        if (self.refresh_interval or 1) <= 1 then
           refresh(self)
-          if type(self.redraw) == "function" then self:redraw() end
+        else
+          self.countdown = (self.countdown or self.refresh_interval) - 1
+          if self.countdown <= 0 then
+            refresh(self)
+          end
         end
+        if type(self.redraw) == "function" then self:redraw() end
       end)
     end
   end
@@ -893,11 +963,15 @@ function M.register(rex_api, settings)
     elseif self.last_error then
       status_parts[#status_parts + 1] = "ERR"
     elseif self.paused then
-      status_parts[#status_parts + 1] = "PAUSED"
+      status_parts[#status_parts + 1] = width < 55 and "PAUSED" or "PAUSED (p)"
     else
       local age = format_age_short(self.last_refresh_at, now_ts)
-      local ms_part = self.last_refresh_ms and string.format(" %dms", self.last_refresh_ms) or ""
-      status_parts[#status_parts + 1] = (age ~= "" and ("● " .. age) or "●") .. ms_part
+      local ms_part = (width >= 55 and self.last_refresh_ms) and string.format(" %dms", self.last_refresh_ms) or ""
+      local next_part = ""
+      if (self.refresh_interval or 1) > 1 and self.countdown and self.countdown > 0 then
+        next_part = width < 55 and string.format("/%ds", self.countdown) or string.format(" ↻%ds", self.countdown)
+      end
+      status_parts[#status_parts + 1] = (age ~= "" and ("● " .. age) or "●") .. next_part .. ms_part
     end
     if type(snap.health) == "table" then
       if snap.health.board_starved then
@@ -971,32 +1045,14 @@ function M.register(rex_api, settings)
     end
 
     local visible = current_visible(self)
-    local rows = {}
-    local last_bucket = nil
-    local selected_row = 1
-    local selected_pane = nil
-    local show_bucket_headers = (self.sort_mode or "attention") == "attention"
-
-    for _, item in ipairs(visible) do
-      local pane = item.pane
-      local idx = item.orig_idx
-      if show_bucket_headers and pane.bucket ~= last_bucket then
-        last_bucket = pane.bucket
-        rows[#rows + 1] = { text = BUCKET_TITLES[pane.bucket] or tostring(pane.bucket) }
-      end
-      local is_sel = (idx == self.selected)
-      if is_sel then
-        selected_pane = pane
-      end
-      local is_marked = (self.marked and self.marked[pane_key(pane)] == true) or false
-      rows[#rows + 1] = {
-        text = format_pane_row(pane, is_sel, width, now_ts, is_marked),
-        pane_idx = idx,
-      }
-      if is_sel then
-        selected_row = #rows
-      end
-    end
+    local rows, selected_row, selected_pane = build_display_rows(
+      visible,
+      self.sort_mode or "attention",
+      self.selected,
+      self.marked,
+      width,
+      now_ts
+    )
 
     local overlay_lines = {}
     if self.choice_active and self.choice_target then
@@ -1007,6 +1063,13 @@ function M.register(rex_api, settings)
       overlay_lines = build_detail_lines(selected_pane, now_ts)
     end
     local overlay_reserved = #overlay_lines > 0 and math.min(#overlay_lines, math.max(2, math.floor(height / 3))) or 0
+
+    if self.status_notice and self.status_notice.at and now_ts and now_ts > 0 then
+      local ttl = self.status_notice.is_error and 12 or 8
+      if (now_ts - self.status_notice.at) >= ttl then
+        self.status_notice = nil
+      end
+    end
 
     local notice_line = nil
     if self.reply_active and self.reply_target then
@@ -1097,6 +1160,14 @@ function M.register(rex_api, settings)
 
   return TriageBlock
 end
+
+M._internal = {
+  format_pane_row = format_pane_row,
+  build_display_rows = build_display_rows,
+  build_bucket_bar = build_bucket_bar,
+  build_detail_lines = build_detail_lines,
+  sort_visible_items = sort_visible_items,
+}
 
 -- Auto-register when loaded directly as a Rex 1.1+ rex.plugin module.
 if type(_G.rex) == "table" and type(_G.rex.block_type) == "function" then

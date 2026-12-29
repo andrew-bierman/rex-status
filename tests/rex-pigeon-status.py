@@ -3557,6 +3557,92 @@ class ParallelIOTests(unittest.TestCase):
         self.assertEqual(counts, {"o/a": 1})
         self.assertLess(elapsed, 0.095, f"expected parallel issue+pr fetch, took {elapsed:.3f}s")
 
+    def test_pigeon_transport_keepalive_and_reconnect(self):
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            connections_seen = 0
+            requests_seen = 0
+            drop_next = False
+
+            def log_message(self, *_):
+                pass
+
+            def setup(self):
+                super().setup()
+                KeepAliveHandler.connections_seen += 1
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                KeepAliveHandler.requests_seen += 1
+                if KeepAliveHandler.drop_next:
+                    KeepAliveHandler.drop_next = False
+                    self.close_connection = True
+                    self.connection.close()
+                    return
+                body = b'{"ok":true}'
+                self.send_response(202)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/events"
+            ev = MOD.validate_event_payload(
+                {
+                    "kind": "rex.session.working",
+                    "host": "testhost",
+                    "session_id": "s:1",
+                    "harness": "codex",
+                    "state": "working",
+                    "observed_at": "2026-12-29T18:00:00Z",
+                    "state_changed_at": "2026-12-29T18:00:00Z",
+                }
+            )
+            with MOD.PigeonTransport(url, "test-secret") as tr:
+                self.assertEqual(MOD.post_signed_event(url, "test-secret", ev, transport=tr), "delivered")
+                self.assertEqual(MOD.post_signed_event(url, "test-secret", ev, transport=tr), "delivered")
+                self.assertEqual(KeepAliveHandler.connections_seen, 1)
+                self.assertEqual(KeepAliveHandler.requests_seen, 2)
+                KeepAliveHandler.drop_next = True
+                self.assertEqual(MOD.post_signed_event(url, "test-secret", ev, transport=tr), "delivered")
+                self.assertEqual(KeepAliveHandler.connections_seen, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_scan_cache_avoids_duplicate_rex_rpcs_for_board_starved(self):
+        calls: list[tuple[str, ...]] = []
+
+        def fake_rex(_rex_bin, *args):
+            calls.append(args)
+            if args == ("ls", "--json"):
+                return {"sessions": [{"session_id": "s1", "label": "rex-status"}]}
+            if args[:2] == ("block", "ls"):
+                return {"blocks": [{"block_id": "b1", "type": "terminal", "label": "codex"}]}
+            if args[:2] == ("block", "program_status"):
+                return {"records": [{"state": "working", "program": "codex"}]}
+            if args[:2] == ("block", "process"):
+                return {"foreground": {"command": "codex"}, "cwd": "/tmp/rex-status"}
+            return {}
+
+        state = {"sessions": {}}
+        det_state: dict = {}
+        scan_cache: dict = {}
+        with mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex), \
+             mock.patch.object(MOD, "collect_quotas", return_value={}):
+            MOD.evaluate_once("rex", state, "testhost", 1797538000, scan_cache=scan_cache)
+            count_after_eval = len(calls)
+            res = MOD.inspect_board_sessions(
+                "rex", ["andrew-bierman/rex-status"], det_state, state["sessions"], 1797538000, 300,
+                scan_cache=scan_cache,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(len(calls), count_after_eval, "expected zero extra rex RPCs when scan_cache is populated")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

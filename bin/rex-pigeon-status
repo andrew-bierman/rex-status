@@ -784,9 +784,12 @@ def inspect_block(
     *,
     include_all_sessions: bool = False,
     allow_capture: bool = True,
+    rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = None,
 ) -> tuple[str, str, str | None] | None:
     """Inspect a single terminal block. Returns (harness, state, reset_at) or None."""
     ps_doc, proc_doc = _fetch_block_rpcs(rex_bin, session_id, block_id)
+    if rpc_cache is not None:
+        rpc_cache[(session_id, block_id)] = (ps_doc, proc_doc)
     if ps_doc is None and proc_doc is None:
         return None
 
@@ -1007,6 +1010,7 @@ def evaluate_once(
     watch_sessions: list[str] | None = None,
     include_all_sessions: bool = False,
     allow_capture: bool = True,
+    scan_cache: dict | None = None,
 ) -> list[dict]:
     """Compare live Rex sessions to stored state and return new validated Pigeon events."""
     ls_doc = run_rex_json(rex_bin, "ls", "--json")
@@ -1069,6 +1073,9 @@ def evaluate_once(
         for sid, _label, _blocks in session_entries:
             active_ids.add(sid)
 
+        rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = (
+            {} if (scan_cache is not None and not watch) else None
+        )
         block_results = _parallel_map(
             lambda target: inspect_block(
                 rex_bin,
@@ -1079,9 +1086,15 @@ def evaluate_once(
                 now,
                 include_all_sessions=include_all_sessions,
                 allow_capture=allow_capture,
+                rpc_cache=rpc_cache,
             ),
             block_targets,
         )
+        if scan_cache is not None and not watch and rpc_cache is not None:
+            scan_cache["ls_doc"] = ls_doc
+            scan_cache["session_entries"] = session_entries
+            scan_cache["block_targets"] = block_targets
+            scan_cache["block_rpcs"] = rpc_cache
         by_session: dict[str, list[tuple[str, str, str | None] | None]] = {}
         for (sid, _slabel, _bid, _blabel), res in zip(block_targets, block_results):
             by_session.setdefault(sid, []).append(res)
@@ -1920,6 +1933,8 @@ def inspect_board_sessions(
     session_state: dict,
     now: float,
     idle_threshold_s: int,
+    *,
+    scan_cache: dict | None = None,
 ) -> tuple[set[str], int, int] | None:
     """Inspect all Rex sessions/blocks (read-only) for working repos and idle pane counts.
 
@@ -1927,7 +1942,8 @@ def inspect_board_sessions(
     that stays unreadable for more than BOARD_MAX_UNREADABLE_POLLS polls no longer holds back the
     check; it then counts as working on the repos its labels (and cwd, if known) name.
     """
-    ls_doc = run_rex_json(rex_bin, "ls", "--json")
+    cached_ls = scan_cache.get("ls_doc") if isinstance(scan_cache, dict) else None
+    ls_doc = cached_ls if isinstance(cached_ls, dict) else run_rex_json(rex_bin, "ls", "--json")
     if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
         return None
 
@@ -1944,9 +1960,14 @@ def inspect_board_sessions(
     # A session whose blocks could not be listed still owns idle timers we cannot attribute.
     listing_complete = True
 
-    session_entries, raw_targets = _collect_terminal_blocks(
-        rex_bin, ls_doc["sessions"]
-    )
+    cached_entries = scan_cache.get("session_entries") if isinstance(scan_cache, dict) else None
+    cached_targets = scan_cache.get("block_targets") if isinstance(scan_cache, dict) else None
+    if isinstance(cached_entries, list) and isinstance(cached_targets, list):
+        session_entries, raw_targets = cached_entries, cached_targets
+    else:
+        session_entries, raw_targets = _collect_terminal_blocks(
+            rex_bin, ls_doc["sessions"]
+        )
 
     block_targets: list[tuple[str, str, int | None, str, str]] = []
     sess_idle_cache: dict[str, int | None] = {}
@@ -1967,10 +1988,33 @@ def inspect_board_sessions(
         seen_blocks.add(bid)
         block_targets.append((sid, session_label, sess_idle_cache.get(sid), bid, block_label))
 
-    block_rpcs = _parallel_map(
-        lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
-        block_targets,
-    )
+    cached_rpcs = scan_cache.get("block_rpcs") if isinstance(scan_cache, dict) else None
+    if isinstance(cached_rpcs, dict):
+        missing_targets = [
+            target for target in block_targets if (target[0], target[3]) not in cached_rpcs
+        ]
+        fetched_missing = (
+            _parallel_map(
+                lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
+                missing_targets,
+            )
+            if missing_targets
+            else []
+        )
+        missing_map = {
+            (target[0], target[3]): res
+            for target, res in zip(missing_targets, fetched_missing)
+        }
+        block_rpcs = [
+            cached_rpcs.get((target[0], target[3]))
+            or missing_map.get((target[0], target[3]), (None, None))
+            for target in block_targets
+        ]
+    else:
+        block_rpcs = _parallel_map(
+            lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
+            block_targets,
+        )
 
     for (sid, session_label, sess_idle_epoch, bid, block_label), (ps_doc, proc_doc) in zip(
         block_targets, block_rpcs
@@ -2038,6 +2082,7 @@ def evaluate_board_starved(
     cache_ttl_s: int = DEFAULT_BOARD_CACHE_TTL_S,
     project_number: int = DEFAULT_PROJECT_NUMBER,
     project_owner: str = DEFAULT_BOARD_OWNER,
+    scan_cache: dict | None = None,
 ) -> list[dict]:
     """Evaluate portfolio backlog vs Rex workers and emit debounced rex.board.starved."""
     portfolio = discover_portfolio_repos(
@@ -2046,18 +2091,42 @@ def evaluate_board_starved(
     if not portfolio:
         return []
 
-    backlog = collect_github_backlog(
-        gh_bin,
-        portfolio,
-        det_state,
-        now,
-        cache_ttl_s=cache_ttl_s,
-        project_number=project_number,
-        project_owner=project_owner,
-    )
-    board = inspect_board_sessions(
-        rex_bin, portfolio, det_state, session_state, now, idle_threshold_s
-    )
+    backlog_state = {"board_cache": det_state.get("board_cache")}
+    sessions_state = {
+        "block_idle_since": det_state.get("block_idle_since"),
+        "board_unreadable_polls": det_state.get("board_unreadable_polls"),
+    }
+    with ThreadPoolExecutor(max_workers=2) as exec_pool:
+        backlog_fut = exec_pool.submit(
+            collect_github_backlog,
+            gh_bin,
+            portfolio,
+            backlog_state,
+            now,
+            cache_ttl_s=cache_ttl_s,
+            project_number=project_number,
+            project_owner=project_owner,
+        )
+        board_fut = exec_pool.submit(
+            inspect_board_sessions,
+            rex_bin,
+            portfolio,
+            sessions_state,
+            session_state,
+            now,
+            idle_threshold_s,
+            scan_cache=scan_cache,
+        )
+        backlog = backlog_fut.result()
+        board = board_fut.result()
+    if "board_cache" in backlog_state and backlog_state["board_cache"] is not None:
+        det_state["board_cache"] = backlog_state["board_cache"]
+    if sessions_state.get("block_idle_since") is not None:
+        det_state["block_idle_since"] = sessions_state["block_idle_since"]
+    if "board_unreadable_polls" in sessions_state and sessions_state["board_unreadable_polls"] is not None:
+        det_state["board_unreadable_polls"] = sessions_state["board_unreadable_polls"]
+    else:
+        det_state.pop("board_unreadable_polls", None)
     if board is None:
         print("rex-pigeon-status: board_starved skipped: a Rex query failed", file=sys.stderr)
         return []
@@ -2636,8 +2705,107 @@ class _NoRedirect(HTTPRedirectHandler):
 _OPENER = build_opener(_NoRedirect)
 
 
-def post_signed_event(source_url: str, secret: str, event: dict) -> str:
+class PigeonTransport:
+    """Persistent HTTP/1.1 keep-alive client for Pigeon signed event delivery."""
+
+    def __init__(self, source_url: str, secret: str, timeout: float = HTTP_TIMEOUT_S) -> None:
+        self.source_url = source_url
+        self.secret = secret.strip().encode("utf-8")
+        self.timeout = timeout
+        parsed = urlsplit(source_url)
+        self.scheme = parsed.scheme.lower()
+        self.host = parsed.hostname or ""
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        self._conn: http.client.HTTPConnection | None = None
+
+    def __enter__(self) -> PigeonTransport:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+    def _connect(self) -> http.client.HTTPConnection:
+        if self._conn is not None:
+            return self._conn
+        if self.scheme == "https":
+            self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+        else:
+            self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        return self._conn
+
+    def post_event(self, event: dict) -> str:
+        body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        sig = hmac.new(self.secret, body, "sha256").hexdigest()
+        headers = {
+            "Content-Type": "application/json",
+            "X-Pigeon-Signature": f"sha256={sig}",
+            "User-Agent": "rex-status/1.0",
+            "Connection": "keep-alive",
+        }
+        for attempt in range(2):
+            try:
+                conn = self._connect()
+                conn.request("POST", self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                status = resp.status
+                if status in (200, 202):
+                    return "delivered"
+                if status in (400, 404, 413, 422):
+                    print(
+                        f"rex-pigeon-status: dropping {event['kind']} (HTTP {status})",
+                        file=sys.stderr,
+                    )
+                    return "drop"
+                print(
+                    f"rex-pigeon-status: transient HTTP {status} for {event['kind']}",
+                    file=sys.stderr,
+                )
+                return "retry"
+            except (
+                http.client.RemoteDisconnected,
+                http.client.CannotSendRequest,
+                http.client.ResponseNotReady,
+                BrokenPipeError,
+                ConnectionResetError,
+            ) as err:
+                self.close()
+                if attempt == 0:
+                    continue
+                print(
+                    f"rex-pigeon-status: network error for {event['kind']}: {type(err).__name__}",
+                    file=sys.stderr,
+                )
+                return "retry"
+            except (http.client.HTTPException, OSError) as err:
+                self.close()
+                print(
+                    f"rex-pigeon-status: network error for {event['kind']}: {type(err).__name__}",
+                    file=sys.stderr,
+                )
+                return "retry"
+        return "retry"
+
+
+def post_signed_event(
+    source_url: str,
+    secret: str,
+    event: dict,
+    *,
+    transport: PigeonTransport | None = None,
+) -> str:
     """Sign and POST one validated event to Pigeon. Returns 'delivered' | 'drop' | 'retry'."""
+    if transport is not None:
+        return transport.post_event(event)
     body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = hmac.new(secret.strip().encode("utf-8"), body, "sha256").hexdigest()
     req = Request(
@@ -2675,6 +2843,9 @@ def post_signed_event(source_url: str, secret: str, event: dict) -> str:
             file=sys.stderr,
         )
         return "retry"
+
+
+_ORIGINAL_POST_SIGNED_EVENT = post_signed_event
 
 
 def load_config(config_path: Path) -> dict:
@@ -3580,17 +3751,23 @@ def collect_triage_snapshot(
     update_state: bool = True,
 ) -> dict | None:
     """Build an attention-sorted 3-bucket triage snapshot with worktree + away-note enrichment."""
-    ls_doc = run_rex_json(rex_bin, "ls", "--json")
+    if os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
+        ls_doc = run_rex_json(rex_bin, "ls", "--json")
+        quotas: dict[str, tuple[float, int]] = {}
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pre_exec:
+            ls_fut = pre_exec.submit(run_rex_json, rex_bin, "ls", "--json")
+            quota_fut = pre_exec.submit(collect_quotas, now)
+            ls_doc = ls_fut.result()
+            quotas = quota_fut.result()
     if ls_doc is None or not isinstance(ls_doc.get("sessions"), list):
         return None
 
     watch = watch_sessions or []
     stale_seconds = max(0, stale_days) * 86400
     sessions_list = ls_doc["sessions"]
-    if not sessions_list or os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
-        quotas: dict[str, tuple[float, int]] = {}
-    else:
-        quotas = collect_quotas(now)
+    if not sessions_list:
+        quotas = {}
 
     git_cache: dict[str, tuple[str | None, str]] = {}
 
@@ -4301,6 +4478,7 @@ def main(argv: list[str] | None = None) -> int:
             state["last_heartbeat_at"] = 0
 
         now = time.time()
+        scan_cache: dict = {}
         new_events = evaluate_once(
             str(rex_bin),
             state,
@@ -4310,6 +4488,7 @@ def main(argv: list[str] | None = None) -> int:
             watch_sessions=watch,
             include_all_sessions=include_all,
             allow_capture=allow_capture,
+            scan_cache=scan_cache,
         )
 
         det_state = load_detector_state(state_dir)
@@ -4321,7 +4500,14 @@ def main(argv: list[str] | None = None) -> int:
             or os.environ.get("REX_PIGEON_DISABLE_BOARD_STARVED") == "1"
             or bool(board_cfg.get("disabled", False))
         )
-        if not board_disabled:
+        plugins_cfg = cfg.get("plugins_health") if isinstance(cfg.get("plugins_health"), dict) else {}
+        plugins_disabled = (
+            args.disable_plugins_health
+            or os.environ.get("REX_PIGEON_DISABLE_PLUGINS_HEALTH") == "1"
+            or bool(plugins_cfg.get("disabled", False))
+        )
+
+        def _run_board_detector() -> list[dict]:
             gh_bin = (
                 args.gh_bin
                 or os.environ.get("REX_PIGEON_GH_BIN")
@@ -4353,35 +4539,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             project_number = _cfg_int(board_cfg, "project_number", DEFAULT_PROJECT_NUMBER)
             project_owner = str(board_cfg.get("project_owner") or DEFAULT_BOARD_OWNER)
-            try:
-                new_events.extend(
-                    evaluate_board_starved(
-                        str(rex_bin),
-                        gh_bin,
-                        det_state,
-                        state.get("sessions", {}),
-                        host,
-                        now,
-                        repos=board_repos,
-                        discover_rex=discover_rex,
-                        idle_threshold_s=idle_threshold_s,
-                        debounce_s=board_debounce_s,
-                        cache_ttl_s=board_cache_ttl_s,
-                        project_number=project_number,
-                        project_owner=project_owner,
-                    )
-                )
-                det_dirty = True
-            except Exception as err:
-                print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
+            board_det_state = {
+                k: det_state[k]
+                for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "portfolio_repos")
+                if k in det_state
+            }
+            evs = evaluate_board_starved(
+                str(rex_bin),
+                gh_bin,
+                board_det_state,
+                state.get("sessions", {}),
+                host,
+                now,
+                repos=board_repos,
+                discover_rex=discover_rex,
+                idle_threshold_s=idle_threshold_s,
+                debounce_s=board_debounce_s,
+                cache_ttl_s=board_cache_ttl_s,
+                project_number=project_number,
+                project_owner=project_owner,
+                scan_cache=scan_cache,
+            )
+            for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "portfolio_repos"):
+                if k in board_det_state:
+                    det_state[k] = board_det_state[k]
+                else:
+                    det_state.pop(k, None)
+            return evs
 
-        plugins_cfg = cfg.get("plugins_health") if isinstance(cfg.get("plugins_health"), dict) else {}
-        plugins_disabled = (
-            args.disable_plugins_health
-            or os.environ.get("REX_PIGEON_DISABLE_PLUGINS_HEALTH") == "1"
-            or bool(plugins_cfg.get("disabled", False))
-        )
-        if not plugins_disabled:
+        def _run_plugins_detector() -> list[dict]:
             xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
             init_lua_path = Path(
                 args.plugins_init_lua
@@ -4421,22 +4607,51 @@ def main(argv: list[str] | None = None) -> int:
                 or str(plugins_cfg.get("rex_bin") or "")
                 or str(rex_bin)
             )
+            plugins_det_state = {
+                k: det_state[k]
+                for k in ("plugins_health",)
+                if k in det_state
+            }
+            evs = evaluate_plugins_health(
+                plugins_rex_bin,
+                plugins_det_state,
+                host,
+                now,
+                init_lua_path=init_lua_path,
+                bin_dir=bin_dir,
+                cache_dir=cache_dir,
+                check_interval_s=check_interval_s,
+                reminder_interval_s=reminder_interval_s,
+                timeout_s=timeout_s,
+                extra_cli_plugins=extra_cli_list,
+            )
+            if "plugins_health" in plugins_det_state:
+                det_state["plugins_health"] = plugins_det_state["plugins_health"]
+            return evs
+
+        if not board_disabled and not plugins_disabled:
+            with ThreadPoolExecutor(max_workers=2) as det_exec:
+                board_fut = det_exec.submit(_run_board_detector)
+                plugins_fut = det_exec.submit(_run_plugins_detector)
+                try:
+                    new_events.extend(board_fut.result())
+                    det_dirty = True
+                except Exception as err:
+                    print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
+                try:
+                    new_events.extend(plugins_fut.result())
+                    det_dirty = True
+                except Exception as err:
+                    print(f"rex-pigeon-status: plugins_health error: {type(err).__name__}", file=sys.stderr)
+        elif not board_disabled:
             try:
-                new_events.extend(
-                    evaluate_plugins_health(
-                        plugins_rex_bin,
-                        det_state,
-                        host,
-                        now,
-                        init_lua_path=init_lua_path,
-                        bin_dir=bin_dir,
-                        cache_dir=cache_dir,
-                        check_interval_s=check_interval_s,
-                        reminder_interval_s=reminder_interval_s,
-                        timeout_s=timeout_s,
-                        extra_cli_plugins=extra_cli_list,
-                    )
-                )
+                new_events.extend(_run_board_detector())
+                det_dirty = True
+            except Exception as err:
+                print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
+        elif not plugins_disabled:
+            try:
+                new_events.extend(_run_plugins_detector())
                 det_dirty = True
             except Exception as err:
                 print(f"rex-pigeon-status: plugins_health error: {type(err).__name__}", file=sys.stderr)
@@ -4457,21 +4672,27 @@ def main(argv: list[str] | None = None) -> int:
 
         assert secret is not None
         delivery_ok = True
-        for ev in list(pending):
-            try:
-                validate_event_payload(ev)
-            except (ValueError, TypeError) as err:
-                print(f"rex-pigeon-status: schema rejection: {err}", file=sys.stderr)
-                pending.remove(ev)
-                save_state(state_path, state)
-                continue
-            outcome = post_signed_event(str(source_url), secret, ev)
-            if outcome in ("delivered", "drop"):
-                pending.remove(ev)
-                save_state(state_path, state)
-            else:
-                delivery_ok = False
-                break
+        use_keepalive = post_signed_event is _ORIGINAL_POST_SIGNED_EVENT
+        transport_ctx = PigeonTransport(str(source_url), secret) if use_keepalive else None
+        try:
+            for ev in list(pending):
+                try:
+                    validate_event_payload(ev)
+                except (ValueError, TypeError) as err:
+                    print(f"rex-pigeon-status: schema rejection: {err}", file=sys.stderr)
+                    pending.remove(ev)
+                    save_state(state_path, state)
+                    continue
+                outcome = post_signed_event(str(source_url), secret, ev, transport=transport_ctx) if transport_ctx is not None else post_signed_event(str(source_url), secret, ev)
+                if outcome in ("delivered", "drop"):
+                    pending.remove(ev)
+                    save_state(state_path, state)
+                else:
+                    delivery_ok = False
+                    break
+        finally:
+            if transport_ctx is not None:
+                transport_ctx.close()
 
         return 0 if delivery_ok else 1
 

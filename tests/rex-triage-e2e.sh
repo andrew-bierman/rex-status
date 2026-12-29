@@ -536,6 +536,64 @@ assert(rich_dump:find("[wt]", 1, true) ~= nil, "expected [wt] worktree badge")
 assert(rich_dump:find("pid=999", 1, true) ~= nil, "expected pid in detail")
 assert(rich_dump:find("reset_at: 2026-12-29T18:00:00Z", 1, true) ~= nil, "expected reset_at in detail")
 assert(rich_dump:find("tail: Line 1 | Line 2", 1, true) ~= nil, "expected tail_preview in detail")
+
+-- Wave 13 10x UI/UX: repo group headers, compact SHORT_HARNESS, live countdown, notice TTL
+rich_inst.sort_mode = "repo"
+rich_inst.show_detail = false
+table.insert(rich_inst.snapshot.panes, {
+  session_id = "s-rich-2",
+  session_label = "rich2",
+  block_id = "b10",
+  harness = "claude-code",
+  bucket = "working",
+  state = "working",
+  reason = "working",
+  repo = "rex-status",
+  branch = "main",
+  is_worktree = false,
+  can_reply = true,
+  can_choose = true,
+})
+local repo_printed = {}
+rich_cls.draw(rich_inst, { width = 110, height = 24, print = function(_, _, _, s) repo_printed[#repo_printed + 1] = s end })
+local repo_dump = table.concat(repo_printed, "\n")
+assert(repo_dump:find("REPO: rex-status (2)", 1, true) ~= nil, "expected repo group header")
+
+local compact_printed = {}
+rich_cls.draw(rich_inst, { width = 45, height = 24, print = function(_, _, _, s) compact_printed[#compact_printed + 1] = s end })
+local compact_dump = table.concat(compact_printed, "\n")
+assert(compact_dump:find("[cc]", 1, true) ~= nil, "expected compact SHORT_HARNESS [cc]")
+assert(compact_dump:find("[cx]", 1, true) ~= nil, "expected compact SHORT_HARNESS [cx]")
+
+local cd_tick_cb = nil
+local cd_calls = 0
+local cd_cls = block_mod.register({
+  block_type = function(def) return { def = def } end,
+  call = function(method)
+    if method == "session.list" then cd_calls = cd_calls + 1; return { sessions = {} } end
+    return {}
+  end,
+}, { refresh_seconds = 3 })
+local cd_inst = {
+  redraw = function() end,
+  every = function(_, secs, cb)
+    eq("countdown every interval", secs, 1)
+    cd_tick_cb = cb
+  end,
+}
+cd_cls.create(cd_inst)
+eq("initial countdown", cd_inst.countdown, 3)
+eq("initial refresh calls", cd_calls, 1)
+cd_tick_cb()
+eq("countdown after 1s", cd_inst.countdown, 2)
+eq("no refresh yet at 2s", cd_calls, 1)
+cd_tick_cb()
+cd_tick_cb()
+eq("refresh fired at 0s", cd_calls, 2)
+eq("countdown reset after refresh", cd_inst.countdown, 3)
+local cd_printed = {}
+cd_cls.draw(cd_inst, { width = 80, height = 12, print = function(_, _, _, s) cd_printed[#cd_printed + 1] = s end })
+assert(cd_printed[1]:find("↻3s", 1, true) ~= nil, "expected live countdown in header")
 -- resolve_worktree memoizes repeated cwd lookups in cache table
 local wt_cache = {}
 local wt_cached_1 = triage.resolve_worktree("/home/user/Code/rex-status.worktrees/feat-x/lua", wt_cache)
