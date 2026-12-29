@@ -203,6 +203,33 @@ local inst = { redraw = function() end }
 blk_cls.create(inst)
 blk_cls.draw(inst, { width = 80, height = 20, print = function(_, _, _, s) printed[#printed + 1] = s end })
 assert(printed[1]:find("Rex Status", 1, true) ~= nil, "missing block header")
+
+-- classify_pane background tasks + empty session/block guards + block scrolling
+local bg_bucket, bg_reason = triage.classify_pane({ state = "working", background_tasks = { "make test" } }, 1000, 172800)
+eq("classify_pane working+bg bucket", bg_bucket, "working")
+eq("classify_pane working+bg reason", bg_reason, "background")
+eq("empty session_id reply", triage.dispatch_reply(mock_rex, { session_id = "", block_id = "b", text = "hi" }).result, "failed")
+eq("empty block_id choice", triage.dispatch_choice(mock_rex, { session_id = "s", block_id = "", choice = 1, expected_prompt = perm }).result, "failed")
+
+local scroll_inst = {
+  selected = 4,
+  snapshot = {
+    counts = { needs_you = 0, working = 4, quiet = 0 },
+    panes = {
+      { session_id = "s1", session_label = "one", harness = "codex", bucket = "working", state = "working", reason = "working" },
+      { session_id = "s2", session_label = "two", harness = "codex", bucket = "working", state = "working", reason = "working" },
+      { session_id = "s3", session_label = "three", harness = "codex", bucket = "working", state = "working", reason = "working" },
+      { session_id = "s4", session_label = "four", harness = "codex", bucket = "working", state = "working", reason = "working" },
+    },
+  },
+}
+local scroll_printed = {}
+blk_cls.draw(scroll_inst, { width = 80, height = 6, print = function(_, _, _, s) scroll_printed[#scroll_printed + 1] = s end })
+local found_four = false
+for _, line in ipairs(scroll_printed) do
+  if line:find("> [codex] four", 1, true) then found_four = true end
+end
+assert(found_four, "expected selected pane 'four' scrolled into view")
 print("PASS_LUA_UNIT")
 EOF
 

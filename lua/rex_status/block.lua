@@ -102,21 +102,33 @@ function M.register(rex_api, settings)
     end
     y = y + 1
 
+    local rows = {}
     local last_bucket = nil
     local titles = { needs_you = "NEEDS YOU", working = "WORKING", quiet = "QUIET" }
+    local selected_row = 1
     for idx, pane in ipairs(snap.panes or {}) do
-      if y >= height - 1 then break end
       if pane.bucket ~= last_bucket then
         last_bucket = pane.bucket
-        screen:print(2, y, titles[pane.bucket] or tostring(pane.bucket))
-        y = y + 1
-        if y >= height - 1 then break end
+        rows[#rows + 1] = { text = titles[pane.bucket] or tostring(pane.bucket) }
       end
       local cursor = idx == self.selected and ">" or " "
       local tag = triage.format_repo_tag(pane.repo, pane.branch)
       local detail = pane.ask or pane.reason or pane.state or ""
-      local line = string.format("%s [%s] %s (%s) %s", cursor, pane.harness, pane.session_label ~= "" and pane.session_label or pane.session_id, tag, detail)
-      screen:print(2, y, truncate(line, width - 3))
+      local label = (pane.session_label and pane.session_label ~= "") and pane.session_label or pane.session_id
+      local line = string.format("%s [%s] %s (%s) %s", cursor, pane.harness, label, tag, detail)
+      rows[#rows + 1] = { text = line, pane_idx = idx }
+      if idx == self.selected then
+        selected_row = #rows
+      end
+    end
+
+    local avail = math.max(1, height - y)
+    local start_row = 1
+    if #rows > avail and selected_row > avail then
+      start_row = selected_row - avail + 1
+    end
+    for r = start_row, math.min(#rows, start_row + avail - 1) do
+      screen:print(2, y, truncate(rows[r].text, width - 3))
       y = y + 1
     end
     screen:print(2, height, truncate("j/k move  g refresh", width - 3))
