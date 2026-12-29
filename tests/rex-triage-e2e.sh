@@ -37,6 +37,28 @@ eq("wt.is_worktree", wt.is_worktree, true)
 eq("format_repo_tag non-default", triage.format_repo_tag("rex-status", "feat-x"), "rex-status@feat-x")
 eq("format_repo_tag main", triage.format_repo_tag("rex-status", "main"), "rex-status")
 
+-- parse_iso_epoch: offsets applied, impossible dates rejected, epoch range bounded
+local iso_cases = {
+  { "2026-01-01T00:00:00Z", 1767225600 },
+  { "2026-01-01T00:00:00+05:00", 1767207600 },
+  { "2026-01-01T00:00:00-05:00", 1767243600 },
+  { "2026-01-01T00:00:00.123Z", 1767225600 },
+  { "2024-02-29T00:00:00Z", 1709164800 },
+  { "2026-02-29T00:00:00Z", nil },
+  { "2026-13-01T00:00:00Z", nil },
+  { "2026-02-30T00:00:00Z", nil },
+  { "2026-01-01T25:00:00Z", nil },
+  { "2026-01-01T00:00:60Z", nil },
+  { "2026-01-01T00:00:00+25:00", nil },
+  { "2001-01-01T00:00:00Z", 978307200 },
+  { "2100-01-01T00:00:00Z", nil },
+}
+for _, c in ipairs(iso_cases) do
+  eq("parse_iso_epoch " .. c[1], triage.parse_iso_epoch(c[1]), c[2])
+end
+eq("parse_iso_epoch numeric", triage.parse_iso_epoch(1767225600), 1767225600)
+eq("parse_iso_epoch negative", triage.parse_iso_epoch(-5), nil)
+
 -- Ask and ! command detection
 eq("asks ?", triage.asks("Shall I merge?"), true)
 eq("asks implicit", triage.asks("Tell me which colour you want."), true)
