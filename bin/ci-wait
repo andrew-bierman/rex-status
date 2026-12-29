@@ -11,8 +11,8 @@
 # exits 130 / 143.
 #
 # Right after `git push`, GitHub has not registered the new commit's run or checks yet. Without an
-# explicit target or repository, and when HEAD equals its upstream, ci-wait waits for them first
-# instead of reporting the previous commit's result.
+# explicit target or repository, and when HEAD equals its upstream on a remote, ci-wait waits for
+# them first instead of reporting the previous commit's result.
 #
 # Environment: BELLWETHER=0 silences reports (bellwether's own switch).
 #   REX_STATUS_CI_WAIT_GRACE=SECONDS  longest wait for the pushed commit's CI (default 30, 0 disables)
@@ -154,6 +154,11 @@ pushed_head() {
   [ "$grace" -gt 0 ] && [ "$target_set" = 0 ] && [ -z "${repo[1]:-}" ] && [ -z "${GH_REPO:-}" ] || return 1
   local head upstream
   head=$(git rev-parse -q --verify HEAD 2>/dev/null) || return 1
+  # An upstream that is a local branch (git checkout --track) says nothing about a push.
+  case $(git rev-parse --symbolic-full-name '@{upstream}' 2>/dev/null) in
+    refs/remotes/*) ;;
+    *) return 1 ;;
+  esac
   upstream=$(git rev-parse -q --verify '@{upstream}' 2>/dev/null) || return 1
   [ "$head" = "$upstream" ] && printf '%s' "$head"
 }
@@ -190,11 +195,16 @@ await_ci() {
 }
 
 # A failing probe (old gh, auth, network) stays silent: the lookup or watch that follows reports it.
-probe_run() { # SHA: sets target to its newest run
+#
+# probe_run deliberately does not use the id it finds. HEAD equal to its upstream does not prove that
+# the remote branch has not moved on (a checkout that has not fetched a merge), and then that id
+# would be an old, finished run. The lookup that follows still picks the branch's newest run; the
+# probe only decides whether it has to wait first.
+probe_run() { # SHA: does it have a run yet?
   local id
   id=$(gh run list ${branch:+--branch "$branch"} --commit "$1" --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null) || return 2
   case $id in '' | *[!0-9]*) return 1 ;; esac
-  target=$id
+  return 0
 }
 
 probe_pr_checks() { # SHA: is it the PR's head, with at least one check registered?
@@ -219,8 +229,6 @@ if [ "$mode" = run ]; then
       # Nothing has been reported yet, so there is no record to set idle.
       [ -z "$cancelled" ] || exit "$cancelled"
     fi
-  fi
-  if [ -z "$target" ]; then
     gh_err=$(mktemp) || exit 1
     target=$(gh run list ${repo[@]+"${repo[@]}"} ${branch:+--branch "$branch"} --limit 1 --json databaseId --jq '.[0].databaseId' 2>"$gh_err")
     list_rc=$?
