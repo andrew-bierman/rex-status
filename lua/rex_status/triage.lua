@@ -61,9 +61,22 @@ local function now_epoch(rex_api)
 end
 M.now_epoch = now_epoch
 
---- Parse an RFC3339/ISO-8601 UTC timestamp into epoch seconds, or return nil.
+--- Parse an RFC3339/ISO-8601 timestamp into epoch seconds, or return nil.
+--- Mirrors bin/rex-pigeon-status: offsets are applied (not ignored), impossible
+--- dates/times are rejected, and the result must fall in the accepted epoch range.
+local MIN_EPOCH_S, MAX_EPOCH_S = 978307200, 4102444800 -- 2001-01-01 .. 2100-01-01
+
+local function days_in_month(y, mo)
+  if mo == 2 then
+    local leap = (y % 4 == 0 and y % 100 ~= 0) or y % 400 == 0
+    return leap and 29 or 28
+  end
+  return ({ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 })[mo]
+end
+
 function M.parse_iso_epoch(raw, rex_api)
   if type(raw) == "number" then
+    if raw ~= raw or raw < MIN_EPOCH_S or raw >= MAX_EPOCH_S then return nil end
     return math.floor(raw)
   end
   if type(raw) ~= "string" or raw == "" then
@@ -71,23 +84,44 @@ function M.parse_iso_epoch(raw, rex_api)
   end
   if type(rex_api) == "table" and type(rex_api.time) == "table" and type(rex_api.time.parse) == "function" then
     local ok, parsed = pcall(rex_api.time.parse, raw)
-    if ok and type(parsed) == "number" then
+    if ok and type(parsed) == "number" and parsed == parsed
+      and parsed >= MIN_EPOCH_S and parsed < MAX_EPOCH_S then
       return math.floor(parsed)
     end
   end
-  local y, mo, d, h, mi, s = raw:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)")
+  local y, mo, d, h, mi, s, rest = raw:match(
+    "^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
   if not y then
     return nil
   end
+  -- Lua patterns have no optional groups, so strip a fractional part first.
+  if rest:sub(1, 1) == "." then
+    local frac_rest = rest:match("^%.%d+(.*)$")
+    if not frac_rest then return nil end
+    rest = frac_rest
+  end
   y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
   h, mi, s = tonumber(h), tonumber(mi), tonumber(s)
+  if mo < 1 or mo > 12 or d < 1 or d > days_in_month(y, mo)
+    or h > 23 or mi > 59 or s > 59 then
+    return nil
+  end
+  local offset = 0
+  if rest ~= "" and rest ~= "Z" then
+    local sign, oh, om = rest:match("^([+-])(%d%d):(%d%d)$")
+    oh, om = tonumber(oh), tonumber(om)
+    if not oh or oh > 23 or om > 59 then return nil end
+    offset = (oh * 3600 + om * 60) * (sign == "-" and -1 or 1)
+  end
   if mo < 3 then
     y = y - 1
     mo = mo + 12
   end
   local days = 365 * y + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400)
     + math.floor((153 * mo - 457) / 5) + d - 719469
-  return days * 86400 + h * 3600 + mi * 60 + s
+  local epoch = days * 86400 + h * 3600 + mi * 60 + s - offset
+  if epoch < MIN_EPOCH_S or epoch >= MAX_EPOCH_S then return nil end
+  return epoch
 end
 
 function M.format_age(seconds)
