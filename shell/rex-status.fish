@@ -129,7 +129,7 @@ function _rex_status_run
             return $status
         end
     end
-    if test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
+    if test "$cmd" = bellwether; or test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
         or not isatty stdin; or not isatty stdout; or not isatty stderr
         or not _rex_status_wants $cmd $argv
         or not command bellwether --version >/dev/null 2>&1

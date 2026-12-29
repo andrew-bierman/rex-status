@@ -93,7 +93,7 @@ _rex_status_run() {
     _REX_STATUS_SHIM_POLICY=$policy command "$target" "$@"
     return
   fi
-  if [[ ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 0 || ! -t 1 || ! -t 2 ]] ||
+  if [[ $cmd == bellwether || ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 0 || ! -t 1 || ! -t 2 ]] ||
     ! _rex_status_wants "$cmd" "$@" || ! command bellwether --version >/dev/null 2>&1; then
     command "$cmd" "$@"
     return
