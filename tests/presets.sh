@@ -33,6 +33,7 @@ printf '%s\r\n' '#4 [linux/arm64  1/11] COPY f /f1' '#5 [linux/arm/v7 builder  2
   '#14 [linux/arm/v7 builder 11/11] COPY f /f11' >"$RUN/fixtures/docker-platform.raw"
 printf '\033[?25l\033[36m?\033[39m \033[1mThe modules directories will be removed and reinstalled from scratch. Proceed?\033[22m \033[2m(Y/n)\033[22m \033[2m\342\200\243\033[22m \033[36mtrue\033[39m\033[4D\007\033[?25h' \
   >"$RUN/fixtures/pnpm-modules-prompt.raw"
+printf 'Password: ' >"$RUN/fixtures/docker-login-password.raw"
 
 fmt() { python3 -I -c '
 import json, sys
