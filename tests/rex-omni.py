@@ -128,12 +128,23 @@ class StatusTests(unittest.TestCase):
     def test_malformed(self):
         for body in (b'{"private-fixture-value"', [], {"id": ID, "status": PRIVATE},
                      dict(self.snapshot, harness={"secret": PRIVATE}),
+                     dict(self.snapshot, harness=""),
+                     dict(self.snapshot, harness="../bad"),
+                     dict(self.snapshot, harness="a" * 65),
                      dict(self.snapshot, runner_online=1),
                      dict(self.snapshot, updated_at=PRIVATE),
                      b"x" * (8 * 1024 * 1024 + 1)):
             with self.subTest(body_type=type(body)):
                 self.server.replies[SNAPSHOT] = (200, body, {})
                 self.assert_error(self.call(), 3)
+
+    def test_content_type_charset(self):
+        self.server.replies[SNAPSHOT] = (
+            200, self.snapshot, {"Content-Type": "application/json; charset=utf-8"},
+        )
+        result = self.call()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["id"], ID)
 
     def test_openapi_gate(self):
         self.parameters[-1]["in"] = "header"

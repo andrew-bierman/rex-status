@@ -840,7 +840,8 @@ function M.gather_triage(rex_api, opts, state)
           local status = terminal_call(rex_api, sid, bid, "program_status", {})
           local proc = terminal_call(rex_api, sid, bid, "process", {})
           local root, bg = extract_root_and_bg(type(status) == "table" and status.records or {})
-          local root_pid = root and type(root.owner) == "table" and root.owner.pid or nil
+          local root_pid = (root and type(root.owner) == "table" and type(root.owner.pid) == "number")
+            and root.owner.pid or nil
           local proc_harness, cwd, pid, is_bare_shell = extract_process_info(proc, root_pid)
           local ps_harness = root and (M.normalize_harness(root.effective_app) or M.normalize_harness(root.app)) or nil
           local harness = ps_harness or proc_harness
@@ -949,7 +950,8 @@ function M.dispatch_reply(rex_api, data)
   local root = extract_root_and_bg(type(status) == "table" and status.records or {})
 
   if root then
-    local live_pid = type(root.owner) == "table" and root.owner.pid or nil
+    local live_pid = (type(root.owner) == "table" and type(root.owner.pid) == "number")
+      and root.owner.pid or nil
     if data.expected_pid ~= nil and live_pid ~= data.expected_pid then
       return { ok = false, result = "gone", reason = "owner pid changed" }
     end
@@ -1016,7 +1018,7 @@ function M.dispatch_choice(rex_api, data)
     return { ok = false, result = "failed", reason = "missing session_id, block_id, choice, or expected_prompt" }
   end
   local n = math.floor(data.choice)
-  if n < 1 or n > 9 then
+  if n ~= data.choice or not (n >= 1 and n <= 9) then
     return { ok = false, result = "changed", reason = "choice out of range 1..9" }
   end
 

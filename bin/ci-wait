@@ -39,7 +39,8 @@ ID=ci
 # emit STATE MSG [bellwether emit flags...]. Reporting must never change the exit status.
 emit() {
   [ -n "$BW" ] || return 0
-  local state=$1 msg=$2
+  local state=$1 msg
+  msg=$(printf '%s' "$2" | tr '\000-\037\177' ' ')
   shift 2
   # shellcheck disable=SC2086
   "$BW" emit "$state" --app ci --id "$ID" --msg="$msg" "$@" ${REX_STATUS_EMIT_ARGS:-} 2>/dev/null || true
@@ -48,7 +49,7 @@ emit() {
 # A record id segment is [A-Za-z0-9_.+-]{1,32}.
 slug() {
   local s
-  s=$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.+\n-' '-' | sed 's/--*/-/g;s/^-//;s/-$//' | cut -c1-32)
+  s=$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.+-' '-' | sed 's/--*/-/g;s/^-//;s/-$//' | cut -c1-32)
   printf '%s' "${s:-run}"
 }
 
@@ -136,6 +137,7 @@ if [ "$mode" = run ]; then
     [ -n "$target" ] && [ "$target" != null ] || { echo "ci-wait: no workflow run found${branch:+ for branch $branch}" >&2; exit 1; }
   fi
   info=$(gh run view "$target" ${repo[@]+"${repo[@]}"} --json workflowName,displayTitle --jq '.workflowName + "\t" + .displayTitle' 2>/dev/null)
+  [ -z "$cancelled" ] || exit "$cancelled"
   wf= title=
   if [[ $info = *$'\t'* ]]; then
     wf=${info%%$'\t'*} title=${info#*$'\t'}
@@ -160,6 +162,7 @@ fi
 
 # pr mode
 num=$(gh pr view ${target:+"$target"} ${repo[@]+"${repo[@]}"} --json number --jq .number 2>/dev/null)
+[ -z "$cancelled" ] || exit "$cancelled"
 ID=ci/pr-${num:-checks}
 emit working "Waiting for checks on PR ${num:-?}"
 watch gh pr checks ${target:+"$target"} ${repo[@]+"${repo[@]}"} --watch
