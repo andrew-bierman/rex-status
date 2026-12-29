@@ -8,6 +8,7 @@ local POINTER = "❯"
 
 M.DEFAULT_STALE_DAYS = 2
 M.DEFAULT_AWAY_MIN_SECONDS = 300
+M.MAX_RESET_IN_SECONDS = 365 * 86400
 
 local BUCKET_ORDER = { needs_you = 1, working = 2, quiet = 3 }
 local DEFAULT_BRANCHES = { main = true, master = true, develop = true }
@@ -147,6 +148,158 @@ function M.format_age(seconds)
   return math.floor(seconds / 86400) .. "d"
 end
 
+function M.format_countdown(seconds)
+  local s = math.floor(tonumber(seconds) or 0)
+  if s <= 0 then return "" end
+  if s < 60 then return string.format("%ds", s) end
+  if s < 3600 then return string.format("%dm", math.floor(s / 60)) end
+  if s < 86400 then
+    local h = math.floor(s / 3600)
+    local m = math.floor((s % 3600) / 60)
+    return m > 0 and string.format("%dh%dm", h, m) or string.format("%dh", h)
+  end
+  local d = math.floor(s / 86400)
+  local h = math.floor((s % 86400) / 3600)
+  return h > 0 and string.format("%dd%dh", d, h) or string.format("%dd", d)
+end
+
+local function format_utc_iso(epoch)
+  local ts = math.floor(tonumber(epoch) or 0)
+  if ts < MIN_EPOCH_S or ts >= MAX_EPOCH_S then return nil end
+  return os.date("!%Y-%m-%dT%H:%M:%SZ", ts)
+end
+
+--- Parse relative 'Resets in Xd Yh Zm Ws' banner text into bounded positive seconds.
+function M.parse_reset_in_seconds(text)
+  if type(text) ~= "string" or text == "" then return nil end
+  local low = text:lower():gsub("%s+", " ")
+  local _, start_after = low:find("%f[%a]resets in ")
+  if not start_after then return nil end
+  -- Walk ordered duration units (d, h, m, s) directly on `low` so letter suffixes like "hours" are rejected.
+  local total = 0
+  local matched = false
+  local pos = start_after + 1
+  local unit_secs = { d = 86400, h = 3600, m = 60, s = 1 }
+  local unit_order = { d = 1, h = 2, m = 3, s = 4 }
+  local last_order = 0
+  while pos <= #low do
+    local s_i, e_i, digits, unit = low:find("^%s*(%d+)%s*([dhms])", pos)
+    if not s_i then break end
+    local next_ch = low:sub(e_i + 1, e_i + 1)
+    if next_ch:match("%a") then break end
+    local order = unit_order[unit]
+    if order <= last_order then break end
+    if #digits > 7 then return nil end
+    local val = tonumber(digits)
+    if not val then return nil end
+    total = total + val * unit_secs[unit]
+    if total > M.MAX_RESET_IN_SECONDS then return nil end
+    last_order = order
+    matched = true
+    pos = e_i + 1
+  end
+  if not matched or total <= 0 or total > M.MAX_RESET_IN_SECONDS then
+    return nil
+  end
+  return total
+end
+
+--- Extract owner/repo slug from a GitHub remote URL or plain slug.
+function M.parse_github_repo_slug(raw)
+  if type(raw) ~= "string" then return nil end
+  local text = raw:gsub("^%s+", ""):gsub("%s+$", "")
+  if text == "" then return nil end
+  local slug = text:match("github%.com[:/]([A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+)/?$")
+  if slug then
+    slug = slug:gsub("/+$", ""):gsub("%.git$", "")
+  else
+    slug = text:match("^([A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+)$")
+  end
+  if not slug or slug:find("..", 1, true) then return nil end
+  local owner, repo = slug:match("^([^/]+)/([^/]+)$")
+  if not owner or not repo or #owner > 100 or #repo > 100 then return nil end
+  if owner == "." or repo == "." then return nil end
+  return owner .. "/" .. repo
+end
+
+local function is_safe_https_url(url)
+  if type(url) ~= "string" or #url < 12 or #url > 512 then return false end
+  if url:sub(1, 8) ~= "https://" then return false end
+  if url:find("[%c%s\"'`<>\\]") then return false end
+  local host = url:match("^https://([A-Za-z0-9%.%-]+)")
+  if not host or not host:find(".", 1, true) then return false end
+  return url:match("^https://[A-Za-z0-9%-._~:/?#%[%]@!$&()*+,;=%%]+$") ~= nil
+end
+M.is_safe_https_url = is_safe_https_url
+
+local function read_origin_slug_from_git_config(config_path)
+  local fh = io.open(config_path, "r")
+  if not fh then return nil end
+  local in_origin = false
+  local slug = nil
+  local n = 0
+  for raw in fh:lines() do
+    n = n + 1
+    if n > 512 then break end
+    local line = raw:gsub("^%s+", ""):gsub("%s+$", "")
+    if line ~= "" and line:sub(1, 1) ~= "#" and line:sub(1, 1) ~= ";" then
+      if line:sub(1, 1) == "[" then
+        in_origin = (line:lower() == '[remote "origin"]')
+      elseif in_origin then
+        local key, val = line:match("^([^=]+)=(.*)$")
+        if key and key:gsub("%s+$", ""):lower() == "url" then
+          slug = M.parse_github_repo_slug(val)
+          break
+        end
+      end
+    end
+  end
+  fh:close()
+  return slug
+end
+
+--- Extract an explicit GitHub PR, CI run, or issue URL from text (or PR #N when repo_slug is known).
+--- Returns (url, kind, pr_number) or nil.
+function M.extract_pr_ci_url(text, repo_slug)
+  if type(text) ~= "string" or text == "" then return nil end
+  local pr_url, pr_num = text:match("(https://github%.com/[A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+/pull/(%d+))")
+  if pr_url and is_safe_https_url(pr_url) then
+    return pr_url, "pr", tonumber(pr_num)
+  end
+  local ci_url = text:match("(https://github%.com/[A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+/actions/runs/%d+)")
+  if ci_url and is_safe_https_url(ci_url) then
+    return ci_url, "ci", nil
+  end
+  local issue_url = text:match("(https://github%.com/[A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+/issues/%d+)")
+  if issue_url and is_safe_https_url(issue_url) then
+    return issue_url, "issue", nil
+  end
+  if type(repo_slug) == "string" and repo_slug ~= "" then
+    local num = text:match("[Pp][Rr]%s*#(%d+)") or text:match("pull/(%d+)")
+    if num and #num <= 7 then
+      local constructed = "https://github.com/" .. repo_slug .. "/pull/" .. num
+      if is_safe_https_url(constructed) then
+        return constructed, "pr", tonumber(num)
+      end
+    end
+  end
+  return nil
+end
+
+local function build_repo_url(repo_slug, branch)
+  if type(repo_slug) ~= "string" or repo_slug == "" then return nil end
+  if type(branch) == "string" and branch ~= ""
+    and not DEFAULT_BRANCHES[branch]
+    and branch:match("^[A-Za-z0-9._/+%-]+$")
+    and not branch:find("..", 1, true)
+  then
+    local url = "https://github.com/" .. repo_slug .. "/tree/" .. branch
+    if is_safe_https_url(url) then return url end
+  end
+  local base = "https://github.com/" .. repo_slug
+  return is_safe_https_url(base) and base or nil
+end
+
 function M.normalize_harness(raw)
   if type(raw) ~= "string" then return nil end
   local trimmed = clean(raw)
@@ -216,7 +369,7 @@ function M.resolve_worktree(cwd, cache)
 
   local path_repo, path_branch = trimmed:match("([^/]+)%.worktrees/([^/]+)")
   local is_worktree = path_repo ~= nil
-  local git_repo, git_branch, head_known = nil, nil, false
+  local git_repo, git_branch, head_known, origin_slug = nil, nil, false, nil
 
   -- Walk upward looking for a readable .git file (worktree) or .git/HEAD (repo).
   local cur = trimmed
@@ -246,11 +399,11 @@ function M.resolve_worktree(cwd, cache)
           git_branch = ref:gsub("%s+$", "")
         end
       end
+      local common_dir = nil
       local common_raw = read_first_line(git_dir .. "/commondir")
       if common_raw ~= nil then
         is_worktree = true
         common_raw = common_raw:gsub("%s+$", "")
-        local common_dir = nil
         if common_raw ~= "" then
           if common_raw:sub(1, 1) == "/" then
             common_dir = normalize_path(common_raw)
@@ -274,6 +427,7 @@ function M.resolve_worktree(cwd, cache)
       elseif head_known then
         git_repo = basename(cur)
       end
+      origin_slug = read_origin_slug_from_git_config((common_dir or git_dir) .. "/config")
       break
     end
 
@@ -286,11 +440,19 @@ function M.resolve_worktree(cwd, cache)
 
   local repo = (git_repo and git_repo ~= "" and git_repo)
     or (path_repo and path_repo ~= "" and path_repo)
+    or (origin_slug and origin_slug:match("/([^/]+)$"))
     or basename(trimmed)
   if repo == "" then repo = nil end
   local branch = head_known and git_branch or path_branch
   if branch == "" then branch = nil end
-  local result = { repo = repo, branch = branch, is_worktree = is_worktree }
+  local repo_url = build_repo_url(origin_slug, branch)
+  local result = {
+    repo = repo,
+    repo_slug = origin_slug,
+    repo_url = repo_url,
+    branch = branch,
+    is_worktree = is_worktree,
+  }
   if type(cache) == "table" then
     cache[cwd] = result
     cache[trimmed] = result
@@ -931,7 +1093,14 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
   local pane_state = osc_state or (proc_harness and "working" or "idle")
   local cache_key = tostring(sid) .. "|" .. tostring(bid)
 
+  local wt = M.resolve_worktree(cwd or "", wt_cache)
   local choice, ask_reason, ask_text = nil, nil, nil
+  local reset_epoch, reset_at = nil, nil
+  local pane_url, url_kind, pr_number = M.extract_pr_ci_url(osc_msg, wt.repo_slug)
+  if not pane_url and #bg > 0 then
+    pane_url, url_kind, pr_number = M.extract_pr_ci_url(table.concat(bg, " "), wt.repo_slug)
+  end
+
   if pane_state ~= "working" and not other then
     local cached = type(tail_cache) == "table" and tail_cache[cache_key] or nil
     if cached
@@ -945,11 +1114,21 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
     then
       if cached.limit_hit then
         pane_state = "limit_hit"
+        reset_epoch = cached.reset_epoch
+        reset_at = cached.reset_at
       end
       ask_reason = cached.ask_reason
       ask_text = cached.ask_text
+      if not pane_url and cached.url then
+        pane_url, url_kind, pr_number = cached.url, cached.url_kind, cached.pr_number
+      end
     elseif osc_msg ~= "" and M.is_limit_text(osc_msg) then
       pane_state = "limit_hit"
+      local rs = M.parse_reset_in_seconds(osc_msg)
+      if rs then
+        reset_epoch = math.floor(now + rs)
+        reset_at = format_utc_iso(reset_epoch)
+      end
     else
       local trim_content = nil
       if osc_state == "blocked" and harness == "claude-code" and (osc_kind == "permission" or osc_kind == "question") then
@@ -958,6 +1137,9 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
           trim_content = fmt.content
           choice = M.read_choice_prompt(trim_content, osc_kind)
           if choice then choice.at = updated_at end
+          if not pane_url then
+            pane_url, url_kind, pr_number = M.extract_pr_ci_url(tail_utf8_slice(trim_content, 4096), wt.repo_slug)
+          end
         end
       end
       if not choice then
@@ -975,8 +1157,16 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
           end
           if raw_content ~= nil then
             local tail = tail_utf8_slice(raw_content, 4096)
+            if not pane_url then
+              pane_url, url_kind, pr_number = M.extract_pr_ci_url(tail, wt.repo_slug)
+            end
             if (osc_state ~= nil or proc_harness ~= nil) and M.is_limit_text(tail) then
               pane_state = "limit_hit"
+              local rs = M.parse_reset_in_seconds(tail)
+              if rs then
+                reset_epoch = math.floor(now + rs)
+                reset_at = format_utc_iso(reset_epoch)
+              end
             elseif check_ask then
               ask_reason, ask_text = M.detect_ask(tail)
             end
@@ -990,8 +1180,13 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
             updated_at = updated_at,
             pid = pid,
             limit_hit = (pane_state == "limit_hit"),
+            reset_epoch = reset_epoch,
+            reset_at = reset_at,
             ask_reason = ask_reason,
             ask_text = ask_text,
+            url = pane_url,
+            url_kind = url_kind,
+            pr_number = pr_number,
             checked_at = now,
           }
         end
@@ -999,7 +1194,10 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
     end
   end
 
-  local wt = M.resolve_worktree(cwd or "", wt_cache)
+  if not pane_url and wt.repo_url then
+    pane_url, url_kind = wt.repo_url, "repo"
+  end
+
   local pane = {
     session_id = sid,
     session_label = clean(sess.label),
@@ -1015,8 +1213,14 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
     choice = choice,
     background_tasks = bg,
     repo = wt.repo,
+    repo_slug = wt.repo_slug,
     branch = wt.branch,
     is_worktree = wt.is_worktree,
+    url = pane_url,
+    url_kind = url_kind,
+    pr_number = pr_number,
+    reset_epoch = reset_epoch,
+    reset_at = reset_at,
     updated_at = updated_at,
     updated_epoch = updated_epoch,
   }
@@ -1091,9 +1295,30 @@ function M.gather_triage(rex_api, opts, state)
   end
 
   M.sort_panes(panes)
-  local counts = { needs_you = 0, working = 0, quiet = 0, total = #panes }
+  local counts = {
+    needs_you = 0,
+    working = 0,
+    quiet = 0,
+    total = #panes,
+    limit_hit = 0,
+    blocked = 0,
+    error = 0,
+    soonest_reset_epoch = nil,
+  }
   for _, p in ipairs(panes) do
     counts[p.bucket] = (counts[p.bucket] or 0) + 1
+    if p.state == "limit_hit" then
+      counts.limit_hit = counts.limit_hit + 1
+      if type(p.reset_epoch) == "number" and p.reset_epoch > now then
+        if not counts.soonest_reset_epoch or p.reset_epoch < counts.soonest_reset_epoch then
+          counts.soonest_reset_epoch = p.reset_epoch
+        end
+      end
+    elseif p.state == "blocked" then
+      counts.blocked = counts.blocked + 1
+    elseif p.state == "error" then
+      counts.error = counts.error + 1
+    end
   end
 
   local delta, away_note = M.compute_away_delta(state.panes, panes, state.last_viewed_at, now, away_min_seconds)
@@ -1334,6 +1559,36 @@ function M.fetch_pane_tail(rex_api, session_id, block_id, max_lines, attached_se
     out[#out + 1] = all_lines[i]
   end
   return out
+end
+
+--- Safely open a validated https:// PR, CI, issue, or repository URL via Rex runtime RPCs.
+function M.open_url(rex_api, data)
+  local url = type(data) == "table" and data.url or (type(data) == "string" and data or nil)
+  if not is_safe_https_url(url) then
+    return { ok = false, result = "invalid", reason = "URL must be a safe https:// link" }
+  end
+  if type(rex_api) ~= "table" then
+    return { ok = false, result = "unsupported", reason = "rex API unavailable", url = url }
+  end
+  if type(rex_api.open_url) == "function" then
+    local ok, res, err = pcall(rex_api.open_url, url)
+    if ok and res ~= false then
+      return { ok = true, result = "opened", url = url }
+    end
+    return { ok = false, result = "failed", reason = clean(err or res or "open_url failed"), url = url }
+  end
+  if type(rex_api.call) == "function" then
+    for _, method in ipairs({ "ui.open_url", "system.open_url" }) do
+      local ok_r, err_r = rex_api.call(method, { url = url })
+      if ok_r then
+        return { ok = true, result = "opened", url = url }
+      end
+      if not is_method_not_found(err_r) then
+        return { ok = false, result = "failed", reason = clean(err_r or "open_url failed"), url = url }
+      end
+    end
+  end
+  return { ok = false, result = "unsupported", reason = "open_url unavailable", url = url }
 end
 
 return M
