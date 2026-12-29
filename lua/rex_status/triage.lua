@@ -345,12 +345,19 @@ function M.is_limit_text(text)
   if type(text) ~= "string" or text == "" then return false end
   local s = text:lower():gsub("’", "'"):gsub("%s+", " ")
   if s:find("disk quota", 1, true) then return false end
+  local you_hit_or_reached = (s:find("%f[%a]you've hit your ") or s:find("%f[%a]you have hit your ")
+    or s:find("%f[%a]you've reached your ") or s:find("%f[%a]you have reached your ")) ~= nil
+  local you_exhausted = (s:find("%f[%a]you've exhausted your ") or s:find("%f[%a]you have exhausted your ")) ~= nil
   return s:find("hit your usage limit", 1, true) ~= nil
     or s:find("hit your limit", 1, true) ~= nil
     or s:find("usage limit reached", 1, true) ~= nil
     or s:find("usage limit exceeded", 1, true) ~= nil
+    or s:find("claude usage limit", 1, true) ~= nil
+    or s:find("claude ai usage limit", 1, true) ~= nil
     or s:find("rate limit reached", 1, true) ~= nil
     or s:find("rate limit exceeded", 1, true) ~= nil
+    or s:find("exceeded your quota", 1, true) ~= nil
+    or s:find("exceeded your current quota", 1, true) ~= nil
     or s:find("quota reached", 1, true) ~= nil
     or s:find("quota exhausted", 1, true) ~= nil
     or s:find("quota exceeded", 1, true) ~= nil
@@ -358,6 +365,8 @@ function M.is_limit_text(text)
     or s:find("resource_exhausted", 1, true) ~= nil
     or s:find("out of credits", 1, true) ~= nil
     or s:find("out of extra usage", 1, true) ~= nil
+    or (you_hit_or_reached and (s:find("%f[%a]limit%f[%A]") ~= nil or s:find("%f[%a]quota%f[%A]") ~= nil))
+    or (you_exhausted and (s:find("%f[%a]quota%f[%A]") ~= nil or s:find("%f[%a]capacity%f[%A]") ~= nil))
     or s:match("you'?ve? %a+ your [%w%-]+ limit") ~= nil
 end
 
