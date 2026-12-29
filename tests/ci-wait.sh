@@ -26,7 +26,12 @@ export PATH="$ROOT/tests/fake-bin:$PATH" REX_STATUS_EMIT_ARGS=--stdout FAKE_GH_L
 unset BELLWETHER REX_STATUS_BELLWETHER FAKE_GH_CONCLUSION FAKE_GH_CONCLUSION_EXIT \
   FAKE_GH_WATCH_EXIT FAKE_GH_WATCH_GATE FAKE_GH_WATCH_SLEEP FAKE_GH_WATCH_TIMEOUT \
   FAKE_GH_JOBS_DIR FAKE_GH_TITLE FAKE_GH_WATCH_STDERR FAKE_GH_LIST_EXIT FAKE_GH_LIST_EMPTY \
-  FAKE_GH_LIST_GATE FAKE_GH_SUMMARY_GATE FAKE_GH_WORKFLOW FAKE_GH_HOLD FAKE_GH_HOLD_READY
+  FAKE_GH_LIST_GATE FAKE_GH_SUMMARY_GATE FAKE_GH_WORKFLOW FAKE_GH_HOLD FAKE_GH_HOLD_READY \
+  FAKE_GH_COMMIT_RUN FAKE_GH_COMMIT_MISSES FAKE_GH_COMMIT_COUNT FAKE_GH_COMMIT_EXIT \
+  FAKE_GH_PR_HEADS FAKE_GH_PR_HEADS_EXIT GH_REPO
+# Whether the developer's checkout is pushed must not change which gh calls the cases below see.
+# The cases for the wait after a push turn it back on in a repository of their own.
+export REX_STATUS_CI_WAIT_GRACE=0
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }
@@ -639,6 +644,135 @@ lookup_signal "SIGTERM during gh pr view: exit 143, no working report" pr "pr vi
 lookup_signal "SIGINT during the PR summary: idle, exit 130" pr "pr checks --json" SIGINT 130 \
 "working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17
 idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI"
+
+# Right after `git push`, GitHub still lists the previous commit's run and checks. This repository
+# has a pushed HEAD. Run 777 belongs to that commit; 4242 is the branch's newest run.
+pushed=$RUN/pushed
+pushed_git() {
+  git -C "$pushed" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+    -c core.hooksPath=/dev/null "$@"
+}
+git init -q --bare "$pushed.git" && git init -q "$pushed" && pushed_git checkout -q -b topic &&
+  pushed_git commit -q --allow-empty -m x && pushed_git remote add origin "$pushed.git" &&
+  pushed_git push -q -u origin HEAD || exit 2
+head=$(pushed_git rev-parse HEAD) || exit 2
+sha7=${head:0:7}
+old_head=$(printf '%040d' 0)
+waiting_run="ci-wait: waiting up to 30s for a run of $sha7"
+waiting_checks="ci-wait: waiting up to 30s for checks on $sha7"
+list_commit="gh run list --branch topic --commit $head --limit 1"
+list_branch='gh run list --branch topic --limit 1'
+pr_working='working id=ci/pr-17 app=ci msg=Waiting for checks on PR 17'
+pr_done='done id=ci/pr-17 app=ci msg=PR 17: 3 pass'
+
+# after_push NAME WANT_REPORTS WANT_STDERR WANT_CALLS env... command...: runs in $pushed with the
+# default grace and expects exit 0. WANT_CALLS are the lookups and the watch, without their --json
+# part and with repeated polls collapsed: how many fit in the grace depends on the machine.
+after_push() {
+  local name=$1 want=$2 want_err=$3 want_calls=$4 dir rc err calls
+  shift 4
+  dir=$(mktemp -d "$RUN/after-push.XXXXXX") || exit 2
+  (cd "$pushed" && exec env REX_STATUS_CI_WAIT_GRACE= FAKE_GH_LOG="$dir/gh.log" \
+    FAKE_GH_COMMIT_COUNT="$dir/count" FAKE_GH_COMMIT_RUN=777 "$@") >"$dir/out" 2>"$dir/err"; rc=$?
+  err=$(cat "$dir/err")
+  calls=$(grep -E '^gh (run (list|watch)|pr view .*headRefOid|pr checks .*--watch)' "$dir/gh.log" |
+    sed 's/ --json .*//' | uniq)
+  if [ "$err" != "$want_err" ] || [ "$calls" != "$want_calls" ]; then
+    bad "$name" "rc=$rc" "stderr:" "$err" "want:" "$want_err" "gh calls:" "$calls" "want:" "$want_calls"
+    return
+  fi
+  check_result "$name" 0 "$want" "$rc" <"$dir/out"
+}
+
+after_push "after a push: waits until the commit's run appears, then watches that run" "$working
+$done_report" "$waiting_run" "$list_commit
+gh run watch 777 --exit-status" FAKE_GH_COMMIT_MISSES=1 "$CW"
+after_push "after a push: a run that is already there is watched at once" "$working
+$done_report" "" "$list_commit
+gh run watch 777 --exit-status" "$CW" run
+after_push "grace expiry: says so and watches the branch's newest run" "$working
+$done_report" "ci-wait: waiting up to 3s for a run of $sha7
+ci-wait: no run for $sha7 after 3s; watching the newest run of topic" "$list_commit
+$list_branch
+gh run watch 4242 --exit-status" REX_STATUS_CI_WAIT_GRACE=3 FAKE_GH_COMMIT_MISSES=99 "$CW" run
+after_push "a grace that is not a number falls back to 30 seconds" "$working
+$done_report" "$waiting_run" "$list_commit
+gh run watch 777 --exit-status" REX_STATUS_CI_WAIT_GRACE=soon FAKE_GH_COMMIT_MISSES=1 "$CW" run
+after_push "grace 0: the branch's newest run, no lookup by commit" "$working
+$done_report" "" "$list_branch
+gh run watch 4242 --exit-status" REX_STATUS_CI_WAIT_GRACE=0 "$CW" run
+after_push "failing lookup by commit: silent fallback to the branch's newest run" "$working
+$done_report" "" "$list_commit
+$list_branch
+gh run watch 4242 --exit-status" FAKE_GH_COMMIT_EXIT=1 "$CW" run
+after_push "-R: no lookup by this checkout's commit" "$working
+$done_report" "" "gh run list -R other/repo --branch topic --limit 1
+gh run watch 4242 -R other/repo --exit-status" "$CW" run -R other/repo
+after_push "GH_REPO: no lookup by this checkout's commit" "$working
+$done_report" "" "$list_branch
+gh run watch 4242 --exit-status" GH_REPO=other/repo "$CW" run
+after_push "explicit run: no lookup at all" "$working
+$done_report" "" "gh run watch 4242 --exit-status" "$CW" run 4242
+
+heads=$RUN/pr-heads
+printf '%s\t%s\n' "$old_head" 3 "$head" 0 "$head" 2 >"$heads"
+after_push "pr after a push: watches once the PR has the new head and a check" "$pr_working
+$pr_done" "$waiting_checks" "gh pr view
+gh pr checks --watch" FAKE_GH_PR_HEADS="$heads" "$CW" pr
+polls=$(cat "$heads.count" 2>/dev/null)
+if [ "$polls" = 3 ]; then ok "pr after a push: an old head and a head without checks are not enough"
+else bad "pr after a push: polls before the watch" "got ${polls:-none}, want 3"; fi
+after_push "pr after a push: checks that are already there are watched at once" "$pr_working
+$pr_done" "" "gh pr view
+gh pr checks --watch" "$CW" pr
+printf '%s\t3\n' "$old_head" >"$RUN/pr-stale"
+after_push "pr grace expiry: says so and watches the PR as it is" "$pr_working
+$pr_done" "ci-wait: waiting up to 3s for checks on $sha7
+ci-wait: no checks on $sha7 after 3s; watching the pull request as it is" "gh pr view
+gh pr checks --watch" REX_STATUS_CI_WAIT_GRACE=3 FAKE_GH_PR_HEADS="$RUN/pr-stale" "$CW" pr
+after_push "pr with a failing head lookup: silent, straight to the watch" "$pr_working
+$pr_done" "" "gh pr view
+gh pr checks --watch" FAKE_GH_PR_HEADS_EXIT=1 "$CW" pr
+after_push "explicit PR: its head is not compared with this checkout" "$pr_working
+$pr_done" "" "gh pr checks 17 --watch" "$CW" pr 17
+
+# SIGTERM while waiting for CI to start. Standard error must hold the waiting line and nothing
+# else: bash would add a "Terminated" notice for a killed sleep that ci-wait does not reap quietly.
+grace_signal() { # name mode want_reports want_stderr
+  local name=$1 mode=$2 want=$3 want_err=$4 dir rc
+  dir=$(mktemp -d "$RUN/grace-signal.XXXXXX") && cp "$RUN/pr-stale" "$dir/heads" || exit 2
+  (cd "$pushed" && exec env REX_STATUS_CI_WAIT_GRACE=30 FAKE_GH_LOG="$dir/gh.log" \
+    FAKE_GH_COMMIT_COUNT="$dir/count" FAKE_GH_COMMIT_MISSES=99 FAKE_GH_PR_HEADS="$dir/heads" \
+    "$CW" "$mode") >"$dir/out" 2>"$dir/err" &
+  wrapper_pid=$!
+  if ! wait_for_file "$dir/err" 150; then
+    bad "$name" "ci-wait did not start waiting"
+    stop_wrapper
+    return
+  fi
+  sleep 0.3 # from the message into the two-second sleep
+  kill -TERM "$wrapper_pid"
+  wait "$wrapper_pid"; rc=$?
+  wrapper_pid=
+  if [ "$(cat "$dir/err")" != "$want_err" ] || grep -Fq watch "$dir/gh.log"; then
+    bad "$name" "rc=$rc" "$(cat "$dir/err" "$dir/gh.log")"
+    return
+  fi
+  check_result "$name" 143 "$want" "$rc" <"$dir/out"
+}
+grace_signal "SIGTERM while waiting for the run: exit 143, nothing reported" run "" "$waiting_run"
+grace_signal "SIGTERM while waiting for PR checks: idle, exit 143" pr "$pr_working
+idle id=ci/pr-17 app=ci msg=Cancelled while waiting for CI" "$waiting_checks"
+
+# Without proof of a push there is nothing to wait for. These two change $pushed, so they run last.
+pushed_git commit -q --allow-empty -m unpushed || exit 2
+after_push "unpushed commit: no lookup by commit" "$working
+$done_report" "" "$list_branch
+gh run watch 4242 --exit-status" "$CW" run
+pushed_git checkout -q -b local-only || exit 2
+after_push "branch without an upstream: no lookup by commit" "$working
+$done_report" "" "gh run list --branch local-only --limit 1
+gh run watch 4242 --exit-status" "$CW" run
 
 t "workflow name starting with a hyphen: reports are not dropped" 0 \
 "working id=ci/lint app=ci msg=-lint: Add feature
