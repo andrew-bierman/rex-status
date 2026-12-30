@@ -3990,6 +3990,241 @@ class ParallelIOTests(unittest.TestCase):
         self.assertTrue(all(item["repo_slug"] == "andrew-bierman/rex-status" for item in ok))
         self.assertEqual(MOD._WT_CACHE_INFLIGHT, {})
 
+    def test_fetch_blocks_rpcs_batch_flat_pool_caps_workers_and_deduplicates(self):
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        calls: list[tuple[str, str]] = []
+
+        def fake_rex(_bin, *args):
+            nonlocal active, peak
+            method = args[4]
+            sid = args[3]
+            payload = json.loads(args[5])
+            bid = payload["block_id"]
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                calls.append((sid, f"{bid}:{method.rsplit('.', 1)[-1]}"))
+            time.sleep(0.01)
+            with lock:
+                active -= 1
+            if method.endswith(".program_status"):
+                return {"records": [{"state": "working", "app": "claude-code"}]}
+            return {"foreground": {"name": "claude"}}
+
+        pairs = [("s1", "b1"), ("s1", "b2"), ("s2", "b3"), ("s1", "b1")]
+        with mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex):
+            res = MOD._fetch_blocks_rpcs_batch("rex", pairs, max_workers=3)
+
+        self.assertEqual(set(res.keys()), {("s1", "b1"), ("s1", "b2"), ("s2", "b3")})
+        self.assertEqual(len(calls), 6, "duplicate (sid, bid) pairs should only be fetched once")
+        self.assertGreaterEqual(peak, 2, "batch RPC fetch should overlap across blocks")
+        self.assertLessEqual(peak, 3, "flat pool must strictly cap concurrent RPCs to max_workers")
+
+    def test_evaluate_once_overlaps_quotas_with_block_listing_and_rpcs(self):
+        quota_entered = threading.Event()
+        block_entered = threading.Event()
+        overlapped = False
+
+        def fake_quotas(now, **_kwargs):
+            nonlocal overlapped
+            quota_entered.set()
+            if block_entered.wait(timeout=0.5):
+                overlapped = True
+            return {"claude": (100.0, int(now) + 3600)}
+
+        def fake_rex(_bin, *args):
+            nonlocal overlapped
+            if args[:2] == ("ls", "--json"):
+                return {"sessions": [{"session_id": "s1", "label": "main"}]}
+            if args[:2] == ("block", "ls"):
+                block_entered.set()
+                if quota_entered.wait(timeout=0.5):
+                    overlapped = True
+                return {"blocks": [{"block_id": "b1", "creator_name": "com.superlogical.terminal"}]}
+            if args[:2] == ("api", "call"):
+                method = args[4]
+                if method.endswith(".program_status"):
+                    return {"records": [{"state": "idle", "app": "claude-code"}]}
+                return {"foreground": {"name": "claude"}}
+            return None
+
+        state: dict = {"sessions": {}, "last_heartbeat_at": 1797538000}
+        scan_cache: dict = {}
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "0"}), \
+             mock.patch.object(MOD, "collect_quotas_cached", side_effect=fake_quotas), \
+             mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex), \
+             mock.patch.object(MOD, "capture_tail_in_memory", return_value=""):
+            events = MOD.evaluate_once(
+                "rex", state, "testhost", 1797538000, heartbeat_interval=99999, scan_cache=scan_cache
+            )
+
+        self.assertTrue(overlapped, "expected collect_quotas_cached to overlap with block listing/RPCs")
+        self.assertEqual([e["kind"] for e in events], ["rex.session.limit_hit"])
+        self.assertIn(("s1", "b1"), scan_cache.get("block_rpcs", {}))
+
+    def test_collect_triage_snapshot_overlaps_worktree_screen_and_tail_in_flat_pool(self):
+        state_dir = self.root / "triage-flat"
+        barrier = threading.Barrier(3)
+        overlapped = False
+        wt_calls = 0
+        wt_lock = threading.Lock()
+        perm_screen = "\n".join([
+            "─" * 30,
+            " Bash command",
+            "  git status",
+            "",
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            " Esc to cancel · Enter to confirm",
+        ])
+
+        def fake_rex(_bin, *args):
+            if args[:2] == ("ls", "--json"):
+                return {"sessions": [{"session_id": "s1", "label": "agent"}]}
+            if args[:2] == ("block", "ls"):
+                return {
+                    "blocks": [
+                        {"block_id": "b1", "creator_name": "com.superlogical.terminal"},
+                        {"block_id": "b2", "creator_name": "com.superlogical.terminal"},
+                    ]
+                }
+            if args[:2] == ("api", "call"):
+                method = args[4]
+                bid = json.loads(args[5])["block_id"]
+                if method.endswith(".program_status"):
+                    if bid == "b1":
+                        return {
+                            "records": [{
+                                "state": "blocked",
+                                "kind": "permission",
+                                "app": "claude-code",
+                                "updated_at": "2026-12-16T17:30:00Z",
+                                "owner": {"pid": 42},
+                            }]
+                        }
+                    return {
+                        "records": [{
+                            "state": "working",
+                            "app": "claude-code",
+                            "updated_at": "2026-12-16T17:30:00Z",
+                            "owner": {"pid": 43},
+                        }]
+                    }
+                return {"foreground": {"name": "claude", "pid": 42, "cwd": "/repo/shared"}}
+            return None
+
+        def fake_wt(cwd, git_cache, wt_cache=None):
+            nonlocal overlapped, wt_calls
+            if cwd is None:
+                return {"repo": None, "repo_slug": None, "branch": None, "is_worktree": False}
+            with wt_lock:
+                wt_calls += 1
+            try:
+                barrier.wait(timeout=0.5)
+                overlapped = True
+            except threading.BrokenBarrierError:
+                pass
+            return {"repo": "shared", "repo_slug": "o/shared", "branch": "main", "is_worktree": False}
+
+        def fake_screen(*_args):
+            nonlocal overlapped
+            try:
+                barrier.wait(timeout=0.5)
+                overlapped = True
+            except threading.BrokenBarrierError:
+                pass
+            return perm_screen
+
+        def fake_tail(*_args):
+            nonlocal overlapped
+            try:
+                barrier.wait(timeout=0.5)
+                overlapped = True
+            except threading.BrokenBarrierError:
+                pass
+            return "waiting on permission"
+
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD, "run_rex_json", side_effect=fake_rex), \
+             mock.patch.object(MOD, "resolve_worktree_repo", side_effect=fake_wt), \
+             mock.patch.object(MOD, "_read_screen_text", side_effect=fake_screen), \
+             mock.patch.object(MOD, "capture_tail_in_memory", side_effect=fake_tail):
+            snap = MOD.collect_triage_snapshot("rex", state_dir, 1797538000, update_state=False)
+
+        self.assertIsNotNone(snap)
+        self.assertTrue(overlapped, "expected worktree resolution, screen read, and tail capture to overlap")
+        self.assertEqual(wt_calls, 1, "identical cwd across panes should only be resolved once")
+        by_bid = {p["block_id"]: p for p in snap["panes"]}
+        self.assertEqual(by_bid["b1"]["bucket"], "needs_you")
+        self.assertTrue(by_bid["b1"]["can_choose"])
+        self.assertEqual(by_bid["b2"]["bucket"], "working")
+
+    def test_main_overlaps_board_github_prefetch_with_evaluate_once(self):
+        state_dir = self.root / "board-overlap-state"
+        secret_file = self.root / "board-secret"
+        secret_file.write_text("s" * 32, encoding="utf-8")
+        os.chmod(secret_file, 0o600)
+
+        eval_entered = threading.Event()
+        gh_entered = threading.Event()
+        overlapped = False
+        inspect_calls = 0
+
+        def fake_eval(_rex, _state, _host, _now, **kwargs):
+            nonlocal overlapped
+            eval_entered.set()
+            if gh_entered.wait(timeout=0.5):
+                overlapped = True
+            sc = kwargs.get("scan_cache")
+            if isinstance(sc, dict):
+                sc["ls_doc"] = {"sessions": []}
+                sc["session_entries"] = []
+                sc["block_targets"] = []
+                sc["block_rpcs"] = {}
+            return []
+
+        def fake_gh(cmd, **_kwargs):
+            nonlocal overlapped
+            gh_entered.set()
+            if eval_entered.wait(timeout=0.5):
+                overlapped = True
+            if cmd[:3] == ["gh", "project", "item-list"]:
+                return {"items": []}
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return [{"number": 1, "labels": []}]
+            if cmd[:3] == ["gh", "pr", "list"]:
+                return []
+            return []
+
+        orig_inspect = MOD.inspect_board_sessions
+
+        def spy_inspect(*args, **kwargs):
+            nonlocal inspect_calls
+            inspect_calls += 1
+            return orig_inspect(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+             mock.patch.object(MOD, "evaluate_once", side_effect=fake_eval), \
+             mock.patch.object(MOD, "_run_cmd_json", side_effect=fake_gh), \
+             mock.patch.object(MOD, "inspect_board_sessions", side_effect=spy_inspect):
+            rc = MOD.main([
+                "--state-dir", str(state_dir),
+                "--secret-file", str(secret_file),
+                "--source-url", "https://pigeon.example.test/api/sources/x/y",
+                "--host", "testhost",
+                "--board-repo", "o/alpha",
+                "--disable-plugins-health",
+                "--dry-run",
+            ])
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(overlapped, "expected board GitHub backlog prefetch to overlap with evaluate_once")
+        self.assertEqual(inspect_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
