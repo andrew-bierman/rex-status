@@ -1107,6 +1107,130 @@ w16_fb_cls.key(w16_fb_inst, { key = "u" })
 eq("w16 u clipboard fallback", w16_clip_only, "https://github.com/andrew-bierman/rex-status/actions/runs/555")
 assert(w16_fb_inst.status_notice and w16_fb_inst.status_notice.text:find("Copied URL:", 1, true) ~= nil, "expected Copied URL notice")
 
+-- Wave 17: block_render decomposition, sticky viewport + paging, ! alerts filter, 0 reset, opt.own guard & _row_cache
+local block_render = require("rex_status.block_render")
+assert(type(block_render.compute_viewport) == "function", "expected block_render.compute_viewport")
+assert(block_mod._internal.compute_viewport == block_render.compute_viewport, "expected block._internal re-export")
+
+-- Sticky viewport keeps scroll_top stable while moving within window and snaps row 2 header
+local s1, e1 = block_render.compute_viewport(20, 3, 5, 1)
+eq("w17 vp initial start", s1, 1)
+eq("w17 vp initial end", e1, 5)
+local s2, e2 = block_render.compute_viewport(20, 8, 5, s1)
+eq("w17 vp scroll down start", s2, 4)
+eq("w17 vp scroll down end", e2, 8)
+local s3, e3 = block_render.compute_viewport(20, 6, 5, s2)
+eq("w17 vp sticky move up inside window", s3, 4)
+eq("w17 vp sticky end", e3, 8)
+local s4, e4 = block_render.compute_viewport(20, 2, 5, 3)
+eq("w17 vp keep header above row 2", s4, 1)
+eq("w17 vp header end", e4, 5)
+
+-- row_is_minute_stable bypasses < 60s age or < 60s limit countdown
+assert(block_render.row_is_minute_stable({ updated_epoch = w16_now - 300, state = "idle" }, w16_now), "expected >60s pane stable")
+assert(not block_render.row_is_minute_stable({ updated_epoch = w16_now - 15, state = "idle" }, w16_now), "expected <60s pane unstable")
+assert(not block_render.row_is_minute_stable({ updated_epoch = w16_now - 300, state = "limit_hit", reset_epoch = w16_now + 30 }, w16_now), "expected <60s reset unstable")
+
+-- Alerts-only filter (!), reset all filters (0), page navigation ([/]), opt.own choice guard, and _row_cache
+local w17_dispatch_calls = 0
+local w17_now = 1798365660
+local w17_sessions = {
+  { session_id = "s-a1", label = "AlertLim" },
+  { session_id = "s-a2", label = "AskOnly" },
+  { session_id = "s-w1", label = "Work1" },
+  { session_id = "s-w2", label = "Work2" },
+  { session_id = "s-w3", label = "Work3" },
+  { session_id = "s-q1", label = "Quiet1" },
+}
+local w17_cls = block_mod.register({
+  block_type = function(def) return def end,
+  time = { now = function() return w17_now end },
+  call = function(method, payload)
+    if method == "session.list" then return { sessions = w17_sessions } end
+    if method == "session.attach" then return {} end
+    if method == "session.list_blocks" then return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } } end
+    if method == "com.superlogical.terminal.program_status" then
+      local sid = payload.session_id
+      if sid == "s-a1" then
+        return { records = { { state = "idle", app = "claude-code", msg = "You've hit your usage limit. Resets in 2h.", updated_at = "2026-12-27T09:00:00Z" } } }
+      elseif sid == "s-a2" then
+        return { records = { { state = "idle", app = "codex", msg = "Ready to ship?", updated_at = "2026-12-27T09:00:00Z" } } }
+      elseif sid:sub(1, 3) == "s-w" then
+        return { records = { { state = "working", app = "codex", msg = "Building", updated_at = "2026-12-27T09:00:00Z" } } }
+      end
+      return { records = { { state = "idle", app = "codex", msg = "Done", updated_at = "2026-12-27T09:00:00Z" } } }
+    end
+    if method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "codex", pid = 123, cwd = w16_repo } }
+    end
+    if method == "com.superlogical.terminal.format" then
+      return { content = "ok\n" }
+    end
+    if method == "com.superlogical.terminal.input" or method == "com.superlogical.terminal.write" then
+      w17_dispatch_calls = w17_dispatch_calls + 1
+      return true
+    end
+    return {}
+  end,
+}, { refresh_seconds = 10 })
+
+local w17_inst = { redraw = function() end }
+w17_cls.create(w17_inst)
+-- Small height triggers scrolling + populates _row_cache
+w17_cls.draw(w17_inst, { width = 90, height = 8, print = function() end })
+assert(type(w17_inst._row_cache) == "table" and next(w17_inst._row_cache.rows) ~= nil, "expected _row_cache populated")
+local rcache_ref = w17_inst._row_cache
+w17_cls.draw(w17_inst, { width = 90, height = 8, print = function() end })
+assert(w17_inst._row_cache == rcache_ref, "expected _row_cache reused on steady redraw")
+
+-- Paging down with ] advances selection by viewport page size and updates scroll_top
+local before_pg = w17_inst.selected
+w17_cls.key(w17_inst, { key = "]" })
+assert(w17_inst.selected ~= before_pg, "expected ] to page down selection")
+w17_cls.draw(w17_inst, { width = 90, height = 8, print = function() end })
+assert(w17_inst.scroll_top > 1, "expected scroll_top > 1 after paging down")
+w17_cls.key(w17_inst, { key = "[" })
+w17_cls.draw(w17_inst, { width = 90, height = 8, print = function() end })
+eq("w17 page up restored top", w17_inst.scroll_top, 1)
+
+-- ! toggles alerts-only filter (only AlertLim visible, not AskOnly/Work/Quiet)
+w17_cls.key(w17_inst, { key = "!" })
+assert(w17_inst.alerts_only == true, "expected alerts_only enabled")
+local a_lines = {}
+w17_cls.draw(w17_inst, { width = 90, height = 16, print = function(_, _, _, s) a_lines[#a_lines + 1] = s end })
+local a_dump = table.concat(a_lines, "\n")
+assert(a_dump:find("[!alerts]", 1, true) ~= nil, "expected [!alerts] header badge")
+assert(a_dump:find("AlertLim", 1, true) ~= nil, "expected AlertLim in alerts filter")
+assert(a_dump:find("AskOnly", 1, true) == nil, "expected AskOnly hidden in alerts filter")
+assert(a_dump:find("Work1", 1, true) == nil, "expected Work1 hidden in alerts filter")
+
+-- 0 resets all active filters in one keystroke
+w17_cls.key(w17_inst, { key = "z" })
+w17_cls.key(w17_inst, { key = "0" })
+assert(not w17_inst.alerts_only and not w17_inst.hide_quiet, "expected 0 to clear all filters")
+assert(w17_inst.status_notice and w17_inst.status_notice.text == "Cleared all filters", "expected clear notice")
+
+-- Client-side guard for opt.own choice option avoids doomed dispatch RPC
+w17_inst.choice_active = true
+w17_inst.choice_target = {
+  session_id = "s-a1",
+  block_id = "b1",
+  label = "AlertLim",
+  pid = 123,
+  choice = {
+    kind = "question",
+    text = "prompt",
+    options = {
+      { n = 1, label = "Proceed", own = false },
+      { n = 2, label = "Type something", own = true },
+    },
+  },
+}
+w17_cls.key(w17_inst, { key = "2" })
+eq("w17 opt.own avoided dispatch RPC", w17_dispatch_calls, 0)
+assert(w17_inst.choice_active == false, "expected choice picker closed on opt.own")
+assert(w17_inst.status_notice and w17_inst.status_notice.text:find("requires custom text", 1, true) ~= nil, "expected custom text guidance")
+
 print("PASS_LUA_UNIT")
 EOF
 
