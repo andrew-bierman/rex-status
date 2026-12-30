@@ -56,25 +56,26 @@ local function field_matches(val, query_lower)
   return val ~= nil and tostring(val):lower():find(query_lower, 1, true) ~= nil
 end
 
+local SEARCH_FIELDS = {
+  "harness",
+  "session_label",
+  "session_id",
+  "block_label",
+  "repo",
+  "repo_slug",
+  "branch",
+  "ask",
+  "reason",
+  "state",
+  "bucket",
+  "url",
+}
+
 function M.build_search_haystack(pane)
   if type(pane) ~= "table" then return "" end
   local parts = {}
-  local fields = {
-    pane.harness,
-    pane.session_label,
-    pane.session_id,
-    pane.block_label,
-    pane.repo,
-    pane.repo_slug,
-    pane.branch,
-    pane.ask,
-    pane.reason,
-    pane.state,
-    pane.bucket,
-    pane.url,
-  }
-  for i = 1, #fields do
-    local v = fields[i]
+  for i = 1, #SEARCH_FIELDS do
+    local v = pane[SEARCH_FIELDS[i]]
     if v ~= nil and v ~= "" then
       parts[#parts + 1] = tostring(v)
     end
@@ -87,18 +88,12 @@ function M.pane_matches_search(pane, query_lower, haystack)
   if haystack ~= nil then
     return haystack:find(query_lower, 1, true) ~= nil
   end
-  return field_matches(pane.harness, query_lower)
-    or field_matches(pane.session_label, query_lower)
-    or field_matches(pane.session_id, query_lower)
-    or field_matches(pane.block_label, query_lower)
-    or field_matches(pane.repo, query_lower)
-    or field_matches(pane.repo_slug, query_lower)
-    or field_matches(pane.branch, query_lower)
-    or field_matches(pane.ask, query_lower)
-    or field_matches(pane.reason, query_lower)
-    or field_matches(pane.state, query_lower)
-    or field_matches(pane.bucket, query_lower)
-    or field_matches(pane.url, query_lower)
+  for i = 1, #SEARCH_FIELDS do
+    if field_matches(pane[SEARCH_FIELDS[i]], query_lower) then
+      return true
+    end
+  end
+  return false
 end
 
 function M.is_alert_pane(pane)
@@ -646,33 +641,36 @@ function M.build_header_line(opts)
   return header_base .. "  " .. table.concat(status_parts, " ")
 end
 
+local HELP_LINES = {
+  "KEYBINDINGS:",
+  "  j/k, up/down   Move selection",
+  "  [/], pgup/pgdn Page up / page down",
+  "  1 / 2 / 3      Jump to needs_you / working / quiet",
+  "  n / N          Jump to next / previous needs_you pane",
+  "  a / A          Jump to next / previous alert (limit/blocked/error)",
+  "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
+  "  z / ! / 0      Focus (hide quiet) / alerts only / reset all filters",
+  "  l / R / H      Filter selected repo / cycle repo / cycle harness",
+  "  s              Cycle sort mode (attention/recent/repo)",
+  "  P              Pin / unpin selected pane (floats to top)",
+  "  x / V / X      Toggle mark / mark all visible / clear marks",
+  "  /              Search panes (Esc clears, Enter keeps)",
+  "  i / m          Inline reply to selected pane",
+  "  t / T          Quick-reply preset (selected / batch marked or needs_you)",
+  "  c / y / Y      Choice picker / approve #1 / batch approve #1",
+  "  o              Jump / focus selected pane",
+  "  u              Open PR / CI / repo URL (clipboard fallback)",
+  "  v              Toggle live terminal tail preview drawer",
+  "  d / enter      Toggle selected pane detail drawer",
+  "  w              Copy selected session:block target ID",
+  "  g / r          Refresh now",
+  "  p              Pause / resume auto-refresh",
+  "  home / G / end Jump to first / last pane",
+  "  ?              Close help",
+}
+
 function M.build_help_lines()
-  return {
-    "KEYBINDINGS:",
-    "  j/k, up/down   Move selection",
-    "  [/], pgup/pgdn Page up / page down",
-    "  1 / 2 / 3      Jump to needs_you / working / quiet",
-    "  n / N          Jump to next / previous needs_you pane",
-    "  f / tab        Cycle bucket filter (all/needs_you/working/quiet)",
-    "  z / ! / 0      Focus (hide quiet) / alerts only / reset all filters",
-    "  R / H          Cycle repo filter / harness filter",
-    "  s              Cycle sort mode (attention/recent/repo)",
-    "  P              Pin / unpin selected pane (floats to top)",
-    "  x / V / X      Toggle mark / mark all visible / clear marks",
-    "  /              Search panes (Esc clears, Enter keeps)",
-    "  i / m          Inline reply to selected pane",
-    "  t / T          Quick-reply preset (selected / batch marked or needs_you)",
-    "  c / y / Y      Choice picker / approve #1 / batch approve #1",
-    "  o              Jump / focus selected pane",
-    "  u              Open PR / CI / repo URL (clipboard fallback)",
-    "  v              Toggle live terminal tail preview drawer",
-    "  d / enter      Toggle selected pane detail drawer",
-    "  w              Copy selected session:block target ID",
-    "  g / r          Refresh now",
-    "  p              Pause / resume auto-refresh",
-    "  home / G / end Jump to first / last pane",
-    "  ?              Close help",
-  }
+  return HELP_LINES
 end
 
 return M
