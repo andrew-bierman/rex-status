@@ -31,6 +31,10 @@ _rex_status_takes_value() {
 _rex_status_wants() {
   emulate -L zsh
   local cmd=$1 a sub= sub2= skip=0 n=0
+  case $cmd in
+    npm | pnpm | bun | docker | terraform | tofu | nix | git | cargo | go | uv) ;;
+    *) return 0 ;;
+  esac
   shift
   for a in "$@"; do
     if (( skip )); then skip=$((skip - 1)); continue; fi
@@ -86,8 +90,12 @@ _rex_status_wants() {
 # extra fork+exec before `bellwether run`, while version-manager shims and PATH updates re-probe.
 _rex_status_has_bellwether() {
   local bw_path resolved_bw
-  bw_path=$(builtin whence -p -- bellwether && printf '.') || return 1
-  bw_path=${bw_path%$'\n.'}
+  if (( ${+commands[bellwether]} )) && [[ -f ${commands[bellwether]} && -x ${commands[bellwether]} ]]; then
+    bw_path=${commands[bellwether]}
+  else
+    bw_path=$(builtin whence -p -- bellwether && printf '.') || return 1
+    bw_path=${bw_path%$'\n.'}
+  fi
   [[ -n $bw_path ]] || return 1
   if [[ $bw_path == "${_rex_status_bw_verified-}" && -f $bw_path && -x $bw_path ]]; then
     return 0
@@ -108,8 +116,16 @@ _rex_status_has_bellwether() {
 _rex_status_run() {
   local cmd=$1 target resolved policy fresh
   shift
-  target=$(builtin whence -p -- "$cmd" && printf '.') || target=
-  target=${target%$'\n.'}
+  if [[ $cmd == bellwether || ! -t 0 || ! -t 1 || ! -t 2 ]]; then
+    command "$cmd" "$@"
+    return
+  fi
+  if (( ${+commands[$cmd]} )) && [[ -f ${commands[$cmd]} && -x ${commands[$cmd]} ]]; then
+    target=${commands[$cmd]}
+  else
+    target=$(builtin whence -p -- "$cmd" && printf '.') || target=
+    target=${target%$'\n.'}
+  fi
   if [[ -n $target && $target != */* ]]; then target=./$target; fi
   if [[ -L $target && -x $target ]]; then resolved=${target:A}; fi
   if [[ $resolved == */libexec/rex-status-shim.bash &&
@@ -122,14 +138,14 @@ _rex_status_run() {
     if [[ ${REX_STATUS-} != 0 && ${BELLWETHER-} != 0 ]] && _rex_status_wants "$cmd" "$@"; then
       policy=allow
       # A delegated terminal command already reports under the shim's child ID.
-      if [[ -n ${_rex_status_slow_started-} && -t 0 && -t 1 && -t 2 ]]; then
+      if [[ -n ${_rex_status_slow_started-} ]]; then
         _rex_status_slow_wrapped=1
       fi
     fi
     _REX_STATUS_SHIM_POLICY=$policy command "$target" "$@"
     return
   fi
-  if [[ $cmd == bellwether || ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 0 || ! -t 1 || ! -t 2 ]] ||
+  if [[ ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 ]] ||
     ! _rex_status_wants "$cmd" "$@" || ! _rex_status_has_bellwether; then
     command "$cmd" "$@"
     return

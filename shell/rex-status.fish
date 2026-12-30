@@ -43,6 +43,11 @@ end
 
 function _rex_status_wants
     set -l cmd $argv[1]
+    switch $cmd
+        case npm pnpm bun docker terraform tofu nix git cargo go uv
+        case '*'
+            return 0
+    end
     set -e argv[1]
     set -l sub ''
     set -l sub2 ''
@@ -129,19 +134,29 @@ function _rex_status_wants
 end
 
 function _rex_status_has_bellwether
+    set -l cur_path (builtin string join : -- $PATH)
+    if test -n "$_rex_status_bw_verified"
+        and test "$cur_path" = "$_rex_status_bw_path_env"
+        and test -f "$_rex_status_bw_verified"
+        and test -x "$_rex_status_bw_verified"
+        return 0
+    end
     set -l bw_path (command -s -- bellwether | builtin string collect)
     test -n "$bw_path"; or return 1
     if test "$bw_path" = "$_rex_status_bw_verified"; and test -f "$bw_path"; and test -x "$bw_path"
+        set -g _rex_status_bw_path_env "$cur_path"
         return 0
     end
     if not command "$bw_path" --version >/dev/null 2>&1
         set -g _rex_status_bw_verified ''
+        set -g _rex_status_bw_path_env ''
         return 1
     end
     set -l resolved_bw (builtin path resolve -- "$bw_path" | builtin string collect)
     if not builtin string match -q -- '*/shims/*' "$bw_path"
         and not builtin string match -q -- '*/shims/*' "$resolved_bw"
         set -g _rex_status_bw_verified "$bw_path"
+        set -g _rex_status_bw_path_env "$cur_path"
     end
     return 0
 end
@@ -151,6 +166,10 @@ end
 function _rex_status_run
     set -l cmd $argv[1]
     set -e argv[1]
+    if test "$cmd" = bellwether; or not isatty stdin; or not isatty stdout; or not isatty stderr
+        command $cmd $argv
+        return $status
+    end
     set -l target (command -s -- "$cmd" | builtin string collect)
     if test -L "$target"; and test -x "$target"
         set -l resolved (builtin path resolve -- "$target" | builtin string collect)
@@ -167,8 +186,7 @@ function _rex_status_run
             return $status
         end
     end
-    if test "$cmd" = bellwether; or test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
-        or not isatty stdin; or not isatty stdout; or not isatty stderr
+    if test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
         or not _rex_status_wants $cmd $argv
         or not _rex_status_has_bellwether
         command $cmd $argv

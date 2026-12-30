@@ -63,14 +63,20 @@ _rex_status_is_managed_shim() {
 # extra fork+exec before `bellwether run`, while version-manager shims and PATH updates re-probe.
 _rex_status_has_bellwether() {
   local bw_path resolved_bw
+  if [[ -n ${_rex_status_bw_verified-} && $PATH == "${_rex_status_bw_path_env-}" &&
+        -f $_rex_status_bw_verified && -x $_rex_status_bw_verified ]]; then
+    return 0
+  fi
   bw_path=$(_rex_status_command_path bellwether && printf '.') || return 1
   bw_path=${bw_path%$'\n.'}
   [[ -n $bw_path ]] || return 1
   if [[ $bw_path == "${_rex_status_bw_verified-}" && -f $bw_path && -x $bw_path ]]; then
+    _rex_status_bw_path_env=$PATH
     return 0
   fi
   if ! command "$bw_path" --version >/dev/null 2>&1; then
     _rex_status_bw_verified=
+    _rex_status_bw_path_env=
     return 1
   fi
   resolved_bw=$bw_path
@@ -79,6 +85,7 @@ _rex_status_has_bellwether() {
   fi
   if [[ $bw_path != */shims/* && $resolved_bw != */shims/* ]]; then
     _rex_status_bw_verified=$bw_path
+    _rex_status_bw_path_env=$PATH
   fi
   return 0
 }
@@ -90,6 +97,11 @@ _rex_status_has_bellwether() {
 _rex_status_run() {
   local cmd=$1 target policy fresh
   shift
+  # Non-TTY and bellwether calls never wrap (and managed shims check the same descriptors).
+  if [ "$cmd" = bellwether ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ]; then
+    command "$cmd" "$@"
+    return
+  fi
   # The subshell lets checkhash ignore stale entries without changing the caller's cache.
   target=$(_rex_status_command_path "$cmd" && printf '.') || target=
   target=${target%$'\n.'}
@@ -106,7 +118,7 @@ _rex_status_run() {
     _REX_STATUS_SHIM_POLICY=$policy command "$target" "$@"
     return
   fi
-  if [ "$cmd" = bellwether ] || [ "${BELLWETHER-}" = 0 ] || [ "${REX_STATUS-}" = 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] ||
+  if [ "${BELLWETHER-}" = 0 ] || [ "${REX_STATUS-}" = 0 ] ||
     ! _rex_status_wants "$cmd" "$@" || ! _rex_status_has_bellwether; then
     command "$cmd" "$@"
     return

@@ -686,5 +686,55 @@ check "shim fastpath skips duplicate policy load on wrapper allow handoff" bash 
 check "standalone TTY shim still loads policy file when needed" shim 'make ok' 97 NONE
 unset EXTRA_PATH
 
+# Non-TTY calls return immediately before path lookup or policy checks, and always-wrapped commands
+# short-circuit _rex_status_wants without scanning arguments.
+for k in "${shells[@]}"; do
+  S=$ROOT/shell/rex-status.$k
+  case $k in
+    bash)
+      cmd=". '$S'; _rex_status_command_path() { echo LOOKUP_CALLED >&2; return 1; }; _rex_status_wants() { echo WANTS_CALLED >&2; return 1; }; make ok </dev/null"
+      sh=(bash --noprofile --norc -c "$cmd")
+      wcmd=". '$S'; _rex_status_takes_value() { echo TAKES_CALLED >&2; return 1; }; _rex_status_wants make -C dir --flag ok && _rex_status_wants custom -x y"
+      wsh=(bash --noprofile --norc -c "$wcmd")
+      ;;
+    zsh)
+      cmd="source '$S'; _rex_status_wants() { echo WANTS_CALLED >&2; return 1; }; _rex_status_has_bellwether() { echo BW_CALLED >&2; return 1; }; make ok </dev/null"
+      sh=(zsh -f -c "$cmd")
+      wcmd="source '$S'; _rex_status_takes_value() { echo TAKES_CALLED >&2; return 1; }; _rex_status_wants make -C dir --flag ok && _rex_status_wants custom -x y"
+      wsh=(zsh -f -c "$wcmd")
+      ;;
+    fish)
+      cmd="source '$S'; function _rex_status_wants; echo WANTS_CALLED >&2; return 1; end; function _rex_status_has_bellwether; echo BW_CALLED >&2; return 1; end; make ok </dev/null"
+      sh=(fish --no-config -c "$cmd")
+      wcmd="source '$S'; function _rex_status_takes_value; echo TAKES_CALLED >&2; return 1; end; _rex_status_wants make -C dir --flag ok; and _rex_status_wants custom -x y"
+      wsh=(fish --no-config -c "$wcmd")
+      ;;
+  esac
+  if "${sh[@]}" >/dev/null 2>"$RUN/fast.err" && [ ! -s "$RUN/fast.err" ]; then
+    ok "$k: non-TTY fast path bypasses path lookup and policy checks"
+  else
+    bad "$k: non-TTY fast path" "$(cat "$RUN/fast.err")"
+  fi
+  if "${wsh[@]}" >/dev/null 2>"$RUN/wants.err" && [ ! -s "$RUN/wants.err" ]; then
+    ok "$k: _rex_status_wants short-circuits always-wrapped commands without scanning flags"
+  else
+    bad "$k: _rex_status_wants early exit" "$(cat "$RUN/wants.err")"
+  fi
+done
+
+# Steady-state wrapped commands in bash reuse the PATH-keyed bellwether verification cache without
+# calling _rex_status_command_path again.
+if bash --noprofile --norc -c "
+  . '$ROOT/shell/rex-status.bash'
+  PATH='$BW_COUNT_DIR':\"\$PATH\"
+  _rex_status_has_bellwether || exit 11
+  _rex_status_command_path() { echo LOOKUP_CALLED >&2; return 1; }
+  _rex_status_has_bellwether || exit 12
+" >"$RUN/bw-fast.out" 2>&1 && [ ! -s "$RUN/bw-fast.out" ]; then
+  ok "bash: steady-state _rex_status_has_bellwether skips _rex_status_command_path when PATH is unchanged"
+else
+  bad "bash: steady-state _rex_status_has_bellwether fast path" "$(cat "$RUN/bw-fast.out")"
+fi
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

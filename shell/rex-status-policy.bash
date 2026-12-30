@@ -36,6 +36,10 @@ _rex_status_takes_value() {
 # `git log`, `npm config get`, `docker ps` and friends run untouched.
 _rex_status_wants() {
   local cmd=$1 a sub= sub2= skip=0 n=0
+  case $cmd in
+    npm | pnpm | bun | docker | terraform | tofu | nix | git | cargo | go | uv) ;;
+    *) return 0 ;; # make/pytest/ninja and custom commands wrap regardless of args
+  esac
   shift
   for a in "$@"; do
     if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); continue; fi
