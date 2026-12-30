@@ -91,3 +91,16 @@ progress = '\[(?P<done>[0-9]+)(?:/[0-9]+)?/(?P<total>[0-9]+) built'
 blocked = [
   { pattern = '\([yY]/[nN]\)\?\s*$', kind = "question" },
 ]
+
+# ninja: "[12/48] Building CXX object ...".
+[ninja]
+commands = ["ninja", "ninja-build"]
+progress = '^\[(?P<done>[0-9]+)/(?P<total>[0-9]+)\]\s'
+
+# uv: "Prepared 3/12 packages" / "Downloaded 5/12 packages" and `uv publish` auth prompts.
+[uv]
+commands = ["uv"]
+progress = '(?:Prepared|Downloaded|Installed)\s+(?P<done>[0-9]+)/(?P<total>[0-9]+)\b'
+blocked = [
+  { pattern = '(?i)^Enter (?:username|password|token):\s*$', kind = "auth", msg = "uv publish credentials" },
+]

@@ -195,6 +195,10 @@ for k in "${shells[@]}"; do
     "1 pnpm --reporter build dev" "0 bun -F web build" "1 bun -F build dev" \
     "0 nix --extra-experimental-features nix-command build .#x" "0 nix --option cores 2 build .#x" \
     "0 nix -j 4 --log-format raw build" "1 nix --option build flake eval x" \
+    "0 cargo --manifest-path Cargo.toml nextest run" "0 cargo fetch" "0 docker compose build" "1 docker compose ps" \
+    "0 git submodule update --init" "1 git submodule status" "0 pnpm run e2e" "0 bun publish" \
+    "0 go -C sub test ./..." "0 go mod tidy" "1 go version" "0 uv --directory app sync" "1 uv version" \
+    "0 ninja -C build" \
     "1 git -- push" "1 npm -- install" "1 git -C /repo -- push"; do
     exp=${row%% *}; rest=${row#* }
     # shellcheck disable=SC2086
@@ -638,6 +642,34 @@ for k in "${shells[@]}"; do
   run_in "$k" "$cmd"
   if [ "$RC" = 0 ] && [ -z "$(osc "$LOG")" ]; then ok "$k: bellwether in REX_STATUS_COMMANDS is not recursively wrapped"
   else bad "$k: bellwether in REX_STATUS_COMMANDS" "rc=$RC" "osc=$(osc "$LOG")"; fi
+done
+
+# Non-shim bellwether availability is probed once per binary path in a shell session, while
+# changing PATH to a broken bellwether re-probes immediately and falls back cleanly.
+BW_COUNT_DIR=$RUN/counting-bw; mkdir -p "$BW_COUNT_DIR"
+BW_COUNT_FILE=$RUN/bw-version-count
+REAL_BW=$(command -v bellwether)
+cat >"$BW_COUNT_DIR/bellwether" <<EOF
+#!/bin/sh
+if [ "\${1-}" = --version ]; then
+  printf '1\n' >>"$BW_COUNT_FILE"
+fi
+exec "$REAL_BW" "\$@"
+EOF
+chmod +x "$BW_COUNT_DIR/bellwether"
+for k in "${shells[@]}"; do
+  : >"$BW_COUNT_FILE"
+  case $k in
+    fish) cmd="make ok; make ok; set -gx PATH '$STUB' \$PATH; make ok" ;;
+    *) cmd="make ok; make ok; PATH='$STUB':\"\$PATH\"; make ok" ;;
+  esac
+  EXTRA_PATH=$BW_COUNT_DIR run_in "$k" "$cmd"
+  probes=$(wc -l <"$BW_COUNT_FILE" | tr -d ' ')
+  if [ "$RC" = 0 ] && [ "$probes" = 1 ]; then
+    ok "$k: non-shim bellwether --version probed once across repeated commands and invalidated on PATH change"
+  else
+    bad "$k: bellwether --version probe caching" "rc=$RC" "probes=$probes (want 1)"
+  fi
 done
 
 echo "$pass passed, $fail failed"

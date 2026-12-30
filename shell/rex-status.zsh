@@ -18,7 +18,9 @@ _rex_status_takes_value() {
     pnpm:--lockfile-dir | pnpm:--modules-dir | pnpm:--virtual-store-dir | pnpm:--network-concurrency | pnpm:--child-concurrency) return 0 ;;
     pnpm:--node-linker | pnpm:--package-import-method) return 0 ;;
     bun:--cwd | bun:--filter | bun:-F) return 0 ;;
-    cargo:--color | cargo:--config | cargo:-Z | cargo:-C) return 0 ;;
+    cargo:--color | cargo:--config | cargo:-Z | cargo:-C | cargo:--manifest-path | cargo:--target-dir) return 0 ;;
+    go:-C) return 0 ;;
+    uv:--directory | uv:--project | uv:--python | uv:-p | uv:--cache-dir | uv:--config-file | uv:--color | uv:--index | uv:--default-index | uv:-i | uv:--extra-index-url) return 0 ;;
     nix:--option | nix:--experimental-features | nix:--extra-experimental-features | nix:--log-format | nix:--store | nix:--system) return 0 ;;
     nix:-j | nix:--max-jobs | nix:--cores | nix:--builders | nix:--access-tokens | nix:--substituters | nix:--extra-substituters) return 0 ;;
     nix:--trusted-public-keys | nix:--extra-trusted-public-keys) return 0 ;;
@@ -45,26 +47,60 @@ _rex_status_wants() {
     if [[ $n == 1 ]]; then sub=$a; else sub2=$a; break; fi
   done
   case $cmd in
-    pytest | py.test | make) return 0 ;;
+    pytest | py.test | make | gmake | ninja | ninja-build) return 0 ;;
     npm | pnpm | bun)
       case $sub in
-        install | i | ci | add | test | t | build) return 0 ;;
-        run | run-script) case $sub2 in build | test | lint | typecheck | check | compile) return 0 ;; esac ;;
+        install | i | ci | add | update | up | upgrade | test | t | build | publish | pack) return 0 ;;
+        run | run-script) case $sub2 in build | test | lint | typecheck | check | compile | e2e | verify | bench) return 0 ;; esac ;;
       esac
       ;;
     docker)
       case $sub in
         build | pull | push) return 0 ;;
-        buildx) [[ $sub2 == build ]] && return 0 ;;
+        buildx) [[ $sub2 == (build|bake) ]] && return 0 ;;
+        compose) [[ $sub2 == (build|pull|push) ]] && return 0 ;;
       esac
       ;;
-    terraform | tofu) case $sub in apply | plan | init | destroy) return 0 ;; esac ;;
+    terraform | tofu) case $sub in apply | plan | init | destroy | refresh | import) return 0 ;; esac ;;
     nix) case $sub in build | flake) return 0 ;; esac ;;
-    git) case $sub in push | pull | fetch | clone) return 0 ;; esac ;;
-    cargo) case $sub in build | b | test | t | check | c | clippy | install | doc | bench) return 0 ;; esac ;;
+    git)
+      case $sub in
+        push | pull | fetch | clone | gc | repack) return 0 ;;
+        submodule) [[ $sub2 == update ]] && return 0 ;;
+      esac
+      ;;
+    cargo) case $sub in build | b | test | t | check | c | clippy | install | doc | bench | nextest | fetch | publish | update) return 0 ;; esac ;;
+    go)
+      case $sub in
+        build | test | install | get | generate | vet) return 0 ;;
+        mod) [[ $sub2 == (download|tidy|vendor) ]] && return 0 ;;
+      esac
+      ;;
+    uv) case $sub in sync | lock | build | publish | pip | run) return 0 ;; esac ;;
     *) return 0 ;;
   esac
   return 1
+}
+
+# Probe bellwether once per non-shim binary path so steady-state wrapped commands avoid an
+# extra fork+exec before `bellwether run`, while version-manager shims and PATH updates re-probe.
+_rex_status_has_bellwether() {
+  local bw_path resolved_bw
+  bw_path=$(builtin whence -p -- bellwether && printf '.') || return 1
+  bw_path=${bw_path%$'\n.'}
+  [[ -n $bw_path ]] || return 1
+  if [[ $bw_path == "${_rex_status_bw_verified-}" && -f $bw_path && -x $bw_path ]]; then
+    return 0
+  fi
+  if ! command "$bw_path" --version >/dev/null 2>&1; then
+    _rex_status_bw_verified=
+    return 1
+  fi
+  resolved_bw=${bw_path:A}
+  if [[ $bw_path != */shims/* && $resolved_bw != */shims/* ]]; then
+    typeset -g _rex_status_bw_verified=$bw_path
+  fi
+  return 0
 }
 
 # Wrap only when stdin, stdout and stderr are all terminals and bellwether actually runs
@@ -94,7 +130,7 @@ _rex_status_run() {
     return
   fi
   if [[ $cmd == bellwether || ${BELLWETHER-} == 0 || ${REX_STATUS-} == 0 || ! -t 0 || ! -t 1 || ! -t 2 ]] ||
-    ! _rex_status_wants "$cmd" "$@" || ! command bellwether --version >/dev/null 2>&1; then
+    ! _rex_status_wants "$cmd" "$@" || ! _rex_status_has_bellwether; then
     command "$cmd" "$@"
     return
   fi
