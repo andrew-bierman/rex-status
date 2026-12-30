@@ -1,958 +1,54 @@
--- Pure Lua 5.1 triage, worktree resolution, ask/prompt detection, away-note delta,
--- and TOCTOU-safe reply/choice dispatch adapted from asilachev/rex-wip for rex-status.
+-- Pure Lua 5.1 triage orchestration, live Rex RPC gathering, and TOCTOU-safe
+-- reply/choice/focus/URL dispatch for rex-status.
+-- Pure worktree/time/URL helpers live in rex_status.triage_worktree;
+-- ask/limit/choice-prompt detection, classification, sorting, and away-delta
+-- live in rex_status.triage_detect. All public M.* exports are preserved here.
+local wt_mod = require("rex_status.triage_worktree")
+local detect = require("rex_status.triage_detect")
+
 local M = {}
 
-local RULE = "─"
-local DASHES = "╌"
-local POINTER = "❯"
+-- Re-export worktree/time/URL constants & helpers.
+M.DEFAULT_STALE_DAYS = wt_mod.DEFAULT_STALE_DAYS
+M.DEFAULT_AWAY_MIN_SECONDS = wt_mod.DEFAULT_AWAY_MIN_SECONDS
+M.MAX_RESET_IN_SECONDS = wt_mod.MAX_RESET_IN_SECONDS
+M.clean = wt_mod.clean
+M.plain = wt_mod.plain
+M.now_epoch = wt_mod.now_epoch
+M.parse_iso_epoch = wt_mod.parse_iso_epoch
+M.format_age = wt_mod.format_age
+M.format_countdown = wt_mod.format_countdown
+M.parse_reset_in_seconds = wt_mod.parse_reset_in_seconds
+M.parse_github_repo_slug = wt_mod.parse_github_repo_slug
+M.is_safe_https_url = wt_mod.is_safe_https_url
+M.extract_pr_ci_url = wt_mod.extract_pr_ci_url
+M.normalize_harness = wt_mod.normalize_harness
+M.resolve_worktree = wt_mod.resolve_worktree
+M.format_repo_tag = wt_mod.format_repo_tag
 
-M.DEFAULT_STALE_DAYS = 2
-M.DEFAULT_AWAY_MIN_SECONDS = 300
-M.MAX_RESET_IN_SECONDS = 365 * 86400
+-- Re-export detection/classification/away-delta helpers.
+M.first_sentence = detect.first_sentence
+M.is_yours = detect.is_yours
+M.asks = detect.asks
+M.is_limit_text = detect.is_limit_text
+M.split_recap = detect.split_recap
+M.detect_ask = detect.detect_ask
+M.read_choice_prompt = detect.read_choice_prompt
+M.same_prompt = detect.same_prompt
+M.classify_pane = detect.classify_pane
+M.sort_panes = detect.sort_panes
+M.compute_away_delta = detect.compute_away_delta
+M.snapshot_panes_index = detect.snapshot_panes_index
 
-local BUCKET_ORDER = { needs_you = 1, working = 2, quiet = 3 }
-local DEFAULT_BRANCHES = { main = true, master = true, develop = true }
+local clean = wt_mod.clean
+local plain = wt_mod.plain
+local now_epoch = wt_mod.now_epoch
+local format_utc_iso = wt_mod.format_utc_iso
+local is_safe_https_url = wt_mod.is_safe_https_url
+
 local INTERACTIVE_SHELLS = { sh = true, bash = true, zsh = true, fish = true, dash = true }
-local HARNESS_ALIASES = {
-  claude = "claude-code",
-  ["claude-code"] = "claude-code",
-  codex = "codex",
-  opencode = "opencode",
-  agy = "agy",
-  antigravity = "agy",
-  pi = "pi",
-}
-
-local WHAT_WORDS = {
-  when = true,
-  once = true,
-  which = true,
-  what = true,
-  whether = true,
-  how = true,
-  where = true,
-  who = true,
-}
-
-local NEXT_PATTERNS = {
-  ";%s*next[:,]%s*",
-  "%f[%a]Next is ",
-  "%f[%a]Next step is ",
-  "%f[%a]Next step: ",
-  "%f[%a][Yy]our next step is ",
-  "%f[%a][Tt]he next step is yours: ",
-  "%f[%a][Tt]he next step is ",
-}
-
-local function clean(text)
-  return (tostring(text or ""):gsub("%c", " "):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""))
-end
-M.clean = clean
-
-local function plain(text)
-  return (tostring(text or ""):gsub("`", ""):gsub("%*%*", ""))
-end
-M.plain = plain
-
-local function now_epoch(rex_api)
-  if type(rex_api) == "table" and type(rex_api.time) == "table" and type(rex_api.time.now) == "function" then
-    return rex_api.time.now()
-  end
-  return os.time()
-end
-M.now_epoch = now_epoch
-
---- Parse an RFC3339/ISO-8601 timestamp into epoch seconds, or return nil.
---- Mirrors bin/rex-pigeon-status: offsets are applied (not ignored), impossible
---- dates/times are rejected, and the result must fall in the accepted epoch range.
-local MIN_EPOCH_S, MAX_EPOCH_S = 978307200, 4102444800 -- 2001-01-01 .. 2100-01-01
-
-local function days_in_month(y, mo)
-  if mo == 2 then
-    local leap = (y % 4 == 0 and y % 100 ~= 0) or y % 400 == 0
-    return leap and 29 or 28
-  end
-  return ({ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 })[mo]
-end
-
-local iso_epoch_cache = {}
-local iso_epoch_cache_count = 0
-
-function M.parse_iso_epoch(raw, rex_api)
-  if type(raw) == "number" then
-    if raw ~= raw or raw < MIN_EPOCH_S or raw >= MAX_EPOCH_S then return nil end
-    return math.floor(raw)
-  end
-  if type(raw) ~= "string" or raw == "" then
-    return nil
-  end
-  local cached = iso_epoch_cache[raw]
-  if cached ~= nil then
-    return cached ~= false and cached or nil
-  end
-  local function cache_put(val)
-    if iso_epoch_cache_count >= 512 then
-      iso_epoch_cache = {}
-      iso_epoch_cache_count = 0
-    end
-    iso_epoch_cache[raw] = val ~= nil and val or false
-    iso_epoch_cache_count = iso_epoch_cache_count + 1
-    return val
-  end
-  if type(rex_api) == "table" and type(rex_api.time) == "table" and type(rex_api.time.parse) == "function" then
-    local ok, parsed = pcall(rex_api.time.parse, raw)
-    if ok and type(parsed) == "number" and parsed == parsed
-      and parsed >= MIN_EPOCH_S and parsed < MAX_EPOCH_S then
-      return cache_put(math.floor(parsed))
-    end
-  end
-  local y, mo, d, h, mi, s, rest = raw:match(
-    "^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)$")
-  if not y then
-    return cache_put(nil)
-  end
-  -- Lua patterns have no optional groups, so strip a fractional part first.
-  if rest:sub(1, 1) == "." then
-    local frac_rest = rest:match("^%.%d+(.*)$")
-    if not frac_rest then return cache_put(nil) end
-    rest = frac_rest
-  end
-  y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
-  h, mi, s = tonumber(h), tonumber(mi), tonumber(s)
-  if mo < 1 or mo > 12 or d < 1 or d > days_in_month(y, mo)
-    or h > 23 or mi > 59 or s > 59 then
-    return cache_put(nil)
-  end
-  local offset = 0
-  if rest ~= "" and rest ~= "Z" and rest ~= "z" then
-    local sign, oh, om = rest:match("^([+-])(%d%d):(%d%d)$")
-    oh, om = tonumber(oh), tonumber(om)
-    if not oh or oh > 23 or om > 59 then return cache_put(nil) end
-    offset = (oh * 3600 + om * 60) * (sign == "-" and -1 or 1)
-  end
-  if mo < 3 then
-    y = y - 1
-    mo = mo + 12
-  end
-  local days = 365 * y + math.floor(y / 4) - math.floor(y / 100) + math.floor(y / 400)
-    + math.floor((153 * mo - 457) / 5) + d - 719469
-  local epoch = days * 86400 + h * 3600 + mi * 60 + s - offset
-  if epoch < MIN_EPOCH_S or epoch >= MAX_EPOCH_S then return cache_put(nil) end
-  return cache_put(epoch)
-end
-
-function M.format_age(seconds)
-  if seconds < 60 then return "now" end
-  if seconds < 3600 then return math.floor(seconds / 60) .. "m" end
-  if seconds < 86400 then return math.floor(seconds / 3600) .. "h" end
-  return math.floor(seconds / 86400) .. "d"
-end
-
-function M.format_countdown(seconds)
-  local s = math.floor(tonumber(seconds) or 0)
-  if s <= 0 then return "" end
-  if s < 60 then return string.format("%ds", s) end
-  if s < 3600 then return string.format("%dm", math.floor(s / 60)) end
-  if s < 86400 then
-    local h = math.floor(s / 3600)
-    local m = math.floor((s % 3600) / 60)
-    return m > 0 and string.format("%dh%dm", h, m) or string.format("%dh", h)
-  end
-  local d = math.floor(s / 86400)
-  local h = math.floor((s % 86400) / 3600)
-  return h > 0 and string.format("%dd%dh", d, h) or string.format("%dd", d)
-end
-
-local function format_utc_iso(epoch)
-  local ts = math.floor(tonumber(epoch) or 0)
-  if ts < MIN_EPOCH_S or ts >= MAX_EPOCH_S then return nil end
-  return os.date("!%Y-%m-%dT%H:%M:%SZ", ts)
-end
-
---- Parse relative 'Resets in Xd Yh Zm Ws' banner text into bounded positive seconds.
-function M.parse_reset_in_seconds(text)
-  if type(text) ~= "string" or text == "" then return nil end
-  local low = text:lower():gsub("%s+", " ")
-  local _, start_after = low:find("%f[%a]resets in ")
-  if not start_after then return nil end
-  -- Walk ordered duration units (d, h, m, s) directly on `low` so letter suffixes like "hours" are rejected.
-  local total = 0
-  local matched = false
-  local pos = start_after + 1
-  local unit_secs = { d = 86400, h = 3600, m = 60, s = 1 }
-  local unit_order = { d = 1, h = 2, m = 3, s = 4 }
-  local last_order = 0
-  while pos <= #low do
-    local s_i, e_i, digits, unit = low:find("^%s*(%d+)%s*([dhms])", pos)
-    if not s_i then break end
-    local next_ch = low:sub(e_i + 1, e_i + 1)
-    if next_ch:match("%a") then break end
-    local order = unit_order[unit]
-    if order <= last_order then break end
-    if #digits > 7 then return nil end
-    local val = tonumber(digits)
-    if not val then return nil end
-    total = total + val * unit_secs[unit]
-    if total > M.MAX_RESET_IN_SECONDS then return nil end
-    last_order = order
-    matched = true
-    pos = e_i + 1
-  end
-  if not matched or total <= 0 or total > M.MAX_RESET_IN_SECONDS then
-    return nil
-  end
-  return total
-end
-
---- Extract owner/repo slug from a GitHub remote URL or plain slug.
-function M.parse_github_repo_slug(raw)
-  if type(raw) ~= "string" then return nil end
-  local text = raw:gsub("^%s+", ""):gsub("%s+$", "")
-  if text == "" then return nil end
-  local slug = text:match("github%.com[:/]([A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+)/?$")
-  if slug then
-    slug = slug:gsub("/+$", ""):gsub("%.git$", "")
-  else
-    slug = text:match("^([A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+)$")
-  end
-  if not slug or slug:find("..", 1, true) then return nil end
-  local owner, repo = slug:match("^([^/]+)/([^/]+)$")
-  if not owner or not repo or #owner > 100 or #repo > 100 then return nil end
-  if owner == "." or repo == "." then return nil end
-  return owner .. "/" .. repo
-end
-
-local function is_safe_https_url(url)
-  if type(url) ~= "string" or #url < 12 or #url > 512 then return false end
-  if url:sub(1, 8) ~= "https://" then return false end
-  if url:find("[%c%s\"'`<>\\]") then return false end
-  local host = url:match("^https://([A-Za-z0-9%.%-]+)")
-  if not host or not host:find(".", 1, true) then return false end
-  return url:match("^https://[A-Za-z0-9%-._~:/?#%[%]@!$&()*+,;=%%]+$") ~= nil
-end
-M.is_safe_https_url = is_safe_https_url
-
-local function read_origin_slug_from_git_config(config_path)
-  local fh = io.open(config_path, "r")
-  if not fh then return nil end
-  local in_origin = false
-  local slug = nil
-  local n = 0
-  for raw in fh:lines() do
-    n = n + 1
-    if n > 512 then break end
-    local line = raw:gsub("^%s+", ""):gsub("%s+$", "")
-    if line ~= "" and line:sub(1, 1) ~= "#" and line:sub(1, 1) ~= ";" then
-      if line:sub(1, 1) == "[" then
-        in_origin = (line:lower() == '[remote "origin"]')
-      elseif in_origin then
-        local key, val = line:match("^([^=]+)=(.*)$")
-        if key and key:gsub("%s+$", ""):lower() == "url" then
-          slug = M.parse_github_repo_slug(val)
-          break
-        end
-      end
-    end
-  end
-  fh:close()
-  return slug
-end
-
---- Extract an explicit GitHub PR, CI run, or issue URL from text (or PR #N when repo_slug is known).
---- Returns (url, kind, pr_number) or nil.
-function M.extract_pr_ci_url(text, repo_slug)
-  if type(text) ~= "string" or text == "" then return nil end
-  local pr_url, pr_num = text:match("(https://github%.com/[A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+/pull/(%d+))")
-  if pr_url and is_safe_https_url(pr_url) then
-    return pr_url, "pr", tonumber(pr_num)
-  end
-  local ci_url = text:match("(https://github%.com/[A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+/actions/runs/%d+)")
-  if ci_url and is_safe_https_url(ci_url) then
-    return ci_url, "ci", nil
-  end
-  local issue_url = text:match("(https://github%.com/[A-Za-z0-9._%-]+/[A-Za-z0-9._%-]+/issues/%d+)")
-  if issue_url and is_safe_https_url(issue_url) then
-    return issue_url, "issue", nil
-  end
-  if type(repo_slug) == "string" and repo_slug ~= "" then
-    local num = text:match("[Pp][Rr]%s*#(%d+)") or text:match("pull/(%d+)")
-    if num and #num <= 7 then
-      local constructed = "https://github.com/" .. repo_slug .. "/pull/" .. num
-      if is_safe_https_url(constructed) then
-        return constructed, "pr", tonumber(num)
-      end
-    end
-  end
-  return nil
-end
-
-local function build_repo_url(repo_slug, branch)
-  if type(repo_slug) ~= "string" or repo_slug == "" then return nil end
-  if type(branch) == "string" and branch ~= ""
-    and not DEFAULT_BRANCHES[branch]
-    and branch:match("^[A-Za-z0-9._/+%-]+$")
-    and not branch:find("..", 1, true)
-  then
-    local url = "https://github.com/" .. repo_slug .. "/tree/" .. branch
-    if is_safe_https_url(url) then return url end
-  end
-  local base = "https://github.com/" .. repo_slug
-  return is_safe_https_url(base) and base or nil
-end
-
-function M.normalize_harness(raw)
-  if type(raw) ~= "string" then return nil end
-  local trimmed = clean(raw)
-  if trimmed == "" then return nil end
-  local token = trimmed:match("^(%S+)") or ""
-  local base = (token:match("([^/]+)$") or token):lower()
-  return HARNESS_ALIASES[base]
-end
-
-local function normalize_path(path)
-  local is_abs = path:sub(1, 1) == "/"
-  local parts = {}
-  for seg in path:gmatch("[^/]+") do
-    if seg == ".." then
-      if #parts > 0 and parts[#parts] ~= ".." then
-        table.remove(parts)
-      elseif not is_abs then
-        parts[#parts + 1] = ".."
-      end
-    elseif seg ~= "." and seg ~= "" then
-      parts[#parts + 1] = seg
-    end
-  end
-  return (is_abs and "/" or "") .. table.concat(parts, "/")
-end
-
-local function read_first_line(path)
-  local fh = io.open(path, "r")
-  if not fh then return nil end
-  local line = fh:read("*l")
-  fh:close()
-  return line
-end
-
-local function dirname(path)
-  local p = path:gsub("/+$", "")
-  if p == "" then return "/" end
-  local parent = p:match("^(.*)/[^/]+$")
-  if not parent or parent == "" then
-    return p:sub(1, 1) == "/" and "/" or ""
-  end
-  return parent
-end
-
-local function basename(path)
-  local p = path:gsub("/+$", "")
-  return p:match("([^/]+)$") or ""
-end
-
---- Resolve a directory or git worktree path (<repo>.worktrees/<branch> or real .git commondir)
---- back to { repo, branch, is_worktree }. Optional cache table memoizes repeated cwds.
-function M.resolve_worktree(cwd, cache)
-  if type(cwd) ~= "string" or cwd == "" then
-    return { repo = nil, branch = nil, is_worktree = false }
-  end
-  if type(cache) == "table" and cache[cwd] ~= nil then
-    return cache[cwd]
-  end
-  local trimmed = cwd:gsub("/+$", "")
-  if trimmed == "" then
-    return { repo = nil, branch = nil, is_worktree = false }
-  end
-  if type(cache) == "table" and cache[trimmed] ~= nil then
-    cache[cwd] = cache[trimmed]
-    return cache[trimmed]
-  end
-
-  local path_repo, path_branch = trimmed:match("([^/]+)%.worktrees/([^/]+)")
-  local is_worktree = path_repo ~= nil
-  local git_repo, git_branch, head_known, origin_slug = nil, nil, false, nil
-
-  -- Walk upward looking for a readable .git file (worktree) or .git/HEAD (repo).
-  local cur = trimmed
-  for _ = 1, 64 do
-    local git_dir = nil
-    local dot_git = cur .. "/.git"
-    local dot_line = read_first_line(dot_git)
-    if dot_line and dot_line:match("^gitdir:%s*") then
-      local target = dot_line:gsub("^gitdir:%s*", ""):gsub("%s+$", "")
-      if target ~= "" then
-        if target:sub(1, 1) == "/" then
-          git_dir = normalize_path(target)
-        else
-          git_dir = normalize_path(cur .. "/" .. target)
-        end
-      end
-    elseif read_first_line(dot_git .. "/HEAD") ~= nil then
-      git_dir = dot_git
-    end
-
-    if git_dir then
-      local head = read_first_line(git_dir .. "/HEAD")
-      if head then
-        head_known = true
-        local ref = head:match("^ref:%s*refs/heads/(.+)$")
-        if ref and ref ~= ".invalid" then
-          git_branch = ref:gsub("%s+$", "")
-        end
-      end
-      local common_dir = nil
-      local common_raw = read_first_line(git_dir .. "/commondir")
-      if common_raw ~= nil then
-        is_worktree = true
-        common_raw = common_raw:gsub("%s+$", "")
-        if common_raw ~= "" then
-          if common_raw:sub(1, 1) == "/" then
-            common_dir = normalize_path(common_raw)
-          else
-            common_dir = normalize_path(git_dir .. "/" .. common_raw)
-          end
-        else
-          local wt_parent = git_dir:match("^(.*)/worktrees/[^/]+$")
-          if wt_parent and wt_parent ~= "" then
-            common_dir = wt_parent
-          end
-        end
-        if common_dir then
-          local base = basename(common_dir)
-          if base:sub(1, 1) == "." then
-            git_repo = basename(dirname(common_dir))
-          else
-            git_repo = base:gsub("%.git$", "")
-          end
-        end
-      elseif head_known then
-        git_repo = basename(cur)
-      end
-      origin_slug = read_origin_slug_from_git_config((common_dir or git_dir) .. "/config")
-      break
-    end
-
-    local parent = dirname(cur)
-    if parent == cur or parent == "" then
-      break
-    end
-    cur = parent
-  end
-
-  local repo = (git_repo and git_repo ~= "" and git_repo)
-    or (path_repo and path_repo ~= "" and path_repo)
-    or (origin_slug and origin_slug:match("/([^/]+)$"))
-    or basename(trimmed)
-  if repo == "" then repo = nil end
-  local branch = head_known and git_branch or path_branch
-  if branch == "" then branch = nil end
-  local repo_url = build_repo_url(origin_slug, branch)
-  local result = {
-    repo = repo,
-    repo_slug = origin_slug,
-    repo_url = repo_url,
-    branch = branch,
-    is_worktree = is_worktree,
-  }
-  if type(cache) == "table" then
-    cache[cwd] = result
-    cache[trimmed] = result
-  end
-  return result
-end
-
-function M.format_repo_tag(repo, branch)
-  if repo and branch and not DEFAULT_BRANCHES[branch] then
-    return repo .. "@" .. branch
-  end
-  return repo or branch or "-"
-end
-
-local function first_sentence(text)
-  local from = 1
-  while text do
-    local a, b = text:find("[.!?][\"')]*%s+", from)
-    if not a then return clean(text), "" end
-    local before = text:sub(1, a)
-    if not (before:match("e%.g%.$") or before:match("i%.e%.$") or before:match("%f[%a]vs%.$")) then
-      return clean(text:sub(1, b)), clean(text:sub(b + 1))
-    end
-    from = b + 1
-  end
-end
-M.first_sentence = first_sentence
-
-function M.is_yours(step)
-  local s = plain(step):lower():gsub("^%s+", "")
-  return s ~= ""
-    and not (
-      s:match("^i ")
-      or s:match("^i'")
-      or s:match("^wait")
-      or s:match("^nothing")
-      or s:match("^none")
-      or s:match("^the agent")
-      or (s:match("^it ") and not s:match("^it needs"))
-      or s:match("^claude ")
-    )
-end
-
-local function wants_word(s)
-  if s:match("^if ") or s:match(" if you tell me") or s:match(" will tell me") then
-    return false
-  end
-  for _, verb in ipairs({ "tell me", "let me know", "reply", "say" }) do
-    local rest = s:match("%f[%a]" .. verb .. " (.*)")
-    local word = rest and rest:match("^%a+")
-    if word and word ~= "if" then
-      if rest:find("and i'll ", 1, true) or (WHAT_WORDS[word] and verb ~= "reply" and verb ~= "say") then
-        return true
-      end
-    end
-  end
-  return false
-end
-
-local function waits(s)
-  local before, word = s:match("^(.-)waiting (%a+) your?%f[%A]")
-  if word ~= "on" and word ~= "for" then return false end
-  local verb = before:match("([%a']+) $") or ""
-  return before == "" or verb == "still" or verb == "is" or verb == "are" or verb:match("'s$") ~= nil
-end
-
-function M.asks(sentence)
-  local s = plain(sentence):lower():gsub("’", "'"):gsub("^%s+", ""):gsub("^•%s*", ""):gsub("^[%-*+]%s+", "")
-  if s == "" then return false end
-  if s:match("%?[\"')]*$") then return true end
-  return wants_word(s)
-    or s:match("^if you agree") ~= nil
-    or s:match("^if you're happy with") ~= nil
-    or waits(s)
-    or s:match("questions? .*%f[%a]still open") ~= nil
-    or s:match("questions? .*%f[%a]still stands?") ~= nil
-end
-
-function M.is_limit_text(text)
-  if type(text) ~= "string" or text == "" then return false end
-  local s = text:lower():gsub("’", "'"):gsub("%s+", " ")
-  if s:find("disk quota", 1, true) then return false end
-  local you_hit_or_reached = (s:find("%f[%a]you've hit your ") or s:find("%f[%a]you have hit your ")
-    or s:find("%f[%a]you've reached your ") or s:find("%f[%a]you have reached your ")) ~= nil
-  local you_exhausted = (s:find("%f[%a]you've exhausted your ") or s:find("%f[%a]you have exhausted your ")) ~= nil
-  return s:find("hit your usage limit", 1, true) ~= nil
-    or s:find("hit your limit", 1, true) ~= nil
-    or s:find("usage limit reached", 1, true) ~= nil
-    or s:find("usage limit exceeded", 1, true) ~= nil
-    or s:find("claude usage limit", 1, true) ~= nil
-    or s:find("claude ai usage limit", 1, true) ~= nil
-    or s:find("rate limit reached", 1, true) ~= nil
-    or s:find("rate limit exceeded", 1, true) ~= nil
-    or s:find("exceeded your quota", 1, true) ~= nil
-    or s:find("exceeded your current quota", 1, true) ~= nil
-    or s:find("quota reached", 1, true) ~= nil
-    or s:find("quota exhausted", 1, true) ~= nil
-    or s:find("quota exceeded", 1, true) ~= nil
-    or s:find("please switch to gemini models", 1, true) ~= nil
-    or s:find("resource_exhausted", 1, true) ~= nil
-    or s:find("out of credits", 1, true) ~= nil
-    or s:find("out of extra usage", 1, true) ~= nil
-    or (you_hit_or_reached and (s:find("%f[%a]limit%f[%A]") ~= nil or s:find("%f[%a]quota%f[%A]") ~= nil))
-    or (you_exhausted and (s:find("%f[%a]quota%f[%A]") ~= nil or s:find("%f[%a]capacity%f[%A]") ~= nil))
-    or s:match("you'?ve? %a+ your [%w%-]+ limit") ~= nil
-end
-
-function M.split_recap(text)
-  local s = clean(text):gsub("%s*%(turn off recaps in /config%)%s*$", "")
-  local from, to = s:find("%f[%a]Next[:,]%s*")
-  if not from then
-    from = s:find("%f[%a]Next I ")
-    to = from and (from + 4) or nil
-  end
-  for _, pat in ipairs(NEXT_PATTERNS) do
-    if from then break end
-    from, to = s:find(pat)
-  end
-  if not from then return s, nil end
-  local ask = s:sub(to + 1):gsub("^to ", "")
-  if ask == "" then return clean(s:sub(1, from - 1)), nil end
-  return clean(s:sub(1, from - 1)), ask:sub(1, 1):upper() .. ask:sub(2)
-end
-
-local function is_chrome_line(line)
-  local trimmed = line:gsub("^%s+", ""):gsub("%s+$", "")
-  if trimmed == "" then return true end
-  for _, ch in ipairs({ RULE, DASHES, "═", "━" }) do
-    if trimmed:gsub(ch, "") == "" and #trimmed >= 10 * #ch then return true end
-  end
-  if trimmed == POINTER or trimmed == "›" or trimmed == ">" or trimmed == "$" or trimmed == "%" then return true end
-  local low = trimmed:lower()
-  if low:find("^esc to interrupt")
-    or low:find("^bypass permissions")
-    or low:find("^%?%s+for shortcuts")
-    or low:find("^shift%+tab to cycle")
-  then
-    return true
-  end
-  return false
-end
-
---- Detect whether recent text ends on a question, implicit ask, recap user step, or '! command'.
---- Returns (reason, ask_text) or nil.
-function M.detect_ask(text)
-  if type(text) ~= "string" or text == "" then return nil end
-  local raw = {}
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-    raw[#raw + 1] = line:gsub("%s+$", "")
-  end
-  while #raw > 0 and is_chrome_line(raw[#raw]) do
-    raw[#raw] = nil
-  end
-  if #raw == 0 then return nil end
-
-  local blocks, code = {}, false
-  for _, line in ipairs(raw) do
-    if line:match("^%s*```") then
-      code = not code and { code = {} } or false
-      if code then blocks[#blocks + 1] = code end
-    elseif code then
-      code.code[#code.code + 1] = line:gsub("\t", "  "):gsub("%c", "")
-    elseif not line:match("^%s*%-%-%-+%s*$") then
-      local l = line:gsub("%[([^%]]*)%]%([^%)]*%)", "%1"):gsub("~~", ""):gsub("^%s*>%s*", "")
-      local heading = l:match("^%s*#+%s+(.*)")
-      if heading then l = "**" .. plain(heading) .. "**" end
-      l = clean((l:gsub("^%s*[-*+]%s+", "• ")))
-      if l ~= "" or (#blocks > 0 and blocks[#blocks] ~= "") then
-        blocks[#blocks + 1] = l
-      end
-    end
-  end
-  while #blocks > 0 and blocks[#blocks] == "" do
-    blocks[#blocks] = nil
-  end
-  if #blocks == 0 then return nil end
-
-  local start_idx = math.max(1, #blocks - 3)
-  local question, at, marked = nil, nil, false
-  for i = start_idx, #blocks do
-    local item = blocks[i]
-    if type(item) == "string" and item ~= "" then
-      local no_bullet = item:gsub("^•%s*", "")
-      if not no_bullet:match("^!%s+%S") then
-        local rest = item
-        while rest and rest ~= "" do
-          local sentence
-          sentence, rest = first_sentence(rest)
-          local is_q = plain(sentence):match("%?[\"')]*$") ~= nil
-          if is_q or (not marked and M.asks(sentence)) then
-            question, at, marked = sentence, i, is_q
-          end
-        end
-      end
-    end
-  end
-
-  if question then
-    local plain_q = plain(question)
-    local is_lead = (not marked) and (plain_q:match(":$") ~= nil or plain_q:lower():match("%f[%a]you$") ~= nil)
-    if is_lead then
-      local after = blocks[at + 1] == "" and blocks[at + 2] or blocks[at + 1]
-      if type(after) == "string" and after ~= "" then
-        question = question .. " " .. after:gsub("^•%s*", "")
-      end
-    end
-    question = clean((question:gsub("^•%s*", ""):gsub("^%d+%.%s+", "")))
-    local _, stars = question:gsub("%*%*", "")
-    if stars % 2 == 1 then question = question:gsub("%*%*", "") end
-    return marked and "question" or "ask", question
-  end
-
-  for i = #blocks, start_idx, -1 do
-    if type(blocks[i]) == "string" and blocks[i] ~= "" then
-      local _, step = M.split_recap(blocks[i])
-      if step and M.is_yours(step) then
-        return "ask", step
-      end
-    end
-  end
-
-  for i = start_idx, #blocks do
-    local item = blocks[i]
-    if type(item) == "table" and item.code then
-      local cmd = (item.code[1] or ""):match("^%s*(!%s+%S.*)")
-      if cmd then return "bang_command", "Run `" .. clean(cmd) .. "`" end
-    elseif type(item) == "string" then
-      local no_bullet = item:gsub("^•%s*", "")
-      local cmd = no_bullet:match("^(!%s+%S.*)")
-      if cmd then return "bang_command", "Run `" .. clean(cmd) .. "`" end
-    end
-  end
-
-  return nil
-end
-
-local function only(line, ch)
-  return line ~= "" and line:gsub(ch, "") == ""
-end
-
-local function is_cut(line)
-  return line:find("%d+ more line") ~= nil
-    or line:find("… ", 1, true) ~= nil
-    or line:find("to expand", 1, true) ~= nil
-    or line:find("…$") ~= nil
-end
-
-local function footer_fits(line, kind)
-  local low = line:lower()
-  if not low:find("esc to cancel", 1, true) then return false end
-  if kind == "permission" then
-    return low:find("to amend", 1, true) ~= nil or low:find("enter to confirm", 1, true) ~= nil
-  end
-  return kind == "question"
-    and low:find("enter to select", 1, true) ~= nil
-    and low:find("to switch", 1, true) == nil
-    and low:find("to toggle", 1, true) == nil
-end
-
-local function read_option(line)
-  local space, n, label = line:match("^( *)(%d+)%. +(.+)$")
-  if n then return #space, tonumber(n), label, false end
-  space, n, label = line:match("^( *)" .. POINTER .. " (%d+)%. +(.+)$")
-  if n then return #space + 2, tonumber(n), label, true end
-end
-
---- Strictly parse Claude Code's numbered permission/question prompt from terminal text.
-function M.read_choice_prompt(screen, kind)
-  if kind ~= "permission" and kind ~= "question" then return nil end
-  local lines = {}
-  for line in (tostring(screen or "") .. "\n"):gmatch("([^\n]*)\n") do
-    lines[#lines + 1] = (line:gsub("%s+$", ""))
-  end
-  while #lines > 0 and lines[#lines] == "" do
-    lines[#lines] = nil
-  end
-  local last, first = #lines, nil
-  if last == 0 or not footer_fits(lines[last], kind) then return nil end
-  for i = last, 1, -1 do
-    if #lines[i] >= 20 * #RULE and only(lines[i], RULE) then
-      first = i
-      break
-    end
-  end
-  if not first then return nil end
-  for i = first, last do
-    if lines[i]:find("%c") or is_cut(lines[i]) then return nil end
-  end
-
-  local options, column, pointed, below, at = {}, nil, 0, {}, last - 1
-  while at > first do
-    local line = lines[at]
-    local col, n, label, on = read_option(line)
-    if n and (not column or col == column) then
-      column = col
-      if (#options > 0 and n ~= options[1].n - 1) or n > 9 or n < 1 then return nil end
-      for _, more in ipairs(below) do
-        if #more:match("^ *") < column + 3 then return nil end
-      end
-      if label:find("^%[.?.?.?%]") then return nil end
-      local option = { n = n, label = label, more = {}, selected = on }
-      for i, more in ipairs(below) do
-        option.more[i] = more:match("^ *(.*)")
-      end
-      local words = label:lower()
-      option.own = kind == "question"
-        and (words:find("^type something") or words:find("^other") or words:find("^chat about")) ~= nil
-      table.insert(options, 1, option)
-      below, pointed = {}, pointed + (on and 1 or 0)
-      if n == 1 then break end
-    elseif line ~= "" then
-      table.insert(below, 1, line)
-    end
-    at = at - 1
-  end
-  if #options < 2 or options[1].n ~= 1 or pointed ~= 1 then return nil end
-
-  at = at - 1
-  while at > first and lines[at] == "" do
-    at = at - 1
-  end
-  local q_lines = {}
-  while at > first and lines[at] ~= "" and not only(lines[at], DASHES) do
-    table.insert(q_lines, 1, lines[at]:match("^ *(.*)"))
-    at = at - 1
-  end
-  local asked = table.concat(q_lines, " ")
-  if asked == "" or (kind == "permission" and not asked:find("%?$")) then return nil end
-
-  local what, said = {}, 0
-  for i = first + 1, at do
-    local line = lines[i]
-    if only(line, DASHES) then line = "" end
-    if line ~= "" then said = said + 1 end
-    if line ~= "" or (#what > 0 and what[#what] ~= "") then
-      what[#what + 1] = (line:gsub("^ ", ""))
-    end
-  end
-  while #what > 0 and what[#what] == "" do
-    what[#what] = nil
-  end
-  if said < (kind == "permission" and 2 or 1) then return nil end
-  if kind == "question" and (what[1]:find("Submit", 1, true) or what[1]:find("←", 1, true)) then
-    return nil
-  end
-  what[1] = what[1]:gsub("%s%s%s+ctrl%+.*$", "")
-  return {
-    kind = kind,
-    text = table.concat(lines, "\n", first, last),
-    what = what,
-    question = asked,
-    options = options,
-  }
-end
-
-function M.same_prompt(a, b)
-  return a ~= nil and b ~= nil and a.kind == b.kind and a.at == b.at and a.text == b.text
-end
-
-function M.classify_pane(pane, now, stale_seconds)
-  stale_seconds = stale_seconds or (M.DEFAULT_STALE_DAYS * 86400)
-  if pane.other then return "quiet", "other" end
-  local has_bg = type(pane.background_tasks) == "table" and #pane.background_tasks > 0
-  if pane.state == "working" then
-    return "working", has_bg and "background" or "working"
-  end
-  if pane.state == "limit_hit" then return "needs_you", "limit_hit" end
-  if pane.state == "blocked" or pane.state == "error" then
-    return "needs_you", (pane.kind and pane.kind ~= "" and pane.kind or pane.state)
-  end
-  local updated = pane.updated_epoch or 0
-  local is_stale = updated > 0 and now >= updated and (now - updated) > stale_seconds
-  if is_stale then
-    return has_bg and "working" or "quiet", has_bg and "background" or "stale"
-  end
-  if pane.choice then return "needs_you", pane.choice.kind or "permission" end
-  if pane.ask_reason then return "needs_you", pane.ask_reason end
-  if has_bg then return "working", "background" end
-  return "quiet", pane.state or "idle"
-end
-
-function M.sort_panes(panes)
-  table.sort(panes, function(a, b)
-    local ga, gb = BUCKET_ORDER[a.bucket] or 9, BUCKET_ORDER[b.bucket] or 9
-    if ga ~= gb then return ga < gb end
-    local oa, ob = a.other and 1 or 0, b.other and 1 or 0
-    if oa ~= ob then return oa < ob end
-    local ua, ub = a.updated_epoch or 0, b.updated_epoch or 0
-    if ua ~= ub then return ua > ub end
-    if a.session_id ~= b.session_id then return tostring(a.session_id) < tostring(b.session_id) end
-    return tostring(a.block_id) < tostring(b.block_id)
-  end)
-  return panes
-end
-
---- Compute delta + away-note summary between a previous view and current panes.
-function M.compute_away_delta(prev_panes, cur_panes, prev_ts, now, away_min_seconds)
-  away_min_seconds = away_min_seconds ~= nil and away_min_seconds or M.DEFAULT_AWAY_MIN_SECONDS
-  if type(prev_ts) ~= "number" or prev_ts > now then
-    return nil, nil
-  end
-  local elapsed = now - prev_ts
-  prev_panes = type(prev_panes) == "table" and prev_panes or {}
-
-  local finished, needs_you, cur_keys = {}, {}, {}
-  for _, pane in ipairs(cur_panes) do
-    local key = tostring(pane.session_id) .. "|" .. tostring(pane.block_id)
-    cur_keys[key] = true
-    local prev = prev_panes[key]
-    local prev_bucket = prev and prev.bucket or nil
-    local prev_reason = prev and prev.reason or nil
-    local prev_updated = prev and prev.updated_epoch or 0
-    local cur_updated = pane.updated_epoch or 0
-    local summary = {
-      session_id = pane.session_id,
-      block_id = pane.block_id,
-      harness = pane.harness,
-      repo = pane.repo,
-      branch = pane.branch,
-      reason = pane.reason,
-    }
-    if pane.bucket == "needs_you" then
-      local entered = prev_bucket ~= "needs_you"
-      local refreshed = cur_updated > prev_ts and cur_updated > prev_updated
-      local reason_changed = prev ~= nil and prev_reason ~= pane.reason
-      if entered or refreshed or reason_changed then
-        needs_you[#needs_you + 1] = summary
-      end
-    elseif pane.bucket == "quiet" and not pane.other then
-      local from_work = prev_bucket == "working"
-      local done_away = cur_updated > prev_ts and (prev_bucket ~= "quiet" or cur_updated > prev_updated)
-      if from_work or done_away then
-        finished[#finished + 1] = summary
-      end
-    end
-  end
-
-  local gone_keys = {}
-  for key, prev in pairs(prev_panes) do
-    if not cur_keys[key] and type(prev) == "table" and prev.bucket == "working" and not prev.other then
-      gone_keys[#gone_keys + 1] = key
-    end
-  end
-  table.sort(gone_keys)
-  for _, key in ipairs(gone_keys) do
-    local prev = prev_panes[key]
-    finished[#finished + 1] = {
-      session_id = prev.session_id,
-      block_id = prev.block_id,
-      harness = prev.harness or "unknown",
-      repo = nil,
-      branch = nil,
-      reason = "exited",
-    }
-  end
-
-  local delta = {
-    elapsed_s = math.floor(elapsed),
-    finished_count = #finished,
-    needs_you_count = #needs_you,
-    finished = finished,
-    needs_you = needs_you,
-  }
-
-  local away_note = nil
-  if elapsed >= away_min_seconds and (#finished > 0 or #needs_you > 0) then
-    local parts = {}
-    if #finished > 0 then
-      parts[#parts + 1] = #finished .. " finished"
-    end
-    if #needs_you > 0 then
-      parts[#parts + 1] = #needs_you .. (#needs_you == 1 and " needs you" or " need you")
-    end
-    away_note = {
-      text = table.concat(parts, ", "),
-      away_for = M.format_age(elapsed),
-      elapsed_s = math.floor(elapsed),
-      finished_count = #finished,
-      needs_you_count = #needs_you,
-    }
-  end
-  return delta, away_note
-end
-
-function M.snapshot_panes_index(panes)
-  local idx = {}
-  for _, pane in ipairs(panes) do
-    local key = tostring(pane.session_id) .. "|" .. tostring(pane.block_id)
-    idx[key] = {
-      session_id = pane.session_id,
-      block_id = pane.block_id,
-      bucket = pane.bucket,
-      reason = pane.reason,
-      harness = pane.harness,
-      other = pane.other or false,
-      updated_epoch = pane.updated_epoch or 0,
-    }
-  end
-  return idx
-end
+local PROC_HARNESS_FIELDS = { "script", "argv0", "invoked_path", "name", "path" }
+local OPEN_URL_METHODS = { "ui.open_url", "system.open_url" }
 
 local function is_method_not_found(err)
   local s = tostring(err or ""):lower()
@@ -1020,8 +116,8 @@ local function extract_process_info(proc_doc, root_pid)
   local harness, cwd = nil, nil
   for _, node in ipairs(nodes) do
     if not harness then
-      for _, field in ipairs({ "script", "argv0", "invoked_path", "name", "path" }) do
-        local h = M.normalize_harness(node[field])
+      for i = 1, #PROC_HARNESS_FIELDS do
+        local h = M.normalize_harness(node[PROC_HARNESS_FIELDS[i]])
         if h then
           harness = h
           break
@@ -1067,7 +163,7 @@ local function tail_utf8_slice(content, max_bytes)
   return tail
 end
 
-local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache, attached_sessions, tail_cache)
+local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache, wt_config_cache, attached_sessions, tail_cache)
   local bid = blk.block_id
   local status = terminal_call(rex_api, sid, bid, "program_status", {}, attached_sessions)
   local proc = terminal_call(rex_api, sid, bid, "process", {}, attached_sessions)
@@ -1093,7 +189,7 @@ local function inspect_triage_pane(rex_api, sess, blk, sid, include_all, now, st
   local pane_state = osc_state or (proc_harness and "working" or "idle")
   local cache_key = tostring(sid) .. "|" .. tostring(bid)
 
-  local wt = M.resolve_worktree(cwd or "", wt_cache)
+  local wt = M.resolve_worktree(cwd or "", wt_cache, wt_config_cache)
   local choice, ask_reason, ask_text = nil, nil, nil
   local reset_epoch, reset_at = nil, nil
   local pane_url, url_kind, pr_number = M.extract_pr_ci_url(osc_msg, wt.repo_slug)
@@ -1252,13 +348,18 @@ function M.gather_triage(rex_api, opts, state)
   end
   if type(state.wt_cache) ~= "table" or (now - (state.wt_cache_at or 0)) >= 30 then
     state.wt_cache = {}
+    state.wt_config_cache = {}
     state.wt_cache_at = now
+  elseif type(state.wt_config_cache) ~= "table" then
+    state.wt_config_cache = {}
   end
   if type(state.tail_cache) ~= "table" then
     state.tail_cache = {}
   end
   local active_sids = {}
+  local active_pane_keys = {}
   local wt_cache = state.wt_cache
+  local wt_config_cache = state.wt_config_cache
   local tail_cache = opts.use_tail_cache == false and nil or state.tail_cache
   local panes = {}
   for _, sess in ipairs(ls.sessions) do
@@ -1278,8 +379,9 @@ function M.gather_triage(rex_api, opts, state)
         if type(blk) == "table" and type(blk.block_id) == "string"
           and (blk.creator_name == nil or blk.creator_name == "com.superlogical.terminal")
         then
+          active_pane_keys[tostring(sid) .. "|" .. tostring(blk.block_id)] = true
           local pane = inspect_triage_pane(
-            rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache, state.attached_sessions, tail_cache
+            rex_api, sess, blk, sid, include_all, now, stale_seconds, wt_cache, wt_config_cache, state.attached_sessions, tail_cache
           )
           if pane then
             panes[#panes + 1] = pane
@@ -1291,6 +393,13 @@ function M.gather_triage(rex_api, opts, state)
   for sid in pairs(state.attached_sessions) do
     if not active_sids[sid] then
       state.attached_sessions[sid] = nil
+    end
+  end
+  if type(state.tail_cache) == "table" then
+    for key in pairs(state.tail_cache) do
+      if not active_pane_keys[key] then
+        state.tail_cache[key] = nil
+      end
     end
   end
 
@@ -1578,8 +687,8 @@ function M.open_url(rex_api, data)
     return { ok = false, result = "failed", reason = clean(err or res or "open_url failed"), url = url }
   end
   if type(rex_api.call) == "function" then
-    for _, method in ipairs({ "ui.open_url", "system.open_url" }) do
-      local ok_r, err_r = rex_api.call(method, { url = url })
+    for i = 1, #OPEN_URL_METHODS do
+      local ok_r, err_r = rex_api.call(OPEN_URL_METHODS[i], { url = url })
       if ok_r then
         return { ok = true, result = "opened", url = url }
       end
