@@ -8,7 +8,11 @@ local M = {}
 M.version = "0.0.0"
 
 local VALID_SHELLS = { bash = true, zsh = true, fish = true }
-local triage_state = {}
+local RC_FILES = {
+  bash = "~/.bashrc",
+  zsh = "${ZDOTDIR:-~}/.zshrc",
+  fish = "${XDG_CONFIG_HOME:-~/.config}/fish/config.fish",
+}
 
 -- Unlike bash and zsh, fish treats \\ and \' as escapes inside single quotes.
 local function shell_quote(value, shell)
@@ -18,22 +22,61 @@ local function shell_quote(value, shell)
   return "'" .. value:gsub("'", "'\\''") .. "'"
 end
 
+local function normalize_dir(dir)
+  if type(dir) ~= "string" or dir == "" then
+    return nil
+  end
+  if dir:match("^/+$") then
+    return "/"
+  end
+  return (dir:gsub("/+$", ""))
+end
+
+local function join_path(base, rel)
+  if not base or base == "" then
+    return rel
+  end
+  if base == "/" then
+    return "/" .. rel
+  end
+  return base .. "/" .. rel
+end
+
+local function parse_shell(args)
+  local shell
+  if type(args) == "table" then
+    shell = args.shell
+  end
+  if shell == nil or shell == "" then
+    shell = "zsh"
+  end
+  if not VALID_SHELLS[shell] then
+    error("unsupported shell '" .. tostring(shell) .. "': expected bash, zsh, or fish", 0)
+  end
+  return shell
+end
+
 -- The checkout this file was loaded from, for callers that pass neither ctx nor opts.dir.
 local function own_root()
-  return debug.getinfo(1, "S").source:match("^@?(/.*)/lua/rex_status/init%.lua$")
+  return normalize_dir(debug.getinfo(1, "S").source:match("^@?(/.*)/lua/rex_status/init%.lua$"))
 end
 
 local function resolve_root(opts, ctx)
   if type(ctx) == "table" then
-    if type(ctx.module_dir) == "string" and ctx.module_dir ~= "" then
-      return ctx.module_dir
+    local mod_dir = normalize_dir(ctx.module_dir)
+    if mod_dir then
+      return mod_dir
     end
-    if type(ctx.dir) == "string" and ctx.dir ~= "" then
-      return ctx.dir
+    local ctx_dir = normalize_dir(ctx.dir)
+    if ctx_dir then
+      return ctx_dir
     end
   end
-  if type(opts) == "table" and type(opts.dir) == "string" and opts.dir ~= "" then
-    return opts.dir
+  if type(opts) == "table" then
+    local opt_dir = normalize_dir(opts.dir)
+    if opt_dir then
+      return opt_dir
+    end
   end
   return own_root()
 end
@@ -45,34 +88,99 @@ end
 function M.setup(opts, ctx)
   opts = type(opts) == "table" and opts or {}
   local root = resolve_root(opts, ctx)
+  local triage_state = type(opts.triage_state) == "table" and opts.triage_state or {}
 
   rex.action({
     name = "rex_status_info",
     title = "Rex Status: Show Shell Setup",
     category = "Status",
-    description = "Return the rex-status version, resolved plugin paths, and shell source snippet without writing files.",
-    keywords = "rex status shell wrapper bellwether setup",
+    description = "Return the rex-status version, resolved plugin paths, CLI tool paths, and shell source snippet without writing files.",
+    keywords = "rex status shell wrapper bellwether setup presets tools",
     args = { shell = "string?" },
     run = function(_, args)
       -- Rex 1.0.1 does not type-check --args JSON, so shell can be a number or boolean here.
-      local shell
-      if type(args) == "table" then
-        shell = args.shell
-      end
-      if shell == nil or shell == "" then
-        shell = "zsh"
-      end
-      if not VALID_SHELLS[shell] then
-        error("unsupported shell '" .. tostring(shell) .. "': expected bash, zsh, or fish", 0)
-      end
+      local shell = parse_shell(args)
       local script_rel = "shell/rex-status." .. shell
-      local script_path = root and (root .. "/" .. script_rel) or script_rel
+      local script_path = join_path(root, script_rel)
+      local bin_dir = join_path(root, "bin")
       return {
         version = M.version,
         plugin_dir = root,
-        bin_dir = root and (root .. "/bin") or "bin",
+        bin_dir = bin_dir,
         shell_script = script_path,
+        rc_file = RC_FILES[shell],
+        presets_file = join_path(root, "presets/presets.toml"),
+        shims_installer = join_path(root, "shell/install-shims.sh"),
+        tools = {
+          ci_wait = join_path(bin_dir, "ci-wait"),
+          ci_wait_jobs = join_path(bin_dir, "ci-wait-jobs"),
+          rex_omni = join_path(bin_dir, "rex-omni"),
+          rex_pigeon_status = join_path(bin_dir, "rex-pigeon-status"),
+        },
         source_line = "source " .. shell_quote(script_path, shell),
+      }
+    end,
+  })
+
+  rex.action({
+    name = "rex_status_shims_info",
+    title = "Rex Status: Show Non-Interactive PATH Shim Setup",
+    category = "Status",
+    description = "Return the non-interactive PATH shim install command and shell PATH snippet without writing files.",
+    keywords = "rex status shims path non-interactive agent bellwether install",
+    args = {
+      shell = "string?",
+      destination = "string?",
+    },
+    run = function(_, args)
+      local shell = parse_shell(args)
+      local installer = join_path(root, "shell/install-shims.sh")
+      local raw_dest = type(args) == "table" and args.destination or nil
+      if raw_dest ~= nil and type(raw_dest) ~= "string" then
+        error("invalid destination: expected string", 0)
+      end
+      local custom_dest = nil
+      if type(raw_dest) == "string" and raw_dest ~= "" then
+        if raw_dest:find("[%z\r\n]") then
+          error("invalid destination: control characters are not allowed", 0)
+        end
+        custom_dest = normalize_dir(raw_dest)
+      end
+
+      local shims_dir
+      local bin_dir
+      local install_cmd
+      local path_line
+      if custom_dest then
+        shims_dir = custom_dest
+        bin_dir = join_path(custom_dest, "bin")
+        install_cmd = shell_quote(installer, shell) .. " " .. shell_quote(custom_dest, shell)
+        if shell == "fish" then
+          path_line = "fish_add_path --prepend " .. shell_quote(bin_dir, "fish")
+        else
+          path_line = "export PATH=" .. shell_quote(bin_dir, shell) .. ':"$PATH"'
+        end
+      else
+        install_cmd = shell_quote(installer, shell)
+        if shell == "fish" then
+          shims_dir = "$HOME/.local/share/rex-status-shims"
+          bin_dir = shims_dir .. "/bin"
+          path_line = 'set -l _rex_shims (set -q XDG_DATA_HOME; and echo "$XDG_DATA_HOME"; or echo "$HOME/.local/share")/rex-status-shims/bin; fish_add_path --prepend "$_rex_shims"'
+        else
+          shims_dir = "${XDG_DATA_HOME:-$HOME/.local/share}/rex-status-shims"
+          bin_dir = shims_dir .. "/bin"
+          path_line = 'export PATH="${XDG_DATA_HOME:-$HOME/.local/share}/rex-status-shims/bin:$PATH"'
+        end
+      end
+
+      return {
+        version = M.version,
+        plugin_dir = root,
+        installer = installer,
+        shims_dir = shims_dir,
+        bin_dir = bin_dir,
+        install_command = install_cmd,
+        path_line = path_line,
       }
     end,
   })
