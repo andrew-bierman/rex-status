@@ -3833,6 +3833,163 @@ class ParallelIOTests(unittest.TestCase):
             self.assertEqual(pr_repos_3, {"o/active", "o/clean-proj"})
             self.assertNotIn("o/clean", pr_repos_3)
 
+    def test_resolve_worktree_repo_wt_cache_avoids_repeat_fs_walks_and_isolates_copies(self):
+        repo_dir = self.root / "cached-repo"
+        (repo_dir / ".git").mkdir(parents=True)
+        (repo_dir / ".git" / "HEAD").write_text("ref: refs/heads/feat/wt-cache\n", encoding="utf-8")
+        (repo_dir / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = git@github.com:andrew-bierman/rex-status.git\n',
+            encoding="utf-8",
+        )
+        sub_dir = repo_dir / "lua" / "rex_status"
+        sub_dir.mkdir(parents=True)
+
+        wt_cache: dict[str, dict] = {}
+        config_reads = 0
+        orig_read_origin = MOD._read_origin_slug_from_git_config
+
+        def counting_read(path):
+            nonlocal config_reads
+            config_reads += 1
+            return orig_read_origin(path)
+
+        with mock.patch.object(MOD, "_read_origin_slug_from_git_config", side_effect=counting_read):
+            first = MOD.resolve_worktree_repo(str(sub_dir), {}, wt_cache=wt_cache)
+            second = MOD.resolve_worktree_repo(str(sub_dir) + "/", {}, wt_cache=wt_cache)
+        self.assertEqual(config_reads, 1)
+        self.assertEqual(first["repo_slug"], "andrew-bierman/rex-status")
+        self.assertEqual(first["branch"], "feat/wt-cache")
+        self.assertEqual(second, first)
+        # Returned dict is a defensive copy so caller mutation cannot corrupt wt_cache.
+        first["branch"] = "mutated"
+        third = MOD.resolve_worktree_repo(str(sub_dir), {}, wt_cache=wt_cache)
+        self.assertEqual(third["branch"], "feat/wt-cache")
+
+    def test_run_plugin_health_checks_overlaps_lua_and_cli_probes(self):
+        init_lua = self.root / "init.lua"
+        init_lua.write_text('require("rex-markdown").setup{}\n', encoding="utf-8")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        cli_ok = bin_dir / "rex-omni"
+        cli_ok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cli_ok.chmod(0o700)
+
+        lua_entered = threading.Event()
+        cli_entered = threading.Event()
+        overlapped = False
+
+        def fake_lua(*_args, **_kwargs):
+            nonlocal overlapped
+            lua_entered.set()
+            if cli_entered.wait(timeout=0.5):
+                overlapped = True
+            return []
+
+        def fake_cli(*_args, **_kwargs):
+            nonlocal overlapped
+            cli_entered.set()
+            if lua_entered.wait(timeout=0.5):
+                overlapped = True
+            return None
+
+        with mock.patch.object(MOD, "_check_lua_plugins_isolated", side_effect=fake_lua), \
+             mock.patch.object(MOD, "_check_cli_plugin", side_effect=fake_cli):
+            failures = MOD.run_plugin_health_checks("rex", init_lua, bin_dir, self.root / "cache")
+        self.assertEqual(failures, [])
+        self.assertTrue(overlapped, "expected isolated Lua check and CLI smoke checks to run concurrently")
+
+    def test_main_overlaps_plugins_detector_with_evaluate_once(self):
+        state_dir = self.root / "overlap-state"
+        secret_file = self.root / "secret"
+        secret_file.write_text("s" * 32, encoding="utf-8")
+        os.chmod(secret_file, 0o600)
+
+        eval_entered = threading.Event()
+        plugins_entered = threading.Event()
+        overlapped = False
+
+        def fake_eval(*_args, **_kwargs):
+            nonlocal overlapped
+            eval_entered.set()
+            if plugins_entered.wait(timeout=0.5):
+                overlapped = True
+            return []
+
+        def fake_plugins(*_args, **_kwargs):
+            nonlocal overlapped
+            plugins_entered.set()
+            if eval_entered.wait(timeout=0.5):
+                overlapped = True
+            return []
+
+        with mock.patch.dict(os.environ, {"REX_PIGEON_DISABLE_QUOTAS": "1"}), \
+             mock.patch.object(MOD.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+             mock.patch.object(MOD, "evaluate_once", side_effect=fake_eval), \
+             mock.patch.object(MOD, "evaluate_plugins_health", side_effect=fake_plugins):
+            rc = MOD.main([
+                "--state-dir", str(state_dir),
+                "--secret-file", str(secret_file),
+                "--source-url", "https://pigeon.example.test/api/sources/x/y",
+                "--host", "testhost",
+                "--disable-board-starved",
+                "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(overlapped, "expected plugins_health detector to overlap with evaluate_once in main()")
+
+    def test_singleflight_never_deadlocks_on_detached_inflight_set(self):
+        # Regression test: when thread A writes an empty branch (""), pops its inflight set,
+        # and wakes threads B and C, B must insert into the live inflight map rather than a
+        # detached set ref so C never blocks forever.
+        missing_dir = str(self.root / "nonexistent-singleflight")
+        for _ in range(20):
+            git_cache: dict[str, tuple[str | None, str]] = {}
+            results = MOD._parallel_map(
+                lambda _: MOD._git_info_for_cwd(missing_dir, git_cache, need_branch=True),
+                range(8),
+                max_workers=8,
+            )
+            self.assertEqual(results, [(None, "")] * 8)
+        self.assertEqual(MOD._GIT_CACHE_INFLIGHT, {})
+
+        # Same invariant for resolve_worktree_repo wt_cache when the first probe fails.
+        repo_dir = self.root / "wt-retry-repo"
+        (repo_dir / ".git").mkdir(parents=True)
+        (repo_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (repo_dir / ".git" / "config").write_text(
+            '[remote "origin"]\n\turl = git@github.com:andrew-bierman/rex-status.git\n',
+            encoding="utf-8",
+        )
+        first_failed = False
+        orig_read = MOD._read_origin_slug_from_git_config
+
+        def flaky_read(path):
+            nonlocal first_failed
+            if not first_failed:
+                first_failed = True
+                time.sleep(0.01)
+                raise RuntimeError("transient read error")
+            return orig_read(path)
+
+        wt_cache: dict[str, dict] = {}
+        outcomes: list[object] = []
+
+        def run_one(_):
+            try:
+                return MOD.resolve_worktree_repo(str(repo_dir), {}, wt_cache=wt_cache)
+            except RuntimeError as err:
+                return err
+
+        with mock.patch.object(MOD, "_read_origin_slug_from_git_config", side_effect=flaky_read):
+            outcomes = MOD._parallel_map(run_one, range(6), max_workers=6)
+
+        errors = [o for o in outcomes if isinstance(o, RuntimeError)]
+        ok = [o for o in outcomes if isinstance(o, dict)]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(len(ok), 5)
+        self.assertTrue(all(item["repo_slug"] == "andrew-bierman/rex-status" for item in ok))
+        self.assertEqual(MOD._WT_CACHE_INFLIGHT, {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
