@@ -7,7 +7,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 trap 'exit 130' INT
 trap 'exit 143' TERM
 fail=0
-for part in hygiene.sh isolated-rex-test.py shell.sh ci-wait.sh rex-omni.py rex-pigeon-status.py presets.sh; do
+for part in hygiene.sh isolated-rex-test.py shell.sh ci-wait.sh ci-wait-jobs.py rex-omni.py rex-pigeon-status.py presets.sh; do
   echo "== $part"
   "$here/$part" || { echo "FAILED $part"; fail=1; }
 done

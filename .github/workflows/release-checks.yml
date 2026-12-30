@@ -50,6 +50,7 @@ jobs:
             bash tests/hygiene.sh
             python3 -I tests/isolated-rex-test.py
             bash tests/shell.sh
+            bash tests/doctor.sh
           BASH
 
   unit-python:
@@ -67,6 +68,7 @@ jobs:
             python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(p).read_bytes(), p, "exec") for p in sys.argv[1:]]' bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status tests/*.py
             python3 -I tests/rex-omni.py
             python3 -I tests/rex-pigeon-status.py
+            python3 -I tests/ci-wait-jobs.py
           BASH
 
   unit-presets:

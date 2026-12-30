@@ -7,6 +7,7 @@
 | `REX_STATUS_COMMANDS` | before sourcing or installing shims | Space-separated replacement allowlist. Default commands retain their subcommand rules |
 | `REX_STATUS=0` | before sourcing | Define no functions |
 | `REX_STATUS=0` or `BELLWETHER=0` | per command | Skip wrapping for that command |
+| `REX_STATUS_CI_WAIT_GRACE` | per `ci-wait` command | Longest wait, in whole seconds, for CI to start on a commit you just pushed. Default 30. `0` disables the wait |
 | `~/.config/bellwether/presets.toml` | file | Progress and prompt patterns. Copy of `presets/presets.toml` |
 
 The default Bash and shim allowlist lives in `shell/rex-status-policy.bash`.
@@ -58,3 +59,6 @@ bin/ci-wait run 4242 -R OWNER/REPO
 - The workflow record `ci/<workflow>` shows the completed/total job count and its percentage rounded down.
 - Job records use `ci/<workflow>/<job-id>` (up to 48 jobs in numeric ID order) and are cleared when the watch exits.
 - Python 3 enables job reporting; workflow watching and aggregate status still work without it. `bin/ci-wait pr` reports a single aggregate record, `ci/pr-<N>`.
+- `git push && bin/ci-wait` waits up to `REX_STATUS_CI_WAIT_GRACE` seconds until the pushed commit has a run, then watches the branch's newest run. `bin/ci-wait pr` waits for the PR to show that commit with at least one check. If nothing appears, for example because path filters skip CI, `ci-wait` says so on stderr and watches the branch's newest run or the PR's current checks.
+- That wait applies only when HEAD equals its upstream branch on a remote. It is skipped with a run ID, PR number, `-R` or `GH_REPO`, and when the branch has no upstream, tracks a local branch or has unpushed commits. `ci-wait` then watches the branch's newest run or the PR's current checks at once.
+- The wait never changes which run is watched. In a checkout that has not fetched newer commits of its branch, HEAD already has a run, so `ci-wait` does not wait and watches the newest run, as before.
