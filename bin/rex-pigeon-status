@@ -169,6 +169,9 @@ ASK_INTERROGATIVE_WORDS = frozenset(
     {"when", "once", "which", "what", "whether", "how", "where", "who"}
 )
 ASK_LEAD_VERBS = ("tell me", "let me know", "reply", "say")
+ASK_LEAD_VERB_PATTERNS = tuple(
+    (verb, re.compile(rf"\b{re.escape(verb)} (.*)")) for verb in ASK_LEAD_VERBS
+)
 RECAP_NEXT_PATTERNS = (
     re.compile(r"\bNext[:,]\s*"),
     re.compile(r";\s*next[:,]\s*", re.IGNORECASE),
@@ -189,6 +192,37 @@ CHROME_LINE_RE = re.compile(
 RULE_CHAR = "─"
 DASHES_CHAR = "╌"
 POINTER_CHAR = "❯"
+
+WHITESPACE_RE = re.compile(r"\s+")
+SENTENCE_END_RE = re.compile(r'[.!?]["\')]*\s+')
+SENTENCE_ABBREV_RE = re.compile(r"(?:e\.g\.|i\.e\.|\bvs\.)$", re.IGNORECASE)
+NON_USER_NEXT_STEP_RE = re.compile(r"^(?:i |i'|wait|nothing|none|the agent\b|claude )")
+LEADING_LOWER_WORD_RE = re.compile(r"([a-z]+)")
+WAITS_FOR_USER_RE = re.compile(r"^(.*?)waiting (on|for) your?\b")
+PREV_WORD_RE = re.compile(r"([a-z']+) $")
+TRAILING_QMARK_RE = re.compile(r'\?["\')]*$')
+STILL_OPEN_QUESTION_RE = re.compile(r"\bquestions?\b.*\bstill (?:open|stands?)\b")
+RECAP_TURN_OFF_RE = re.compile(r"\s*\(turn off recaps in /config\)\s*$")
+RECAP_NEXT_I_RE = re.compile(r"\bNext (?=I )")
+LEADING_TO_RE = re.compile(r"^to\s+")
+CODE_FENCE_RE = re.compile(r"^\s*```")
+HR_LINE_RE = re.compile(r"^\s*---+\s*$")
+MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+BLOCKQUOTE_RE = re.compile(r"^\s*>\s*")
+MD_HEADING_RE = re.compile(r"^\s*#+\s+(.*)")
+MD_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
+BANG_CMD_ITEM_RE = re.compile(r"^(?:•\s*)?!\s+\S")
+LEAD_COLON_OR_YOU_RE = re.compile(r"(?::|\byou)$", re.IGNORECASE)
+LEADING_BULLET_RE = re.compile(r"^•\s*")
+LEADING_LIST_MARKER_RE = re.compile(r"^(?:•\s*|\d+\.\s+)")
+BANG_CMD_CODE_RE = re.compile(r"^\s*(!\s+\S.*)$")
+BANG_CMD_TEXT_RE = re.compile(r"^(?:•\s*)?(!\s+\S.*)$")
+PROMPT_MORE_LINES_RE = re.compile(r"\d+ more line")
+PROMPT_OPTION_RE = re.compile(r"^( *)(\d+)\. +(.+)$")
+PROMPT_OPTION_SELECTED_RE = re.compile(rf"^( *){POINTER_CHAR} (\d+)\. +(.+)$")
+PROMPT_CHECKBOX_RE = re.compile(r"^\[.?.?.?\]")
+PROMPT_OWN_OPTION_RE = re.compile(r"^(?:type something|other|chat about)")
+PROMPT_CTRL_HINT_RE = re.compile(r"\s{3,}ctrl\+.*$")
 
 DEFAULT_PLUGINS_CHECK_INTERVAL_S = 600
 DEFAULT_PLUGINS_REMINDER_INTERVAL_S = 1800
@@ -596,31 +630,59 @@ def _parallel_map(fn, items, *, max_workers: int = DEFAULT_IO_WORKERS) -> list:
         return list(executor.map(fn, seq))
 
 
+def _fetch_blocks_rpcs_batch(
+    rex_bin: str,
+    block_pairs: list[tuple[str, str]],
+    *,
+    max_workers: int = DEFAULT_IO_WORKERS,
+) -> dict[tuple[str, str], tuple[dict | None, dict | None]]:
+    """Fetch program_status and process RPCs for all (session_id, block_id) pairs in one flat pool."""
+    unique_pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for pair in block_pairs:
+        if pair not in seen:
+            seen.add(pair)
+            unique_pairs.append(pair)
+    if not unique_pairs:
+        return {}
+
+    workers = max(1, min(max_workers, len(unique_pairs) * 2))
+    ps_futures: dict[tuple[str, str], object] = {}
+    proc_futures: dict[tuple[str, str], object] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for sid, bid in unique_pairs:
+            payload = json.dumps({"block_id": bid, "args": {}})
+            ps_futures[(sid, bid)] = executor.submit(
+                run_rex_json,
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                sid,
+                "com.superlogical.terminal.program_status",
+                payload,
+            )
+            proc_futures[(sid, bid)] = executor.submit(
+                run_rex_json,
+                rex_bin,
+                "api",
+                "call",
+                "-s",
+                sid,
+                "com.superlogical.terminal.process",
+                payload,
+            )
+        return {
+            pair: (ps_futures[pair].result(), proc_futures[pair].result())
+            for pair in unique_pairs
+        }
+
+
 def _fetch_block_rpcs(rex_bin: str, session_id: str, block_id: str) -> tuple[dict | None, dict | None]:
     """Fetch program_status and process RPCs for one block concurrently."""
-    payload = json.dumps({"block_id": block_id, "args": {}})
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        ps_future = executor.submit(
-            run_rex_json,
-            rex_bin,
-            "api",
-            "call",
-            "-s",
-            session_id,
-            "com.superlogical.terminal.program_status",
-            payload,
-        )
-        proc_future = executor.submit(
-            run_rex_json,
-            rex_bin,
-            "api",
-            "call",
-            "-s",
-            session_id,
-            "com.superlogical.terminal.process",
-            payload,
-        )
-        return ps_future.result(), proc_future.result()
+    return _fetch_blocks_rpcs_batch(rex_bin, [(session_id, block_id)], max_workers=2)[
+        (session_id, block_id)
+    ]
 
 
 def capture_tail_in_memory(rex_bin: str, session_id: str, block_id: str) -> str:
@@ -882,12 +944,14 @@ def inspect_block(
     *,
     include_all_sessions: bool = False,
     allow_capture: bool = True,
-    rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = None,
+    prefetched_rpcs: tuple[dict | None, dict | None] | None = None,
 ) -> tuple[str, str, str | None] | None:
     """Inspect a single terminal block. Returns (harness, state, reset_at) or None."""
-    ps_doc, proc_doc = _fetch_block_rpcs(rex_bin, session_id, block_id)
-    if rpc_cache is not None:
-        rpc_cache[(session_id, block_id)] = (ps_doc, proc_doc)
+    ps_doc, proc_doc = (
+        prefetched_rpcs
+        if prefetched_rpcs is not None
+        else _fetch_block_rpcs(rex_bin, session_id, block_id)
+    )
     if ps_doc is None and proc_doc is None:
         return None
 
@@ -1004,6 +1068,11 @@ def inspect_session(
             return previous_entry.get("harness", "unknown"), "exited", None
         return None
 
+    block_rpcs = _fetch_blocks_rpcs_batch(
+        rex_bin,
+        [(session_id, blk["block_id"]) for blk in term_blocks],
+        max_workers=min(DEFAULT_IO_WORKERS, max(2, len(term_blocks) * 2)),
+    )
     raw_results = _parallel_map(
         lambda blk: inspect_block(
             rex_bin,
@@ -1014,6 +1083,7 @@ def inspect_session(
             now,
             include_all_sessions=include_all_sessions,
             allow_capture=allow_capture,
+            prefetched_rpcs=block_rpcs[(session_id, blk["block_id"])],
         ),
         term_blocks,
         max_workers=min(4, len(term_blocks)),
@@ -1130,21 +1200,24 @@ def evaluate_once(
     }
     state["sessions"] = tracked
     sessions_list = ls_doc["sessions"]
-    if not sessions_list and not tracked:
-        quotas: dict[str, tuple[float, int]] = {}
-    elif os.environ.get("REX_PIGEON_DISABLE_QUOTAS") == "1":
-        quotas = {}
-    else:
-        quotas = collect_quotas_cached(
-            now,
-            state_dir=state_dir,
-            ttl_s=quota_cache_ttl_s,
-            write_cache=write_quota_cache,
-        )
+    want_quotas = bool(
+        (sessions_list or tracked)
+        and os.environ.get("REX_PIGEON_DISABLE_QUOTAS") != "1"
+    )
 
     active_ids: set[str] = set()
     events: list[dict] = []
     if inspect_session is not _ORIGINAL_INSPECT_SESSION:
+        quotas: dict[str, tuple[float, int]] = (
+            collect_quotas_cached(
+                now,
+                state_dir=state_dir,
+                ttl_s=quota_cache_ttl_s,
+                write_cache=write_quota_cache,
+            )
+            if want_quotas
+            else {}
+        )
         target_sessions: list[tuple[str, dict | None]] = []
         for row in sessions_list:
             if not isinstance(row, dict):
@@ -1173,15 +1246,35 @@ def evaluate_once(
             target_sessions,
         )
     else:
-        session_entries, block_targets = _collect_terminal_blocks(
-            rex_bin, sessions_list, watch=watch
+        # Overlap quota collection with block listing and block RPCs so cold quota probes
+        # never delay Rex session inspection.
+        quota_exec = ThreadPoolExecutor(max_workers=1) if want_quotas else None
+        quota_fut = (
+            quota_exec.submit(
+                collect_quotas_cached,
+                now,
+                state_dir=state_dir,
+                ttl_s=quota_cache_ttl_s,
+                write_cache=write_quota_cache,
+            )
+            if quota_exec is not None
+            else None
         )
-        for sid, _label, _blocks in session_entries:
-            active_ids.add(sid)
+        try:
+            session_entries, block_targets = _collect_terminal_blocks(
+                rex_bin, sessions_list, watch=watch
+            )
+            for sid, _label, _blocks in session_entries:
+                active_ids.add(sid)
 
-        rpc_cache: dict[tuple[str, str], tuple[dict | None, dict | None]] | None = (
-            {} if (scan_cache is not None and not watch) else None
-        )
+            block_rpcs = _fetch_blocks_rpcs_batch(
+                rex_bin, [(target[0], target[2]) for target in block_targets]
+            )
+            quotas = quota_fut.result() if quota_fut is not None else {}
+        finally:
+            if quota_exec is not None:
+                quota_exec.shutdown(wait=True)
+
         block_results = _parallel_map(
             lambda target: inspect_block(
                 rex_bin,
@@ -1192,15 +1285,15 @@ def evaluate_once(
                 now,
                 include_all_sessions=include_all_sessions,
                 allow_capture=allow_capture,
-                rpc_cache=rpc_cache,
+                prefetched_rpcs=block_rpcs.get((target[0], target[2])),
             ),
             block_targets,
         )
-        if scan_cache is not None and not watch and rpc_cache is not None:
+        if scan_cache is not None and not watch:
             scan_cache["ls_doc"] = ls_doc
             scan_cache["session_entries"] = session_entries
             scan_cache["block_targets"] = block_targets
-            scan_cache["block_rpcs"] = rpc_cache
+            scan_cache["block_rpcs"] = block_rpcs
         by_session: dict[str, list[tuple[str, str, str | None] | None]] = {}
         for (sid, _slabel, _bid, _blabel), res in zip(block_targets, block_results):
             by_session.setdefault(sid, []).append(res)
@@ -2185,31 +2278,25 @@ def inspect_board_sessions(
 
     cached_rpcs = scan_cache.get("block_rpcs") if isinstance(scan_cache, dict) else None
     if isinstance(cached_rpcs, dict):
-        missing_targets = [
-            target for target in block_targets if (target[0], target[3]) not in cached_rpcs
+        missing_pairs = [
+            (target[0], target[3])
+            for target in block_targets
+            if (target[0], target[3]) not in cached_rpcs
         ]
-        fetched_missing = (
-            _parallel_map(
-                lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
-                missing_targets,
-            )
-            if missing_targets
-            else []
-        )
-        missing_map = {
-            (target[0], target[3]): res
-            for target, res in zip(missing_targets, fetched_missing)
-        }
+        missing_map = _fetch_blocks_rpcs_batch(rex_bin, missing_pairs)
         block_rpcs = [
             cached_rpcs.get((target[0], target[3]))
             or missing_map.get((target[0], target[3]), (None, None))
             for target in block_targets
         ]
     else:
-        block_rpcs = _parallel_map(
-            lambda target: _fetch_block_rpcs(rex_bin, target[0], target[3]),
-            block_targets,
+        fetched_map = _fetch_blocks_rpcs_batch(
+            rex_bin, [(target[0], target[3]) for target in block_targets]
         )
+        block_rpcs = [
+            fetched_map.get((target[0], target[3]), (None, None))
+            for target in block_targets
+        ]
 
     for (sid, session_label, sess_idle_epoch, bid, block_label), (ps_doc, proc_doc) in zip(
         block_targets, block_rpcs
@@ -2278,38 +2365,18 @@ def evaluate_board_starved(
     project_number: int = DEFAULT_PROJECT_NUMBER,
     project_owner: str = DEFAULT_BOARD_OWNER,
     scan_cache: dict | None = None,
+    prefetched_backlog: tuple[list[str], dict[str, int]] | None = None,
 ) -> list[dict]:
     """Evaluate portfolio backlog vs Rex workers and emit debounced rex.board.starved."""
-    portfolio = discover_portfolio_repos(
-        gh_bin,
-        project_owner,
-        repos,
-        discover_rex=discover_rex,
-        det_state=det_state,
-        now=now,
-        cache_ttl_s=cache_ttl_s,
-    )
-    if not portfolio:
-        return []
-
-    backlog_state = {"board_cache": det_state.get("board_cache")}
-    sessions_state = {
-        "block_idle_since": det_state.get("block_idle_since"),
-        "board_unreadable_polls": det_state.get("board_unreadable_polls"),
-    }
-    with ThreadPoolExecutor(max_workers=2) as exec_pool:
-        backlog_fut = exec_pool.submit(
-            collect_github_backlog,
-            gh_bin,
-            portfolio,
-            backlog_state,
-            now,
-            cache_ttl_s=cache_ttl_s,
-            project_number=project_number,
-            project_owner=project_owner,
-        )
-        board_fut = exec_pool.submit(
-            inspect_board_sessions,
+    if prefetched_backlog is not None:
+        portfolio, backlog = prefetched_backlog
+        if not portfolio:
+            return []
+        sessions_state = {
+            "block_idle_since": det_state.get("block_idle_since"),
+            "board_unreadable_polls": det_state.get("board_unreadable_polls"),
+        }
+        board = inspect_board_sessions(
             rex_bin,
             portfolio,
             sessions_state,
@@ -2318,10 +2385,49 @@ def evaluate_board_starved(
             idle_threshold_s,
             scan_cache=scan_cache,
         )
-        backlog = backlog_fut.result()
-        board = board_fut.result()
-    if "board_cache" in backlog_state and backlog_state["board_cache"] is not None:
-        det_state["board_cache"] = backlog_state["board_cache"]
+    else:
+        portfolio = discover_portfolio_repos(
+            gh_bin,
+            project_owner,
+            repos,
+            discover_rex=discover_rex,
+            det_state=det_state,
+            now=now,
+            cache_ttl_s=cache_ttl_s,
+        )
+        if not portfolio:
+            return []
+
+        backlog_state = {"board_cache": det_state.get("board_cache")}
+        sessions_state = {
+            "block_idle_since": det_state.get("block_idle_since"),
+            "board_unreadable_polls": det_state.get("board_unreadable_polls"),
+        }
+        with ThreadPoolExecutor(max_workers=2) as exec_pool:
+            backlog_fut = exec_pool.submit(
+                collect_github_backlog,
+                gh_bin,
+                portfolio,
+                backlog_state,
+                now,
+                cache_ttl_s=cache_ttl_s,
+                project_number=project_number,
+                project_owner=project_owner,
+            )
+            board_fut = exec_pool.submit(
+                inspect_board_sessions,
+                rex_bin,
+                portfolio,
+                sessions_state,
+                session_state,
+                now,
+                idle_threshold_s,
+                scan_cache=scan_cache,
+            )
+            backlog = backlog_fut.result()
+            board = board_fut.result()
+        if "board_cache" in backlog_state and backlog_state["board_cache"] is not None:
+            det_state["board_cache"] = backlog_state["board_cache"]
     if sessions_state.get("block_idle_since") is not None:
         det_state["block_idle_since"] = sessions_state["block_idle_since"]
     if "board_unreadable_polls" in sessions_state and sessions_state["board_unreadable_polls"] is not None:
@@ -2389,6 +2495,9 @@ def evaluate_board_starved(
         }
     )
     return [event]
+
+
+_ORIGINAL_EVALUATE_BOARD_STARVED = evaluate_board_starved
 
 
 def _sanitize_error_text(raw: str, max_len: int = 400) -> str:
@@ -3183,20 +3292,19 @@ def _clean_inline(text: object) -> str:
     """Collapse control chars and whitespace to single spaces."""
     if text is None:
         return ""
-    return re.sub(r"\s+", " ", CONTROL_CHARS_RE.sub(" ", str(text))).strip()
+    return WHITESPACE_RE.sub(" ", CONTROL_CHARS_RE.sub(" ", str(text))).strip()
 
 
 def _first_sentence(text: str) -> tuple[str, str]:
     """Split after the first sentence without breaking on e.g., i.e., vs., or decimals."""
     pos = 0
     while pos < len(text):
-        m = re.search(r'[.!?]["\')]*\s+', text[pos:])
+        m = SENTENCE_END_RE.search(text, pos)
         if not m:
             return text.strip(), ""
-        end_punct = pos + m.start() + 1
-        end_gap = pos + m.end()
-        before = text[:end_punct]
-        if not re.search(r"(?:e\.g\.|i\.e\.|\bvs\.)$", before, re.IGNORECASE):
+        end_punct = m.start() + 1
+        end_gap = m.end()
+        if not SENTENCE_ABBREV_RE.search(text, 0, end_punct):
             return _clean_inline(text[:end_gap]), _clean_inline(text[end_gap:])
         pos = end_gap
     return text.strip(), ""
@@ -3207,7 +3315,7 @@ def is_user_next_step(step: str) -> bool:
     s = _strip_inline_markdown(step).strip().lower()
     if not s:
         return False
-    if re.match(r"^(?:i |i'|wait|nothing|none|the agent\b|claude )", s):
+    if NON_USER_NEXT_STEP_RE.match(s):
         return False
     if s.startswith("it ") and not s.startswith("it needs"):
         return False
@@ -3218,12 +3326,12 @@ def _wants_user_word(s: str) -> bool:
     """Match implicit asks ('tell me which...', 'say go and I'll...') while ignoring offers."""
     if s.startswith("if ") or " if you tell me" in s or " will tell me" in s:
         return False
-    for verb in ASK_LEAD_VERBS:
-        m = re.search(rf"\b{re.escape(verb)} (.*)", s)
+    for verb, pat in ASK_LEAD_VERB_PATTERNS:
+        m = pat.search(s)
         if not m:
             continue
         rest = m.group(1)
-        word_m = re.match(r"([a-z]+)", rest)
+        word_m = LEADING_LOWER_WORD_RE.match(rest)
         if not word_m:
             continue
         word = word_m.group(1)
@@ -3236,13 +3344,13 @@ def _wants_user_word(s: str) -> bool:
 
 def _waits_for_user(s: str) -> bool:
     """Match 'still waiting on you' / 'is waiting for your approval', not descriptive prose."""
-    m = re.search(r"^(.*?)waiting (on|for) your?\b", s)
+    m = WAITS_FOR_USER_RE.search(s)
     if not m:
         return False
     before = m.group(1)
     if before == "":
         return True
-    prev_m = re.search(r"([a-z']+) $", before)
+    prev_m = PREV_WORD_RE.search(before)
     verb = prev_m.group(1) if prev_m else ""
     return verb in ("still", "is", "are") or verb.endswith("'s")
 
@@ -3252,7 +3360,7 @@ def sentence_asks_user(sentence: str) -> bool:
     s = _strip_inline_markdown(sentence).lower().replace("’", "'").lstrip(" \t•-*+")
     if not s:
         return False
-    if re.search(r'\?["\')]*$', s):
+    if TRAILING_QMARK_RE.search(s):
         return True
     if _wants_user_word(s):
         return True
@@ -3260,14 +3368,14 @@ def sentence_asks_user(sentence: str) -> bool:
         return True
     if _waits_for_user(s):
         return True
-    if re.search(r"\bquestions?\b.*\bstill (?:open|stands?)\b", s):
+    if STILL_OPEN_QUESTION_RE.search(s):
         return True
     return False
 
 
 def split_recap_step(text: str) -> tuple[str, str | None]:
     """Split a recap into (summary, next_step) or find an embedded asking sentence."""
-    cleaned = re.sub(r"\s*\(turn off recaps in /config\)\s*$", "", _clean_inline(text))
+    cleaned = RECAP_TURN_OFF_RE.sub("", _clean_inline(text))
     step: str | None = None
     what = cleaned
     m = None
@@ -3276,11 +3384,11 @@ def split_recap_step(text: str) -> tuple[str, str | None]:
         if m:
             break
     if not m:
-        m = re.search(r"\bNext (?=I )", cleaned)
+        m = RECAP_NEXT_I_RE.search(cleaned)
     if m:
         what = _clean_inline(cleaned[: m.start()])
         raw_step = cleaned[m.end() :].strip()
-        raw_step = re.sub(r"^to\s+", "", raw_step)
+        raw_step = LEADING_TO_RE.sub("", raw_step)
         if raw_step:
             step = raw_step[0].upper() + raw_step[1:]
     else:
@@ -3309,7 +3417,7 @@ def detect_ask_in_text(text: str) -> tuple[str, str] | None:
     blocks: list[str | dict] = []
     in_code: list[str] | None = None
     for line in raw_lines:
-        if re.match(r"^\s*```", line):
+        if CODE_FENCE_RE.match(line):
             if in_code is None:
                 in_code = []
                 blocks.append({"code": in_code})
@@ -3319,14 +3427,14 @@ def detect_ask_in_text(text: str) -> tuple[str, str] | None:
         if in_code is not None:
             in_code.append(CONTROL_CHARS_RE.sub("", line.replace("\t", "  ")))
             continue
-        if re.match(r"^\s*---+\s*$", line):
+        if HR_LINE_RE.match(line):
             continue
-        stripped = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", line).replace("~~", "")
-        stripped = re.sub(r"^\s*>\s*", "", stripped)
-        heading_m = re.match(r"^\s*#+\s+(.*)", stripped)
+        stripped = MD_LINK_RE.sub(r"\1", line).replace("~~", "")
+        stripped = BLOCKQUOTE_RE.sub("", stripped)
+        heading_m = MD_HEADING_RE.match(stripped)
         if heading_m:
             stripped = f"**{_strip_inline_markdown(heading_m.group(1)).strip()}**"
-        stripped = _clean_inline(re.sub(r"^\s*[-*+]\s+", "• ", stripped))
+        stripped = _clean_inline(MD_BULLET_RE.sub("• ", stripped))
         if stripped or (blocks and blocks[-1] != ""):
             blocks.append(stripped)
     while blocks and blocks[-1] == "":
@@ -3343,13 +3451,13 @@ def detect_ask_in_text(text: str) -> tuple[str, str] | None:
         if not isinstance(item, str) or not item:
             continue
         # Standalone '! command' lines are handled below rather than as prose sentences.
-        if re.match(r"^(?:•\s*)?!\s+\S", item):
+        if BANG_CMD_ITEM_RE.match(item):
             continue
         rest = item
         while rest:
             sent, rest = _first_sentence(rest)
             plain_sent = _strip_inline_markdown(sent)
-            is_qmark = bool(re.search(r'\?["\')]*$', plain_sent))
+            is_qmark = bool(TRAILING_QMARK_RE.search(plain_sent))
             if is_qmark or (not marked and sentence_asks_user(sent)):
                 question = sent
                 question_at = idx
@@ -3357,13 +3465,13 @@ def detect_ask_in_text(text: str) -> tuple[str, str] | None:
 
     if question is not None:
         plain_q = _strip_inline_markdown(question)
-        is_lead = (not marked) and bool(re.search(r"(?::|\byou)$", plain_q, re.IGNORECASE))
+        is_lead = (not marked) and bool(LEAD_COLON_OR_YOU_RE.search(plain_q))
         if is_lead and question_at + 1 < len(blocks):
             nxt_idx = question_at + 2 if blocks[question_at + 1] == "" and question_at + 2 < len(blocks) else question_at + 1
             nxt = blocks[nxt_idx]
             if isinstance(nxt, str) and nxt:
-                question = f"{question} {re.sub(r'^•\s*', '', nxt)}"
-        question = _clean_inline(re.sub(r"^(?:•\s*|\d+\.\s+)", "", question))
+                question = f"{question} {LEADING_BULLET_RE.sub('', nxt)}"
+        question = _clean_inline(LEADING_LIST_MARKER_RE.sub("", question))
         if question.count("**") % 2 == 1:
             question = question.replace("**", "")
         return ("question" if marked else "ask"), question
@@ -3381,11 +3489,11 @@ def detect_ask_in_text(text: str) -> tuple[str, str] | None:
         item = blocks[idx]
         if isinstance(item, dict) and item.get("code"):
             first_code = item["code"][0] if item["code"] else ""
-            cmd_m = re.match(r"^\s*(!\s+\S.*)$", first_code)
+            cmd_m = BANG_CMD_CODE_RE.match(first_code)
             if cmd_m:
                 return "bang_command", f"Run `{_clean_inline(cmd_m.group(1))}`"
         elif isinstance(item, str):
-            cmd_m = re.match(r"^(?:•\s*)?(!\s+\S.*)$", item)
+            cmd_m = BANG_CMD_TEXT_RE.match(item)
             if cmd_m:
                 return "bang_command", f"Run `{_clean_inline(cmd_m.group(1))}`"
 
@@ -3398,7 +3506,7 @@ def _only_char(line: str, ch: str) -> bool:
 
 def _prompt_line_is_cut(line: str) -> bool:
     return bool(
-        re.search(r"\d+ more line", line)
+        PROMPT_MORE_LINES_RE.search(line)
         or "… " in line
         or "to expand" in line
         or line.endswith("…")
@@ -3421,10 +3529,10 @@ def _prompt_footer_fits(line: str, kind: str) -> bool:
 
 
 def _parse_prompt_option(line: str) -> tuple[int, int, str, bool] | None:
-    m = re.match(r"^( *)(\d+)\. +(.+)$", line)
+    m = PROMPT_OPTION_RE.match(line)
     if m:
         return len(m.group(1)), int(m.group(2)), m.group(3), False
-    m = re.match(rf"^( *){POINTER_CHAR} (\d+)\. +(.+)$", line)
+    m = PROMPT_OPTION_SELECTED_RE.match(line)
     if m:
         return len(m.group(1)) + 2, int(m.group(2)), m.group(3), True
     return None
@@ -3489,12 +3597,10 @@ def parse_choice_prompt(screen_text: str, kind: str) -> dict | None:
                 lead_spaces = len(more_line) - len(more_line.lstrip(" "))
                 if lead_spaces < column + 3:
                     return None
-            if re.match(r"^\[.?.?.?\]", label):
+            if PROMPT_CHECKBOX_RE.match(label):
                 return None
             words = label.lower()
-            own = kind == "question" and bool(
-                re.match(r"^(?:type something|other|chat about)", words)
-            )
+            own = kind == "question" and bool(PROMPT_OWN_OPTION_RE.match(words))
             options.insert(
                 0,
                 {
@@ -3545,7 +3651,7 @@ def parse_choice_prompt(screen_text: str, kind: str) -> dict | None:
         return None
     if kind == "question" and ("Submit" in what[0] or "←" in what[0]):
         return None
-    what[0] = re.sub(r"\s{3,}ctrl\+.*$", "", what[0])
+    what[0] = PROMPT_CTRL_HINT_RE.sub("", what[0])
 
     prompt_text = "\n".join(lines[first : last + 1])
     return {
@@ -4012,13 +4118,13 @@ def collect_triage_snapshot(
         rex_bin, sessions_list, watch=watch
     )
 
-    block_rpcs = _parallel_map(
-        lambda target: _fetch_block_rpcs(rex_bin, target[0], target[2]),
-        block_targets,
+    block_rpcs_map = _fetch_blocks_rpcs_batch(
+        rex_bin, [(target[0], target[2]) for target in block_targets]
     )
 
     candidates: list[dict] = []
-    for (sid, session_label, bid, block_label), (ps_doc, proc_doc) in zip(block_targets, block_rpcs):
+    for sid, session_label, bid, block_label in block_targets:
+        ps_doc, proc_doc = block_rpcs_map.get((sid, bid), (None, None))
         cand = _build_triage_candidate(
             sid,
             session_label,
@@ -4033,7 +4139,60 @@ def collect_triage_snapshot(
         if cand is not None:
             candidates.append(cand)
 
-    def _enrich_candidate(cand: dict) -> dict:
+    # Flatten screen reads, tail captures, and unique worktree resolutions into one bounded pool.
+    unique_cwds: list[str] = []
+    seen_cwds: set[str] = set()
+    screen_indices: list[int] = []
+    tail_indices: list[int] = []
+    for idx, cand in enumerate(candidates):
+        cwd = cand["cwd"]
+        if isinstance(cwd, str) and cwd and cwd not in seen_cwds:
+            seen_cwds.add(cwd)
+            unique_cwds.append(cwd)
+        if allow_capture and cand["state"] != "working" and cand["state"] != "exited":
+            tail_indices.append(idx)
+            if (
+                cand["osc_state"] == "blocked"
+                and cand["harness"] == "claude-code"
+                and cand["osc_kind"] in ("permission", "question")
+            ):
+                screen_indices.append(idx)
+
+    total_io = len(unique_cwds) + len(screen_indices) + len(tail_indices)
+    screens_by_idx: dict[int, str] = {}
+    tails_by_idx: dict[int, str] = {}
+    wt_by_cwd: dict[str, dict] = {}
+    if total_io > 0:
+        workers = max(1, min(DEFAULT_IO_WORKERS, total_io))
+        with ThreadPoolExecutor(max_workers=workers) as io_exec:
+            wt_futs = {
+                cwd: io_exec.submit(
+                    resolve_worktree_repo, cwd, git_cache, wt_cache=wt_cache
+                )
+                for cwd in unique_cwds
+            }
+            screen_futs = {
+                idx: io_exec.submit(
+                    _read_screen_text, rex_bin, candidates[idx]["sid"], candidates[idx]["bid"]
+                )
+                for idx in screen_indices
+            }
+            tail_futs = {
+                idx: io_exec.submit(
+                    capture_tail_in_memory, rex_bin, candidates[idx]["sid"], candidates[idx]["bid"]
+                )
+                for idx in tail_indices
+            }
+            for cwd, fut in wt_futs.items():
+                wt_by_cwd[cwd] = fut.result()
+            for idx, fut in screen_futs.items():
+                screens_by_idx[idx] = fut.result()
+            for idx, fut in tail_futs.items():
+                tails_by_idx[idx] = fut.result()
+
+    empty_wt = resolve_worktree_repo(None, git_cache, wt_cache=wt_cache)
+    panes: list[dict] = []
+    for idx, cand in enumerate(candidates):
         sid = cand["sid"]
         bid = cand["bid"]
         harness = cand["harness"]
@@ -4050,18 +4209,8 @@ def collect_triage_snapshot(
         tail_preview: str | None = None
 
         if allow_capture and state != "working" and state != "exited":
-            need_screen = (
-                osc_state == "blocked"
-                and harness == "claude-code"
-                and osc_kind in ("permission", "question")
-            )
-            if need_screen:
-                with ThreadPoolExecutor(max_workers=2) as io_exec:
-                    screen_f = io_exec.submit(_read_screen_text, rex_bin, sid, bid)
-                    tail_f = io_exec.submit(capture_tail_in_memory, rex_bin, sid, bid)
-                    screen = screen_f.result()
-                    tail = tail_f.result()
-                parsed = parse_choice_prompt(screen, osc_kind)
+            if idx in screens_by_idx:
+                parsed = parse_choice_prompt(screens_by_idx[idx], osc_kind)
                 if parsed is not None:
                     choice = {
                         "kind": parsed["kind"],
@@ -4075,8 +4224,7 @@ def collect_triage_snapshot(
                             parsed["text"],
                         ),
                     }
-            else:
-                tail = capture_tail_in_memory(rex_bin, sid, bid)
+            tail = tails_by_idx.get(idx, "")
             if tail:
                 tail_hash = compute_tail_hash(tail)
                 tail_preview = _extract_tail_preview(tail)
@@ -4092,7 +4240,8 @@ def collect_triage_snapshot(
         elif state != "working" and state != "limit_hit" and osc_state not in ("blocked", "error") and osc_msg:
             ask = detect_ask_in_text(osc_msg)
 
-        wt = resolve_worktree_repo(cand["cwd"], git_cache, wt_cache=wt_cache)
+        cwd = cand["cwd"]
+        wt = wt_by_cwd[cwd] if isinstance(cwd, str) and cwd in wt_by_cwd else empty_wt
         is_other = harness == "unknown"
 
         bucket, reason = classify_triage_pane(
@@ -4116,38 +4265,38 @@ def collect_triage_snapshot(
             and harness not in ("opencode",)
         )
 
-        return {
-            "session_id": sid,
-            "session_label": cand["session_label"],
-            "block_id": bid,
-            "block_label": cand["block_label"],
-            "harness": harness,
-            "pid": cand["pid"],
-            "bucket": bucket,
-            "state": state,
-            "osc_state": osc_state,
-            "reason": reason,
-            "ask": (
-                choice["question"]
-                if choice
-                else (ask[1] if ask else (osc_msg if bucket == "needs_you" and osc_msg else None))
-            ),
-            "choice": choice,
-            "background_tasks": cand["background_tasks"],
-            "repo": wt["repo"],
-            "repo_slug": wt["repo_slug"],
-            "branch": wt["branch"],
-            "is_worktree": wt["is_worktree"],
-            "updated_at": osc_updated_raw if isinstance(osc_updated_raw, str) else None,
-            "updated_epoch": cand["updated_epoch"],
-            "reset_at": reset_at,
-            "tail_hash": tail_hash,
-            "tail_preview": tail_preview,
-            "can_reply": can_reply,
-            "can_choose": can_choose,
-        }
-
-    panes = _parallel_map(_enrich_candidate, candidates)
+        panes.append(
+            {
+                "session_id": sid,
+                "session_label": cand["session_label"],
+                "block_id": bid,
+                "block_label": cand["block_label"],
+                "harness": harness,
+                "pid": cand["pid"],
+                "bucket": bucket,
+                "state": state,
+                "osc_state": osc_state,
+                "reason": reason,
+                "ask": (
+                    choice["question"]
+                    if choice
+                    else (ask[1] if ask else (osc_msg if bucket == "needs_you" and osc_msg else None))
+                ),
+                "choice": choice,
+                "background_tasks": cand["background_tasks"],
+                "repo": wt["repo"],
+                "repo_slug": wt["repo_slug"],
+                "branch": wt["branch"],
+                "is_worktree": wt["is_worktree"],
+                "updated_at": osc_updated_raw if isinstance(osc_updated_raw, str) else None,
+                "updated_epoch": cand["updated_epoch"],
+                "reset_at": reset_at,
+                "tail_hash": tail_hash,
+                "tail_preview": tail_preview,
+                "can_reply": can_reply,
+                "can_choose": can_choose,
+            }
+        )
 
     panes.sort(
         key=lambda p: (
@@ -4748,7 +4897,7 @@ def main(argv: list[str] | None = None) -> int:
             or bool(plugins_cfg.get("disabled", False))
         )
 
-        def _run_board_detector() -> list[dict]:
+        def _resolve_board_options() -> dict:
             gh_bin = (
                 args.gh_bin
                 or os.environ.get("REX_PIGEON_GH_BIN")
@@ -4763,23 +4912,63 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 board_repos = list(DEFAULT_BOARD_REPOS)
                 discover_rex = bool(board_cfg.get("discover_rex_repos", True))
-            idle_threshold_s = (
-                args.board_idle_threshold
-                if args.board_idle_threshold is not None
-                else _cfg_int(board_cfg, "idle_threshold_s", DEFAULT_BOARD_IDLE_THRESHOLD_S)
+            return {
+                "gh_bin": gh_bin,
+                "repos": board_repos,
+                "discover_rex": discover_rex,
+                "idle_threshold_s": (
+                    args.board_idle_threshold
+                    if args.board_idle_threshold is not None
+                    else _cfg_int(board_cfg, "idle_threshold_s", DEFAULT_BOARD_IDLE_THRESHOLD_S)
+                ),
+                "debounce_s": (
+                    args.board_debounce
+                    if args.board_debounce is not None
+                    else _cfg_int(board_cfg, "debounce_s", DEFAULT_BOARD_DEBOUNCE_S)
+                ),
+                "cache_ttl_s": (
+                    args.board_cache_ttl
+                    if args.board_cache_ttl is not None
+                    else _cfg_int(board_cfg, "cache_ttl_s", DEFAULT_BOARD_CACHE_TTL_S)
+                ),
+                "project_number": _cfg_int(board_cfg, "project_number", DEFAULT_PROJECT_NUMBER),
+                "project_owner": str(board_cfg.get("project_owner") or DEFAULT_BOARD_OWNER),
+            }
+
+        def _prefetch_board_github(
+            opts: dict, gh_det_state: dict
+        ) -> tuple[list[str], dict[str, int]]:
+            portfolio = discover_portfolio_repos(
+                opts["gh_bin"],
+                opts["project_owner"],
+                opts["repos"],
+                discover_rex=opts["discover_rex"],
+                det_state=gh_det_state,
+                now=now,
+                cache_ttl_s=opts["cache_ttl_s"],
             )
-            board_debounce_s = (
-                args.board_debounce
-                if args.board_debounce is not None
-                else _cfg_int(board_cfg, "debounce_s", DEFAULT_BOARD_DEBOUNCE_S)
+            if not portfolio:
+                return [], {}
+            backlog = collect_github_backlog(
+                opts["gh_bin"],
+                portfolio,
+                gh_det_state,
+                now,
+                cache_ttl_s=opts["cache_ttl_s"],
+                project_number=opts["project_number"],
+                project_owner=opts["project_owner"],
             )
-            board_cache_ttl_s = (
-                args.board_cache_ttl
-                if args.board_cache_ttl is not None
-                else _cfg_int(board_cfg, "cache_ttl_s", DEFAULT_BOARD_CACHE_TTL_S)
-            )
-            project_number = _cfg_int(board_cfg, "project_number", DEFAULT_PROJECT_NUMBER)
-            project_owner = str(board_cfg.get("project_owner") or DEFAULT_BOARD_OWNER)
+            return portfolio, backlog
+
+        def _run_board_detector(
+            opts: dict,
+            prefetched_backlog: tuple[list[str], dict[str, int]] | None = None,
+            gh_det_state: dict | None = None,
+        ) -> list[dict]:
+            if gh_det_state is not None:
+                for k in ("board_cache", "discovered_repos"):
+                    if k in gh_det_state:
+                        det_state[k] = gh_det_state[k]
             board_det_state = {
                 k: det_state[k]
                 for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "discovered_repos")
@@ -4787,19 +4976,20 @@ def main(argv: list[str] | None = None) -> int:
             }
             evs = evaluate_board_starved(
                 str(rex_bin),
-                gh_bin,
+                opts["gh_bin"],
                 board_det_state,
                 state.get("sessions", {}),
                 host,
                 now,
-                repos=board_repos,
-                discover_rex=discover_rex,
-                idle_threshold_s=idle_threshold_s,
-                debounce_s=board_debounce_s,
-                cache_ttl_s=board_cache_ttl_s,
-                project_number=project_number,
-                project_owner=project_owner,
+                repos=opts["repos"],
+                discover_rex=opts["discover_rex"],
+                idle_threshold_s=opts["idle_threshold_s"],
+                debounce_s=opts["debounce_s"],
+                cache_ttl_s=opts["cache_ttl_s"],
+                project_number=opts["project_number"],
+                project_owner=opts["project_owner"],
                 scan_cache=scan_cache,
+                prefetched_backlog=prefetched_backlog,
             )
             for k in ("board_starved", "board_cache", "block_idle_since", "board_unreadable_polls", "discovered_repos"):
                 if k in board_det_state:
@@ -4862,16 +5052,33 @@ def main(argv: list[str] | None = None) -> int:
                 extra_cli_plugins=extra_cli_list,
             )
 
-        # Plugins health is independent of live session inspection, so overlap it with evaluate_once.
+        # Overlap independent background I/O (GitHub backlog + plugin health) with evaluate_once.
+        board_opts = _resolve_board_options() if not board_disabled else None
+        prefetch_board = (
+            board_opts is not None
+            and evaluate_board_starved is _ORIGINAL_EVALUATE_BOARD_STARVED
+        )
+        board_gh_state: dict = {}
+        if prefetch_board:
+            for k in ("board_cache", "discovered_repos"):
+                val = det_state.get(k)
+                if isinstance(val, dict):
+                    board_gh_state[k] = dict(val)
         plugins_det_state = (
             {"plugins_health": dict(det_state["plugins_health"])}
             if isinstance(det_state.get("plugins_health"), dict)
             else {}
         )
-        plugins_exec = ThreadPoolExecutor(max_workers=1) if not plugins_disabled else None
+        bg_workers = (1 if not plugins_disabled else 0) + (1 if prefetch_board else 0)
+        bg_exec = ThreadPoolExecutor(max_workers=bg_workers) if bg_workers > 0 else None
         plugins_fut = (
-            plugins_exec.submit(_run_plugins_detector, plugins_det_state)
-            if plugins_exec is not None
+            bg_exec.submit(_run_plugins_detector, plugins_det_state)
+            if bg_exec is not None and not plugins_disabled
+            else None
+        )
+        board_gh_fut = (
+            bg_exec.submit(_prefetch_board_github, board_opts, board_gh_state)
+            if bg_exec is not None and prefetch_board
             else None
         )
         try:
@@ -4889,9 +5096,16 @@ def main(argv: list[str] | None = None) -> int:
                 quota_cache_ttl_s=quota_cache_ttl_s,
                 write_quota_cache=not args.dry_run,
             )
-            if not board_disabled:
+            if board_opts is not None:
                 try:
-                    new_events.extend(_run_board_detector())
+                    prefetched = board_gh_fut.result() if board_gh_fut is not None else None
+                    new_events.extend(
+                        _run_board_detector(
+                            board_opts,
+                            prefetched_backlog=prefetched,
+                            gh_det_state=board_gh_state if board_gh_fut is not None else None,
+                        )
+                    )
                     det_dirty = True
                 except Exception as err:
                     print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
@@ -4904,8 +5118,8 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as err:
                     print(f"rex-pigeon-status: plugins_health error: {type(err).__name__}", file=sys.stderr)
         finally:
-            if plugins_exec is not None:
-                plugins_exec.shutdown(wait=True)
+            if bg_exec is not None:
+                bg_exec.shutdown(wait=True)
 
         if args.dry_run:
             for ev in new_events:
