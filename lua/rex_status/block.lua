@@ -73,11 +73,15 @@ function M.register(rex_api, settings)
       and cache.sq == sq
       and cache.sm == sm
     then
-      return cache.visible
+      return cache.visible, cache.pos_by_idx
     end
     local haystacks = sq ~= "" and ensure_search_haystacks(self, panes, snap_seq) or nil
     local visible = render.filter_panes(panes, bf, sq, rf, hf, hq, haystacks, ao)
     render.sort_visible_items(visible, sm, self.pinned)
+    local pos_by_idx = {}
+    for i = 1, #visible do
+      pos_by_idx[visible[i].orig_idx] = i
+    end
     self._visible_cache = {
       snap_seq = snap_seq,
       pin_seq = pin_seq,
@@ -89,8 +93,23 @@ function M.register(rex_api, settings)
       sq = sq,
       sm = sm,
       visible = visible,
+      pos_by_idx = pos_by_idx,
     }
-    return visible
+    return visible, pos_by_idx
+  end
+
+  local function cached_filter_values(self, field)
+    local snap_seq = self._snapshot_seq or 0
+    local fcache = self._filter_values_cache
+    if not fcache or fcache.snap_seq ~= snap_seq then
+      fcache = { snap_seq = snap_seq }
+      self._filter_values_cache = fcache
+    end
+    if fcache[field] == nil then
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      fcache[field] = render.collect_filter_values(panes, field)
+    end
+    return fcache[field]
   end
 
   local function current_plan(self, visible)
@@ -175,23 +194,37 @@ function M.register(rex_api, settings)
     return formatted
   end
 
+  local function select_idx(self, idx)
+    local panes = (self.snapshot and self.snapshot.panes) or {}
+    local pane = idx and panes[idx] or nil
+    if pane then
+      self.selected = idx
+      self.selected_key = render.pane_key(pane)
+    else
+      self.selected = 0
+      self.selected_key = nil
+    end
+  end
+
   local function clamp_selection(self)
-    local visible = current_visible(self)
+    local visible, pos_by_idx = current_visible(self)
     local count = #visible
     if count == 0 then
-      self.selected = 0
+      select_idx(self, 0)
       self.scroll_top = 1
-      return visible
+      return visible, pos_by_idx
     end
     local cur = self.selected or 0
-    for _, item in ipairs(visible) do
-      if item.orig_idx == cur then
-        return visible
+    if pos_by_idx[cur] then
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      if panes[cur] then
+        self.selected_key = render.pane_key(panes[cur])
       end
+      return visible, pos_by_idx
     end
-    self.selected = visible[1].orig_idx
+    select_idx(self, visible[1].orig_idx)
     self.scroll_top = 1
-    return visible
+    return visible, pos_by_idx
   end
 
   local function selected_pane_info(self)
@@ -246,9 +279,50 @@ function M.register(rex_api, settings)
       self._snapshot_seq = (self._snapshot_seq or 0) + 1
       self._tail_cache = {}
       self._row_cache = nil
+      self._filter_values_cache = nil
       self.last_error = nil
       self.last_refresh_at = triage.now_epoch(rex_api)
       self.last_refresh_ms = elapsed_ms
+
+      -- Preserve selection by stable session:block key and prune exited panes from pins/marks.
+      local live_keys = {}
+      local matched_idx = nil
+      local want_key = self.selected_key
+      local panes = snap.panes or {}
+      for i = 1, #panes do
+        local k = render.pane_key(panes[i])
+        live_keys[k] = true
+        if want_key and k == want_key then
+          matched_idx = i
+        end
+      end
+      if want_key then
+        self.selected = matched_idx or 0
+      end
+      if type(self.pinned) == "table" then
+        local pruned_pins = false
+        for k in pairs(self.pinned) do
+          if not live_keys[k] then
+            self.pinned[k] = nil
+            pruned_pins = true
+          end
+        end
+        if pruned_pins then
+          self._pin_seq = (self._pin_seq or 0) + 1
+        end
+      end
+      if type(self.marked) == "table" then
+        local pruned_marks = false
+        for k in pairs(self.marked) do
+          if not live_keys[k] then
+            self.marked[k] = nil
+            pruned_marks = true
+          end
+        end
+        if pruned_marks then
+          self._mark_seq = (self._mark_seq or 0) + 1
+        end
+      end
       clamp_selection(self)
     else
       self.last_error = "Unable to query Rex sessions"
@@ -285,6 +359,7 @@ function M.register(rex_api, settings)
   function TriageBlock:create()
     local interval = math.max(1, tonumber(settings.refresh_seconds) or 5)
     self.selected = 1
+    self.selected_key = nil
     self.scroll_top = 1
     self._last_page_size = 10
     self.bucket_filter = "all"
@@ -302,6 +377,7 @@ function M.register(rex_api, settings)
     self._plan_cache = nil
     self._bucket_bar_cache = nil
     self._row_cache = nil
+    self._filter_values_cache = nil
     self._search_haystacks = nil
     self._haystacks_seq = nil
     self._tail_cache = {}
@@ -583,14 +659,62 @@ function M.register(rex_api, settings)
       return
     end
 
-    local visible = current_visible(self)
+    local visible, pos_by_idx = current_visible(self)
     local vcount = #visible
-    local pos = 0
-    for i, item in ipairs(visible) do
-      if item.orig_idx == self.selected then
-        pos = i
-        break
+    local pos = pos_by_idx[self.selected or 0] or 0
+
+    local function jump_matching(predicate, direction, empty_notice, fallback_bucket)
+      local target_idx = nil
+      if direction > 0 then
+        local first_match, next_match = nil, nil
+        for i = 1, vcount do
+          local item = visible[i]
+          if predicate(item.pane) then
+            if not first_match then first_match = item.orig_idx end
+            if i > pos and not next_match then next_match = item.orig_idx end
+          end
+        end
+        target_idx = next_match or first_match
+      else
+        local last_match, prev_match = nil, nil
+        for i = vcount, 1, -1 do
+          local item = visible[i]
+          if predicate(item.pane) then
+            if not last_match then last_match = item.orig_idx end
+            if i < pos and not prev_match then prev_match = item.orig_idx end
+          end
+        end
+        target_idx = prev_match or last_match
       end
+      if target_idx then
+        select_idx(self, target_idx)
+        return
+      end
+      -- Fall back across all panes if the current bucket filter hid matching panes.
+      local panes = (self.snapshot and self.snapshot.panes) or {}
+      local fallback_idx = nil
+      if direction > 0 then
+        for i = 1, #panes do
+          if predicate(panes[i]) then fallback_idx = i; break end
+        end
+      else
+        for i = #panes, 1, -1 do
+          if predicate(panes[i]) then fallback_idx = i; break end
+        end
+      end
+      if not fallback_idx then
+        set_notice(self, empty_notice, false)
+        return
+      end
+      if fallback_bucket then
+        if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= fallback_bucket then
+          self.bucket_filter = fallback_bucket
+        end
+      elseif (self.bucket_filter or "all") ~= "all" then
+        self.bucket_filter = "all"
+      end
+      select_idx(self, fallback_idx)
+      clamp_selection(self)
     end
 
     if key == "?" then
@@ -614,22 +738,22 @@ function M.register(rex_api, settings)
       end
     elseif (key == "j" or key == "down") and vcount > 0 then
       local next_pos = math.min(vcount, math.max(1, pos) + 1)
-      self.selected = visible[next_pos].orig_idx
+      select_idx(self, visible[next_pos].orig_idx)
     elseif (key == "k" or key == "up") and vcount > 0 then
       local prev_pos = math.max(1, (pos > 0 and pos or 1) - 1)
-      self.selected = visible[prev_pos].orig_idx
+      select_idx(self, visible[prev_pos].orig_idx)
     elseif (key == "pagedown" or key == "pgdn" or key == "]") and vcount > 0 then
       local step = math.max(1, self._last_page_size or 10)
       local next_pos = math.min(vcount, math.max(1, pos) + step)
-      self.selected = visible[next_pos].orig_idx
+      select_idx(self, visible[next_pos].orig_idx)
     elseif (key == "pageup" or key == "pgup" or key == "[") and vcount > 0 then
       local step = math.max(1, self._last_page_size or 10)
       local prev_pos = math.max(1, (pos > 0 and pos or 1) - step)
-      self.selected = visible[prev_pos].orig_idx
+      select_idx(self, visible[prev_pos].orig_idx)
     elseif key == "home" and vcount > 0 then
-      self.selected = visible[1].orig_idx
+      select_idx(self, visible[1].orig_idx)
     elseif (key == "end" or key == "G") and vcount > 0 then
-      self.selected = visible[vcount].orig_idx
+      select_idx(self, visible[vcount].orig_idx)
     elseif BUCKET_BY_KEY[key] then
       local target_bucket = BUCKET_BY_KEY[key]
       if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= target_bucket then
@@ -638,7 +762,7 @@ function M.register(rex_api, settings)
       local panes = (self.snapshot and self.snapshot.panes) or {}
       for idx, pane in ipairs(panes) do
         if pane.bucket == target_bucket then
-          self.selected = idx
+          select_idx(self, idx)
           break
         end
       end
@@ -654,14 +778,26 @@ function M.register(rex_api, settings)
       self.alerts_only = not self.alerts_only
       clamp_selection(self)
       set_notice(self, self.alerts_only and "Alerts filter: limit/blocked/error only" or "Alerts filter off", false)
+    elseif key == "l" then
+      local pane = selected_pane_info(self)
+      local repo = pane and pane.repo or nil
+      if type(repo) ~= "string" or repo == "" then
+        set_notice(self, "Selected pane has no repository", true)
+      elseif (self.repo_filter or "all") == repo then
+        self.repo_filter = "all"
+        clamp_selection(self)
+        set_notice(self, "Cleared repo filter", false)
+      else
+        self.repo_filter = repo
+        clamp_selection(self)
+        set_notice(self, "Filtered to repo: " .. repo, false)
+      end
     elseif key == "R" then
-      local panes = (self.snapshot and self.snapshot.panes) or {}
-      local repos = render.collect_filter_values(panes, "repo")
+      local repos = cached_filter_values(self, "repo")
       self.repo_filter = render.cycle_in_list(repos, self.repo_filter or "all")
       clamp_selection(self)
     elseif key == "H" then
-      local panes = (self.snapshot and self.snapshot.panes) or {}
-      local harnesses = render.collect_filter_values(panes, "harness")
+      local harnesses = cached_filter_values(self, "harness")
       self.harness_filter = render.cycle_in_list(harnesses, self.harness_filter or "all")
       clamp_selection(self)
     elseif key == "P" then
@@ -711,45 +847,13 @@ function M.register(rex_api, settings)
       self.marked = {}
       self._mark_seq = (self._mark_seq or 0) + 1
     elseif key == "n" then
-      local panes = (self.snapshot and self.snapshot.panes) or {}
-      local cur = self.selected or 0
-      local first_match, next_match = nil, nil
-      for idx, pane in ipairs(panes) do
-        if pane.bucket == "needs_you" then
-          if not first_match then first_match = idx end
-          if idx > cur and not next_match then next_match = idx end
-        end
-      end
-      local target_idx = next_match or first_match
-      if not target_idx then
-        set_notice(self, "No panes need you", false)
-      else
-        if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= "needs_you" then
-          self.bucket_filter = "needs_you"
-        end
-        self.selected = target_idx
-        clamp_selection(self)
-      end
+      jump_matching(function(p) return p.bucket == "needs_you" end, 1, "No panes need you", "needs_you")
     elseif key == "N" then
-      local panes = (self.snapshot and self.snapshot.panes) or {}
-      local cur = self.selected or 0
-      local last_match, prev_match = nil, nil
-      for idx = #panes, 1, -1 do
-        if panes[idx].bucket == "needs_you" then
-          if not last_match then last_match = idx end
-          if idx < cur and not prev_match then prev_match = idx end
-        end
-      end
-      local target_idx = prev_match or last_match
-      if not target_idx then
-        set_notice(self, "No panes need you", false)
-      else
-        if (self.bucket_filter or "all") ~= "all" and self.bucket_filter ~= "needs_you" then
-          self.bucket_filter = "needs_you"
-        end
-        self.selected = target_idx
-        clamp_selection(self)
-      end
+      jump_matching(function(p) return p.bucket == "needs_you" end, -1, "No panes need you", "needs_you")
+    elseif key == "a" then
+      jump_matching(render.is_alert_pane, 1, "No active alert panes", nil)
+    elseif key == "A" then
+      jump_matching(render.is_alert_pane, -1, "No active alert panes", nil)
     elseif key == "/" then
       self.search_active = true
       self.show_help = false
@@ -1093,9 +1197,9 @@ function M.register(rex_api, settings)
     elseif self.search_active then
       footer = "type to filter  enter keep  esc clear"
     elseif width < 55 then
-      footer = scroll_tag .. "j/k n/N z/! v i/t/c/y o/u ? help"
+      footer = scroll_tag .. "j/k n/N a/A z/! v i/t/c/y o/u ? help"
     else
-      footer = scroll_tag .. "j/k [/] n/N 1-3/f/z/!/0 R/H P s x i/t/c/y Y/T o/u v/d/w ? help"
+      footer = scroll_tag .. "j/k [/] n/N a/A 1-3/f/z/!/0 l/R/H P s x i/t/c/y Y/T o/u v/d/w ? help"
     end
     screen:print(2, height, render.truncate(footer, width - 3))
   end

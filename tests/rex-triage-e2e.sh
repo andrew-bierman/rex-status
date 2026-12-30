@@ -13,7 +13,8 @@ shift
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="$HOME/triage-e2e"
-mkdir -p "$WORK/wt-empty-commondir/repo/.git/worktrees/wt1" "$WORK/wt-empty-commondir/checkout" "$WORK/w16-origin-repo/.git"
+mkdir -p "$WORK/wt-empty-commondir/repo/.git/worktrees/wt1" "$WORK/wt-empty-commondir/checkout" "$WORK/w16-origin-repo/.git" "$WORK/w19-repo-b/.git"
+printf 'ref: refs/heads/main\n' > "$WORK/w19-repo-b/.git/HEAD"
 
 # 1. Exercise Lua 5.1 modules directly inside Rex's own Lua 5.1 VM (unit + mock Rex 1.1 rex.plugin/block_type).
 LUA_TEST="$WORK/lua-triage-test.lua"
@@ -1230,6 +1231,95 @@ w17_cls.key(w17_inst, { key = "2" })
 eq("w17 opt.own avoided dispatch RPC", w17_dispatch_calls, 0)
 assert(w17_inst.choice_active == false, "expected choice picker closed on opt.own")
 assert(w17_inst.status_notice and w17_inst.status_notice.text:find("requires custom text", 1, true) ~= nil, "expected custom text guidance")
+
+-- Wave 19B: stable selection by session:block key across refresh reordering, dead pin/mark GC, a/A alert jump, and l repo filter toggle
+local w19_phase = 1
+local w19_repo_b = "$WORK/w19-repo-b"
+local w19_cls = block_mod.register({
+  time = { now = function() return w17_now end },
+  block_type = function(def) return def end,
+  call = function(method, payload)
+    if method == "session.list" then
+      if w19_phase == 1 then
+        return {
+          sessions = {
+            { session_id = "s-first", label = "FirstLim" },
+            { session_id = "s-track", label = "TrackedWork" },
+            { session_id = "s-dead", label = "DeadTab" },
+          },
+        }
+      end
+      -- Phase 2: s-dead exits, s-new-top inserts above s-track, shifting s-track to a different index
+      return {
+        sessions = {
+          { session_id = "s-new-top", label = "NewAlert" },
+          { session_id = "s-first", label = "FirstLim" },
+          { session_id = "s-track", label = "TrackedWork" },
+        },
+      }
+    end
+    if method == "session.attach" then return {} end
+    if method == "session.list_blocks" then return { blocks = { { block_id = "b1", creator_name = "com.superlogical.terminal" } } } end
+    if method == "com.superlogical.terminal.program_status" then
+      local sid = payload.session_id
+      if sid == "s-first" or sid == "s-new-top" then
+        return { records = { { state = "idle", app = "claude-code", msg = "You've hit your usage limit. Resets in 2h.", updated_at = "2026-12-27T09:00:00Z" } } }
+      elseif sid == "s-track" then
+        return { records = { { state = "working", app = "codex", msg = "Compiling", updated_at = "2026-12-27T09:00:00Z" } } }
+      end
+      return { records = { { state = "idle", app = "codex", msg = "Quiet", updated_at = "2026-12-27T09:00:00Z" } } }
+    end
+    if method == "com.superlogical.terminal.process" then
+      local cwd = (payload.session_id == "s-track") and w19_repo_b or w16_repo
+      return { foreground = { name = "codex", pid = 123, cwd = cwd } }
+    end
+    if method == "com.superlogical.terminal.format" then
+      return { content = "ok\n" }
+    end
+    return {}
+  end,
+}, { refresh_seconds = 10 })
+
+local w19_inst = { redraw = function() end }
+w19_cls.create(w19_inst)
+-- Pin and mark s-dead (row 3), then select s-track (row 2)
+w19_cls.key(w19_inst, { key = "G" })
+eq("w19 selected s-dead", w19_inst.snapshot.panes[w19_inst.selected].session_id, "s-dead")
+w19_cls.key(w19_inst, { key = "P" })
+w19_cls.key(w19_inst, { key = "x" })
+assert(w19_inst.pinned["s-dead:b1"] == true and w19_inst.marked["s-dead:b1"] == true, "expected s-dead pinned and marked")
+-- Move to s-track (with s-dead pinned at top: s-dead, s-first, s-track -> G goes to s-track)
+w19_cls.key(w19_inst, { key = "G" })
+eq("w19 selected s-track before refresh", w19_inst.snapshot.panes[w19_inst.selected].session_id, "s-track")
+eq("w19 selected_key tracked", w19_inst.selected_key, "s-track:b1")
+
+-- Refresh into phase 2: s-track moves index and s-dead exits
+w19_phase = 2
+w19_cls.key(w19_inst, { key = "r" })
+eq("w19 selection stayed locked on s-track after reorder", w19_inst.snapshot.panes[w19_inst.selected].session_id, "s-track")
+assert(w19_inst.pinned["s-dead:b1"] == nil and w19_inst.marked["s-dead:b1"] == nil, "expected exited pane pruned from pinned and marked")
+
+-- l toggles filter directly to s-track's repo and back to all
+w19_cls.key(w19_inst, { key = "l" })
+eq("w19 l filtered to selected repo", w19_inst.repo_filter, "w19-repo-b")
+w19_cls.key(w19_inst, { key = "l" })
+eq("w19 second l cleared repo filter", w19_inst.repo_filter, "all")
+
+-- a / A jump across alert panes in displayed order
+w19_cls.key(w19_inst, { key = "a" })
+local first_alert = w19_inst.snapshot.panes[w19_inst.selected].session_id
+assert(first_alert == "s-new-top" or first_alert == "s-first", "expected a to jump to an alert pane, got " .. tostring(first_alert))
+w19_cls.key(w19_inst, { key = "a" })
+local second_alert = w19_inst.snapshot.panes[w19_inst.selected].session_id
+assert((second_alert == "s-new-top" or second_alert == "s-first") and second_alert ~= first_alert, "expected second a to step to next alert")
+w19_cls.key(w19_inst, { key = "A" })
+eq("w19 A stepped back to previous alert", w19_inst.snapshot.panes[w19_inst.selected].session_id, first_alert)
+
+-- build_help_lines returns a shared constant table (zero per-draw allocation)
+assert(block_render.build_help_lines() == block_render.build_help_lines(), "expected build_help_lines to reuse constant table")
+-- build_search_haystack must not truncate on nil intermediate fields (Lua 5.1 sparse #fields hazard)
+local sparse_hs = block_render.build_search_haystack({ harness = "codex", repo = "pigeon", url = "https://github.com/a/b/pull/99" })
+assert(sparse_hs:find("pigeon", 1, true) ~= nil and sparse_hs:find("pull/99", 1, true) ~= nil, "expected sparse haystack to include repo and url")
 
 print("PASS_LUA_UNIT")
 EOF
