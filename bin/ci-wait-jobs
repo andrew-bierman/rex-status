@@ -12,12 +12,38 @@ import unicodedata
 
 VISIBLE_JOBS = 48
 MESSAGE_BYTES = 2048
-POLL_INTERVAL = 3.0
+# (elapsed seconds the step ends at, seconds between polls). Every poll spends GitHub API
+# requests from a budget shared by the whole account, and jobs change slowly after the start.
+POLL_SCHEDULE = ((60.0, 3.0), (300.0, 10.0))
+POLL_INTERVAL_MAX = 20.0
+POLL_OVERRIDE_ENV = "REX_STATUS_CI_POLL_SECONDS"
+POLL_OVERRIDE_RANGE = (1.0, 300.0)
 QUERY_TIMEOUT = 5.0
 EMIT_TIMEOUT = 1.0
 CLEANUP_TIMEOUT = 3.0
 CHECK_INTERVAL = 0.05
 stop_requested = False
+
+
+def poll_override(text):
+    """Return a fixed poll interval in seconds, or None when text is not a usable one."""
+    try:
+        seconds = float(text or "")
+    except ValueError:
+        return None
+    low, high = POLL_OVERRIDE_RANGE
+    # NaN fails both comparisons, so it is rejected here too.
+    return seconds if low <= seconds <= high else None
+
+
+def poll_interval(elapsed, override=None):
+    """Seconds to wait before the next poll, given seconds since the reporter started."""
+    if override is not None:
+        return override
+    for until, interval in POLL_SCHEDULE:
+        if elapsed < until:
+            return interval
+    return POLL_INTERVAL_MAX
 
 
 def request_stop(_signum, _frame):
@@ -213,6 +239,8 @@ def main():
         query.extend(["-R", repository])
     query.extend(["--json", "jobs"])
     reporter = JobReporter(record_id, message, bellwether, emit_args)
+    override = poll_override(os.environ.get(POLL_OVERRIDE_ENV))
+    started = time.monotonic()
     try:
         while not stop_requested and os.getppid() == parent:
             result = run_command(query, QUERY_TIMEOUT, query=True)
@@ -221,7 +249,8 @@ def main():
                 if jobs:
                     reporter.update(jobs)
 
-            next_poll = time.monotonic() + POLL_INTERVAL
+            now = time.monotonic()
+            next_poll = now + poll_interval(now - started, override)
             while not stop_requested and os.getppid() == parent:
                 remaining = next_poll - time.monotonic()
                 if remaining <= 0:
