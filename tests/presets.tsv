@@ -22,3 +22,6 @@ docker-login-password.raw	docker
 nix-build.synthetic.raw	nix	
 nix-allow.synthetic.raw	nix	
 npm-otp.synthetic.raw	npm	
+ninja-build.raw	ninja	
+uv-sync.raw	uv	
+uv-publish-auth.raw	uv	

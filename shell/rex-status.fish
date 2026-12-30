@@ -25,7 +25,11 @@ function _rex_status_takes_value
             return 0
         case 'bun:--cwd' 'bun:--filter' 'bun:-F'
             return 0
-        case 'cargo:--color' 'cargo:--config' 'cargo:-Z' 'cargo:-C'
+        case 'cargo:--color' 'cargo:--config' 'cargo:-Z' 'cargo:-C' 'cargo:--manifest-path' 'cargo:--target-dir'
+            return 0
+        case 'go:-C'
+            return 0
+        case 'uv:--directory' 'uv:--project' 'uv:--python' 'uv:-p' 'uv:--cache-dir' 'uv:--config-file' 'uv:--color' 'uv:--index' 'uv:--default-index' 'uv:-i' 'uv:--extra-index-url'
             return 0
         case 'nix:--option' 'nix:--experimental-features' 'nix:--extra-experimental-features' 'nix:--log-format' 'nix:--store' 'nix:--system'
             return 0
@@ -75,15 +79,15 @@ function _rex_status_wants
         end
     end
     switch $cmd
-        case pytest py.test make
+        case pytest py.test make gmake ninja ninja-build
             return 0
         case npm pnpm bun
             switch $sub
-                case install i ci add test t build
+                case install i ci add update up upgrade test t build publish pack
                     return 0
                 case run run-script
                     switch $sub2
-                        case build test lint typecheck check compile
+                        case build test lint typecheck check compile e2e verify bench
                             return 0
                     end
             end
@@ -92,20 +96,54 @@ function _rex_status_wants
                 case build pull push
                     return 0
                 case buildx
-                    test "$sub2" = build; and return 0
+                    contains -- $sub2 build bake; and return 0
+                case compose
+                    contains -- $sub2 build pull push; and return 0
             end
         case terraform tofu
-            contains -- $sub apply plan init destroy; and return 0
+            contains -- $sub apply plan init destroy refresh import; and return 0
         case nix
             contains -- $sub build flake; and return 0
         case git
-            contains -- $sub push pull fetch clone; and return 0
+            switch $sub
+                case push pull fetch clone gc repack
+                    return 0
+                case submodule
+                    test "$sub2" = update; and return 0
+            end
         case cargo
-            contains -- $sub build b test t check c clippy install doc bench; and return 0
+            contains -- $sub build b test t check c clippy install doc bench nextest fetch publish update; and return 0
+        case go
+            switch $sub
+                case build test install get generate vet
+                    return 0
+                case mod
+                    contains -- $sub2 download tidy vendor; and return 0
+            end
+        case uv
+            contains -- $sub sync lock build publish pip run; and return 0
         case '*'
             return 0
     end
     return 1
+end
+
+function _rex_status_has_bellwether
+    set -l bw_path (command -s -- bellwether | builtin string collect)
+    test -n "$bw_path"; or return 1
+    if test "$bw_path" = "$_rex_status_bw_verified"; and test -f "$bw_path"; and test -x "$bw_path"
+        return 0
+    end
+    if not command "$bw_path" --version >/dev/null 2>&1
+        set -g _rex_status_bw_verified ''
+        return 1
+    end
+    set -l resolved_bw (builtin path resolve -- "$bw_path" | builtin string collect)
+    if not builtin string match -q -- '*/shims/*' "$bw_path"
+        and not builtin string match -q -- '*/shims/*' "$resolved_bw"
+        set -g _rex_status_bw_verified "$bw_path"
+    end
+    return 0
 end
 
 # Wrap only when stdin, stdout and stderr are all terminals and bellwether actually runs
@@ -132,7 +170,7 @@ function _rex_status_run
     if test "$cmd" = bellwether; or test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0
         or not isatty stdin; or not isatty stdout; or not isatty stderr
         or not _rex_status_wants $cmd $argv
-        or not command bellwether --version >/dev/null 2>&1
+        or not _rex_status_has_bellwether
         command $cmd $argv
         return $status
     end
