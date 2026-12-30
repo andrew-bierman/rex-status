@@ -34,6 +34,10 @@ _rex_status_takes_value() {
 # `git log`, `npm config get`, `docker ps` and friends run untouched.
 _rex_status_wants() {
   local cmd=$1 a sub= sub2= skip=0 n=0
+  case $cmd in
+    npm | pnpm | bun | docker | terraform | tofu | nix | git | cargo) ;;
+    *) return 0 ;; # make, pytest, py.test, or a custom REX_STATUS_COMMANDS entry: always wrap
+  esac
   shift
   for a in "$@"; do
     if [ "$skip" -gt 0 ]; then skip=$((skip - 1)); continue; fi
@@ -50,7 +54,6 @@ _rex_status_wants() {
     if [ "$n" = 1 ]; then sub=$a; else sub2=$a; break; fi
   done
   case $cmd in
-    pytest | py.test | make) return 0 ;;
     npm | pnpm | bun)
       case $sub in
         install | i | ci | add | test | t | build) return 0 ;;
@@ -67,7 +70,6 @@ _rex_status_wants() {
     nix) case $sub in build | flake) return 0 ;; esac ;;
     git) case $sub in push | pull | fetch | clone) return 0 ;; esac ;;
     cargo) case $sub in build | b | test | t | check | c | clippy | install | doc | bench) return 0 ;; esac ;;
-    *) return 0 ;; # a command added through REX_STATUS_COMMANDS: wrap every call
   esac
   return 1
 }

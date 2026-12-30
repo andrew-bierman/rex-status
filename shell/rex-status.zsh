@@ -8,6 +8,12 @@
 
 : "${REX_STATUS_COMMANDS:=pytest py.test make npm pnpm bun docker terraform nix git cargo}"
 
+# Preload $commands from zsh/parameter so _rex_status_run resolves PATH targets without forking.
+_rex_status_has_commands=0
+if zmodload -F zsh/parameter p:commands 2>/dev/null || zmodload zsh/parameter 2>/dev/null; then
+  _rex_status_has_commands=1
+fi
+
 _rex_status_takes_value() {
   case "$1:$2" in
     git:-C | git:-c | git:--git-dir | git:--work-tree | git:--namespace | git:--config-env | git:--attr-source) return 0 ;;
@@ -29,6 +35,10 @@ _rex_status_takes_value() {
 _rex_status_wants() {
   emulate -L zsh
   local cmd=$1 a sub= sub2= skip=0 n=0
+  case $cmd in
+    npm | pnpm | bun | docker | terraform | tofu | nix | git | cargo) ;;
+    *) return 0 ;;
+  esac
   shift
   for a in "$@"; do
     if (( skip )); then skip=$((skip - 1)); continue; fi
@@ -45,7 +55,6 @@ _rex_status_wants() {
     if [[ $n == 1 ]]; then sub=$a; else sub2=$a; break; fi
   done
   case $cmd in
-    pytest | py.test | make) return 0 ;;
     npm | pnpm | bun)
       case $sub in
         install | i | ci | add | test | t | build) return 0 ;;
@@ -62,7 +71,6 @@ _rex_status_wants() {
     nix) case $sub in build | flake) return 0 ;; esac ;;
     git) case $sub in push | pull | fetch | clone) return 0 ;; esac ;;
     cargo) case $sub in build | b | test | t | check | c | clippy | install | doc | bench) return 0 ;; esac ;;
-    *) return 0 ;;
   esac
   return 1
 }
@@ -72,8 +80,13 @@ _rex_status_wants() {
 _rex_status_run() {
   local cmd=$1 target resolved policy fresh
   shift
-  target=$(builtin whence -p -- "$cmd" && printf '.') || target=
-  target=${target%$'\n.'}
+  # $commands skips relative/empty PATH entries, so only use the zero-fork lookup when PATH is absolute.
+  if (( _rex_status_has_commands )) && [[ -n $PATH && :$PATH: != *::* && :$PATH: != *:[!/]* ]] && (( ${+commands[$cmd]} )); then
+    target=${commands[$cmd]}
+  else
+    target=$(builtin whence -p -- "$cmd" && printf '.') || target=
+    target=${target%$'\n.'}
+  fi
   if [[ -n $target && $target != */* ]]; then target=./$target; fi
   if [[ -L $target && -x $target ]]; then resolved=${target:A}; fi
   if [[ $resolved == */libexec/rex-status-shim.bash &&

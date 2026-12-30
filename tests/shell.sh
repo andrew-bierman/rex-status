@@ -640,5 +640,38 @@ for k in "${shells[@]}"; do
   else bad "$k: bellwether in REX_STATUS_COMMANDS" "rc=$RC" "osc=$(osc "$LOG")"; fi
 done
 
+# Bash startup preserves unset/custom IFS and noglob without creating here-string temp files.
+if bash --noprofile --norc -c "unset IFS; . '$ROOT/shell/rex-status.bash'; [ -z \"\${IFS+x}\" ] && case \$- in *f*) exit 1 ;; esac && declare -F make >/dev/null"; then
+  ok "bash: sourcing preserves unset IFS and off noglob"
+else
+  bad "bash: sourcing altered unset IFS or noglob"
+fi
+if bash --noprofile --norc -c "IFS=:; set -f; REX_STATUS_COMMANDS='make * git'; . '$ROOT/shell/rex-status.bash' 2>/dev/null; [ \"\$IFS\" = : ] && case \$- in *f*) ;; *) exit 1 ;; esac && declare -F make >/dev/null && declare -F git >/dev/null"; then
+  ok "bash: sourcing preserves custom IFS and active noglob while rejecting glob entries"
+else
+  bad "bash: sourcing altered custom IFS or active noglob"
+fi
+
+# Zsh zero-fork $commands lookup still falls back for relative PATH entries and tracks PATH updates.
+if command -v zsh >/dev/null; then
+  EXTRA_PATH= check "relative PATH managed bin falls back to whence" zsh \
+    "cd '$RUN' && PATH=\"alias:\$PATH\" make fail" 2 "$shim_error"
+fi
+
+# O(1) fast-path in _rex_status_wants wraps make/pytest/custom commands even with -- or flags,
+# and Fish zero-math scanning handles empty arguments before subcommands.
+for k in "${shells[@]}"; do
+  for row in \
+    "0 make -- --not-a-subcommand" \
+    "0 pytest -k test_foo -- -x" \
+    "0 custom-build --flag value" \
+    "1 git -C '' status" \
+    "0 git -C '' push"; do
+    exp=${row%% *}; rest=${row#* }
+    # shellcheck disable=SC2086
+    eval "want \"\$k\" \"\$exp\" $rest"
+  done
+done
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

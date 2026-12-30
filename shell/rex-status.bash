@@ -53,9 +53,10 @@ _rex_status_is_managed_shim() {
     esac
     hops=$((hops + 1))
   done
+  [[ ${path##*/} == rex-status-shim.bash ]] || return 1
   directory=$(CDPATH= builtin cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
   directory=${directory%.}
-  [[ ${directory%/}/${path##*/} == */libexec/rex-status-shim.bash &&
+  [[ ${directory%/}/rex-status-shim.bash == */libexec/rex-status-shim.bash &&
      -f $directory/rex-status-policy.bash && -d $directory/../bin ]]
 }
 
@@ -104,7 +105,17 @@ _rex_status_run() {
 # existing `alias make='make -j4'` neither breaks the definition nor is lost (it expands to
 # the wrapper).
 if [ "${REX_STATUS-}" != 0 ]; then
-  IFS=$' \t\n' read -r -d '' -a _rex_status_names <<< "$REX_STATUS_COMMANDS" || :
+  _rex_status_had_ifs=${IFS+set}
+  _rex_status_old_ifs=${IFS-}
+  _rex_status_had_noglob=0
+  case $- in *f*) _rex_status_had_noglob=1 ;; esac
+  set -f
+  IFS=$' \t\n'
+  # shellcheck disable=SC2206
+  _rex_status_names=($REX_STATUS_COMMANDS)
+  [ "$_rex_status_had_noglob" = 1 ] || set +f
+  if [ "$_rex_status_had_ifs" = set ]; then IFS=$_rex_status_old_ifs; else unset IFS; fi
+  unset _rex_status_had_ifs _rex_status_old_ifs _rex_status_had_noglob
   for _rex_status_c in "${_rex_status_names[@]+"${_rex_status_names[@]}"}"; do
     if ! _rex_status_valid_command_name "$_rex_status_c"; then
       echo "rex-status: ignoring invalid command name '$_rex_status_c'" >&2

@@ -39,26 +39,33 @@ end
 
 function _rex_status_wants
     set -l cmd $argv[1]
+    switch $cmd
+        case npm pnpm bun docker terraform tofu nix git cargo
+        case '*'
+            return 0
+    end
     set -e argv[1]
     set -l sub ''
     set -l sub2 ''
     set -l skip 0
     set -l n 0
     for a in $argv
-        if test $skip -gt 0
-            set skip (math $skip - 1)
+        if test $skip != 0
+            if test $skip = 2
+                set skip 1
+            else
+                set skip 0
+            end
             continue
         end
         if test "$a" = --
             break
         end
         if string match -q -- '-*' $a
-            if _rex_status_takes_value $cmd $a
-                set skip 1
-            end
-            # nix --option NAME VALUE
             if test "$cmd:$a" = nix:--option
                 set skip 2
+            else if _rex_status_takes_value $cmd $a
+                set skip 1
             end
             continue
         end
@@ -66,17 +73,15 @@ function _rex_status_wants
         if test $cmd = cargo; and test $n = 0; and string match -q -- '+*' $a
             continue
         end
-        set n (math $n + 1)
-        if test $n = 1
+        if test $n = 0
             set sub $a
+            set n 1
         else
             set sub2 $a
             break
         end
     end
     switch $cmd
-        case pytest py.test make
-            return 0
         case npm pnpm bun
             switch $sub
                 case install i ci add test t build
@@ -102,8 +107,6 @@ function _rex_status_wants
             contains -- $sub push pull fetch clone; and return 0
         case cargo
             contains -- $sub build b test t check c clippy install doc bench; and return 0
-        case '*'
-            return 0
     end
     return 1
 end
@@ -116,17 +119,18 @@ function _rex_status_run
     set -l target (command -s -- "$cmd" | builtin string collect)
     if test -L "$target"; and test -x "$target"
         set -l resolved (builtin path resolve -- "$target" | builtin string collect)
-        set -l directory (builtin path dirname -- "$resolved" | builtin string collect)
         if builtin string match -q -- '*/libexec/rex-status-shim.bash' "$resolved"
-            and test -f "$directory/rex-status-policy.bash"
-            and test -d "$directory/../bin"
-            set -l policy skip
-            if test "$REX_STATUS" != 0; and test "$BELLWETHER" != 0
-                and _rex_status_wants $cmd $argv
-                set policy allow
+            set -l directory (builtin path dirname -- "$resolved" | builtin string collect)
+            if test -f "$directory/rex-status-policy.bash"
+                and test -d "$directory/../bin"
+                set -l policy skip
+                if test "$REX_STATUS" != 0; and test "$BELLWETHER" != 0
+                    and _rex_status_wants $cmd $argv
+                    set policy allow
+                end
+                _REX_STATUS_SHIM_POLICY=$policy command "$target" $argv
+                return $status
             end
-            _REX_STATUS_SHIM_POLICY=$policy command "$target" $argv
-            return $status
         end
     end
     if test "$cmd" = bellwether; or test "$BELLWETHER" = 0; or test "$REX_STATUS" = 0

@@ -23,13 +23,26 @@ _rex_status_resolve_file() {
 }
 
 _rex_status_is_shim() {
-  local candidate=$1 resolved
+  local candidate=$1 path directory link hops=0
   [ "$candidate" -ef "$dispatcher" ] && return 0
   [ -L "$candidate" ] || return 1
-  _rex_status_resolve_file "$candidate" 2>/dev/null || return 1
-  case $resolved in
+  path=$candidate
+  case $path in /*) ;; *) path=./$path ;; esac
+  while [ -L "$path" ]; do
+    [ "$hops" -lt 40 ] || return 1
+    directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+    directory=${directory%.}
+    link=$(command -p readlink "${directory%/}/${path##*/}" && printf '.') || return 1
+    link=${link%$'\n.'}
+    case $link in /*) path=$link ;; *) path=${directory%/}/$link ;; esac
+    hops=$((hops + 1))
+  done
+  [ "${path##*/}" = rex-status-shim.bash ] || return 1
+  directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+  directory=${directory%.}
+  case ${directory%/}/rex-status-shim.bash in
     */libexec/rex-status-shim.bash)
-      [ -f "${resolved%/*}/rex-status-policy.bash" ] && [ -d "${resolved%/libexec/*}/bin" ]
+      [ -f "$directory/rex-status-policy.bash" ] && [ -d "${directory%/libexec}/bin" ]
       ;;
     *) return 1 ;;
   esac
