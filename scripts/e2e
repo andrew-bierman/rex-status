@@ -9,7 +9,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 fail=0
 # Run every suite even after a failure, so one CI run shows all of them.
-for suite in amber-compat rex-action-e2e rex-pigeon-status-e2e rex-pigeon-detectors-e2e rex-triage-e2e golden amber-readme-e2e; do
+for suite in amber-compat rex-action-e2e rex-pigeon-status-e2e rex-pigeon-detectors-e2e rex-triage-modules rex-triage-e2e golden amber-readme-e2e; do
   echo "== $suite"
   bash "tests/$suite.sh" || { echo "FAILED $suite"; fail=1; }
 done
