@@ -22,7 +22,7 @@ run = "tests/run-all.sh"
 description = "Fast static checks, no Rex needed: syntax and hygiene guards"
 run = """
 set -e
-for f in shell/*.bash shell/install-shims.sh scripts/e2e tests/*.sh tests/scenarios/*.sh bin/ci-wait; do bash -n "$f"; done
+for f in shell/*.bash shell/install-shims.sh scripts/e2e tests/*.sh tests/scenarios/*.sh bin/ci-wait bin/rex-status-doctor; do bash -n "$f"; done
 sh -n shell/install.sh
 fish --no-execute shell/rex-status.fish
 python3 -I -c 'import pathlib, sys; [compile(pathlib.Path(path).read_bytes(), path, "exec") for path in sys.argv[1:]]' bin/ci-wait-jobs bin/rex-omni bin/rex-pigeon-status tests/*.py
@@ -48,6 +48,10 @@ run = "tests/shell.sh"
 [tasks."test:ci-wait"]
 description = "ci-wait against a fake gh on PATH"
 run = "tests/ci-wait.sh"
+
+[tasks."test:doctor"]
+description = "rex-status-doctor against fakes on PATH and a throwaway HOME"
+run = "tests/doctor.sh"
 
 [tasks."test:hygiene"]
 description = "Static guards: no home paths in goldens/fixtures, no bare array expansion in shipped scripts"
