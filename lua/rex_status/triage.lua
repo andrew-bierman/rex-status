@@ -454,7 +454,8 @@ function M.dispatch_reply(rex_api, data)
     return { ok = false, result = "failed", reason = "missing session_id, block_id, or text" }
   end
   local sid, bid = data.session_id, data.block_id
-  local status = terminal_call(rex_api, sid, bid, "program_status", {})
+  local attached = {}
+  local status = terminal_call(rex_api, sid, bid, "program_status", {}, attached)
   local root = extract_root_and_bg(type(status) == "table" and status.records or {})
 
   if root then
@@ -473,7 +474,7 @@ function M.dispatch_reply(rex_api, data)
       return { ok = false, result = "changed", reason = "updated_at changed" }
     end
   else
-    local proc = terminal_call(rex_api, sid, bid, "process", {})
+    local proc = terminal_call(rex_api, sid, bid, "process", {}, attached)
     local harness, _, live_pid, is_bare_shell = extract_process_info(proc, nil)
     if not harness or is_bare_shell or (type(proc) == "table" and proc.last_exit ~= nil) then
       return { ok = false, result = "gone", reason = "agent is no longer running" }
@@ -532,7 +533,8 @@ function M.dispatch_choice(rex_api, data)
   end
 
   local sid, bid = data.session_id, data.block_id
-  local status = terminal_call(rex_api, sid, bid, "program_status", {})
+  local attached = {}
+  local status = terminal_call(rex_api, sid, bid, "program_status", {}, attached)
   local root = extract_root_and_bg(type(status) == "table" and status.records or {})
   if not root then
     return { ok = false, result = "gone", reason = "no root program_status record" }
@@ -558,7 +560,7 @@ function M.dispatch_choice(rex_api, data)
     return { ok = false, result = "changed", reason = "prompt updated_at changed" }
   end
 
-  local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true })
+  local fmt = terminal_call(rex_api, sid, bid, "format", { trim = true }, attached)
   if type(fmt) ~= "table" or type(fmt.content) ~= "string" or fmt.id ~= nil then
     return { ok = false, result = "changed", reason = "unable to read full terminal screen" }
   end
@@ -655,17 +657,38 @@ function M.fetch_pane_tail(rex_api, session_id, block_id, max_lines, attached_se
     return nil, clean(err or "unable to read terminal")
   end
   local tail = tail_utf8_slice(fmt.content, 8192)
-  local all_lines = {}
-  for line in (tail .. "\n"):gmatch("([^\r\n]*)\r?\n") do
-    local cleaned = plain(line):gsub("%s+$", "")
-    if cleaned ~= "" then
-      all_lines[#all_lines + 1] = cleaned
+  local rev = {}
+  local pos = #tail
+  if pos >= 1 and tail:byte(pos) == 10 then
+    pos = pos - 1
+  end
+  while pos >= 1 and #rev < limit do
+    local prev_nl = pos
+    while prev_nl >= 1 and tail:byte(prev_nl) ~= 10 do
+      prev_nl = prev_nl - 1
     end
+    local seg_end = pos
+    if seg_end > prev_nl and tail:byte(seg_end) == 13 then
+      seg_end = seg_end - 1
+    end
+    if seg_end > prev_nl then
+      local cr = seg_end
+      while cr > prev_nl and tail:byte(cr) ~= 13 do
+        cr = cr - 1
+      end
+      local seg_start = cr > prev_nl and (cr + 1) or (prev_nl + 1)
+      if seg_start <= seg_end then
+        local cleaned = plain(tail:sub(seg_start, seg_end)):gsub("%s+$", "")
+        if cleaned ~= "" then
+          rev[#rev + 1] = cleaned
+        end
+      end
+    end
+    pos = prev_nl - 1
   end
   local out = {}
-  local start_idx = math.max(1, #all_lines - limit + 1)
-  for i = start_idx, #all_lines do
-    out[#out + 1] = all_lines[i]
+  for i = #rev, 1, -1 do
+    out[#out + 1] = rev[i]
   end
   return out
 end

@@ -19,6 +19,7 @@ cat > "$WORK/repo/.git/config" <<'CFG'
 [remote "origin"]
   url = git@github.com:andrew-bierman/rex-status.git
 CFG
+printf 'ref: refs/heads/main\n' > "$WORK/repo/.git/HEAD"
 printf 'ref: refs/heads/feat/wt-a\n' > "$WORK/repo/.git/worktrees/wt-a/HEAD"
 printf '../..\n' > "$WORK/repo/.git/worktrees/wt-a/commondir"
 printf 'gitdir: %s/repo/.git/worktrees/wt-a\n' "$WORK" > "$WORK/wt-a/.git"
@@ -128,6 +129,95 @@ local r2 = triage.gather_triage(mock_api, { now = 1767225670 }, state)
 eq("r2 panes", r2 and #r2.panes, 1)
 eq("tail_cache keeps b1", state.tail_cache["s1|b1"] ~= nil, true)
 eq("tail_cache pruned b2", state.tail_cache["s1|b2"], nil)
+
+-- 5. Wave 21: backward O(tail) read_choice_prompt handles large scrollback + CRLF + cut/control rejection
+local big_scrollback = string.rep("normal log line with trailing spaces     \n", 2500)
+eq("large scrollback fast-reject", detect.read_choice_prompt(big_scrollback .. "still running   \n\n", "permission"), nil)
+local crlf_prompt = big_scrollback .. prompt_screen:gsub("\n", "\r\n") .. "\r\n   \r\n"
+local parsed_crlf = detect.read_choice_prompt(crlf_prompt, "permission")
+eq("large scrollback CRLF parsed kind", parsed_crlf and parsed_crlf.kind, "permission")
+eq("large scrollback CRLF options", parsed_crlf and #parsed_crlf.options, 2)
+eq("large scrollback text excludes scrollback", parsed_crlf and parsed_crlf.text:find("normal log line", 1, true), nil)
+local cut_inside = prompt_screen:gsub("git status", "git status … to expand")
+eq("cut inside prompt rejected", detect.read_choice_prompt(cut_inside, "permission"), nil)
+local ctrl_inside = prompt_screen:gsub("git status", "git \007 status")
+eq("ctrl char inside prompt rejected", detect.read_choice_prompt(ctrl_inside, "permission"), nil)
+local no_rule_footer = "some text\nEsc to cancel · Enter to confirm\n"
+eq("footer without rule rejected", detect.read_choice_prompt(no_rule_footer, "permission"), nil)
+
+-- 6. Wave 21: is_limit_text & parse_reset_in_seconds fast-rejects preserve multiline matches
+eq("limit fast-reject plain", detect.is_limit_text("All unit tests passed successfully."), false)
+eq("limit multiline extra usage", detect.is_limit_text("Notice: out of extra\nusage for now"), true)
+eq("limit disk quota still excluded", detect.is_limit_text("Error: disk quota exceeded"), false)
+eq("reset fast-reject plain", wt_mod.parse_reset_in_seconds("Nothing to reset here? No, wait."), nil)
+eq("reset multiline", wt_mod.parse_reset_in_seconds("Rate limited. Resets\nin 1h 30m."), 5400)
+
+-- 7. Wave 21: normal repo resolve_worktree reads .git/HEAD once and resolves slug/branch
+local normal_repo = triage.resolve_worktree("$WORK/repo", {}, {})
+eq("normal repo name", normal_repo.repo, "repo")
+eq("normal repo branch", normal_repo.branch, "main")
+eq("normal repo slug", normal_repo.repo_slug, "andrew-bierman/rex-status")
+eq("normal repo is_worktree", normal_repo.is_worktree, false)
+
+-- 8. Wave 21: dispatch_choice and fallback dispatch_reply deduplicate session.attach RPCs
+local choice_attaches = 0
+local choice_api = {
+  call = function(method)
+    if method == "session.attach" then
+      choice_attaches = choice_attaches + 1
+      return {}
+    elseif method == "com.superlogical.terminal.program_status" then
+      return { records = { { state = "blocked", kind = "permission", app = "claude-code", owner = { pid = 9 }, updated_at = "2026-01-01T00:00:00Z" } } }
+    elseif method == "com.superlogical.terminal.format" then
+      return { content = prompt_screen }
+    elseif method == "com.superlogical.terminal.input" then
+      return { bytes_written = 1 }
+    end
+    return {}
+  end,
+}
+local disp_c = triage.dispatch_choice(choice_api, {
+  session_id = "s1", block_id = "b1", choice = 1,
+  expected_prompt = parsed.text, expected_pid = 9, expected_updated_at = "2026-01-01T00:00:00Z", expected_kind = "permission",
+})
+eq("dispatch_choice sent", disp_c.result, "sent")
+eq("dispatch_choice single attach", choice_attaches, 1)
+
+local reply_attaches = 0
+local reply_api = {
+  call = function(method)
+    if method == "session.attach" then
+      reply_attaches = reply_attaches + 1
+      return {}
+    elseif method == "com.superlogical.terminal.program_status" then
+      return { records = {} }
+    elseif method == "com.superlogical.terminal.process" then
+      return { foreground = { name = "codex", pid = 11 } }
+    elseif method == "com.superlogical.terminal.input" then
+      return { bytes_written = 2 }
+    end
+    return {}
+  end,
+}
+local disp_r = triage.dispatch_reply(reply_api, { session_id = "s1", block_id = "b1", text = "ok", expected_pid = 11 })
+eq("dispatch_reply fallback sent", disp_r.result, "sent")
+eq("dispatch_reply fallback single attach", reply_attaches, 1)
+
+-- 9. Wave 21: fetch_pane_tail backward scan handles CRLF, carriage-return redraws, and limit
+local tail_api = {
+  call = function(method)
+    if method == "session.attach" then return {} end
+    if method == "com.superlogical.terminal.format" then
+      return { content = "l1\nl2\r\nold progress\r100% done  \r\n\r\n   \n\`final\` line\n" }
+    end
+    return {}
+  end,
+}
+local tail_lines = assert(triage.fetch_pane_tail(tail_api, "s1", "b1", 3))
+eq("fetch_pane_tail count", #tail_lines, 3)
+eq("fetch_pane_tail line 1", tail_lines[1], "l2")
+eq("fetch_pane_tail line 2 CR redraw", tail_lines[2], "100% done")
+eq("fetch_pane_tail line 3 plain", tail_lines[3], "final line")
 
 print("PASS rex-triage-modules Lua unit suite")
 EOF

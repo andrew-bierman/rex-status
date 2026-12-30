@@ -121,9 +121,30 @@ function M.asks(sentence)
     or s:match("questions? .*%f[%a]still stands?") ~= nil
 end
 
+local function trim_right_end(text, stop, floor)
+  local i = stop
+  while i > floor do
+    local b = text:byte(i)
+    if b ~= 32 and (b < 9 or b > 13) then break end
+    i = i - 1
+  end
+  return i
+end
+
 function M.is_limit_text(text)
   if type(text) ~= "string" or text == "" then return false end
-  local s = text:lower():gsub("’", "'"):gsub("%s+", " ")
+  local low = text:lower()
+  if not (low:find("limit", 1, true)
+    or low:find("quota", 1, true)
+    or low:find("usage", 1, true)
+    or low:find("credits", 1, true)
+    or low:find("capacity", 1, true)
+    or low:find("gemini", 1, true)
+    or low:find("resource_exhausted", 1, true))
+  then
+    return false
+  end
+  local s = low:gsub("’", "'"):gsub("%s+", " ")
   if s:find("disk quota", 1, true) then return false end
   for i = 1, #LIMIT_PHRASES do
     if s:find(LIMIT_PHRASES[i], 1, true) ~= nil then
@@ -183,8 +204,14 @@ end
 function M.detect_ask(text)
   if type(text) ~= "string" or text == "" then return nil end
   local raw = {}
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-    raw[#raw + 1] = line:gsub("%s+$", "")
+  local pos, len = 1, #text
+  while pos <= len do
+    local nl = text:find("\n", pos, true)
+    local line_end = nl and (nl - 1) or len
+    local trimmed_end = trim_right_end(text, line_end, pos - 1)
+    raw[#raw + 1] = trimmed_end >= pos and text:sub(pos, trimmed_end) or ""
+    if not nl then break end
+    pos = nl + 1
   end
   while #raw > 0 and is_chrome_line(raw[#raw]) do
     raw[#raw] = nil
@@ -199,7 +226,14 @@ function M.detect_ask(text)
     elseif code then
       code.code[#code.code + 1] = line:gsub("\t", "  "):gsub("%c", "")
     elseif not line:match("^%s*%-%-%-+%s*$") then
-      local l = line:gsub("%[([^%]]*)%]%([^%)]*%)", "%1"):gsub("~~", ""):gsub("^%s*>%s*", "")
+      local l = line
+      if l:find("[", 1, true) then
+        l = l:gsub("%[([^%]]*)%]%([^%)]*%)", "%1")
+      end
+      if l:find("~~", 1, true) then
+        l = l:gsub("~~", "")
+      end
+      l = l:gsub("^%s*>%s*", "")
       local heading = l:match("^%s*#+%s+(.*)")
       if heading then l = "**" .. plain(heading) .. "**" end
       l = clean((l:gsub("^%s*[-*+]%s+", "• ")))
@@ -303,42 +337,52 @@ local function read_option(line)
 end
 
 local function last_non_empty_line(text)
-  local trimmed = text:gsub("[%s\r\n]+$", "")
-  if trimmed == "" then return nil end
-  local last_nl = trimmed:match(".*()\n")
-  if last_nl then
-    return trimmed:sub(last_nl + 1):gsub("%s+$", "")
+  local e = trim_right_end(text, #text, 0)
+  if e == 0 then return nil, 0 end
+  local s = e
+  while s >= 1 and text:byte(s) ~= 10 do
+    s = s - 1
   end
-  return trimmed
+  return text:sub(s + 1, e), s
 end
 
 --- Strictly parse Claude Code's numbered permission/question prompt from terminal text.
 function M.read_choice_prompt(screen, kind)
   if kind ~= "permission" and kind ~= "question" then return nil end
   local text = tostring(screen or "")
-  -- Fast reject on the trailing footer line before splitting the entire screen buffer.
-  local tail_line = last_non_empty_line(text)
+  -- Fast reject on the trailing footer line in O(tail) before touching scrollback above.
+  local tail_line, nl_pos = last_non_empty_line(text)
   if not tail_line or not footer_fits(tail_line, kind) then return nil end
+  if tail_line:find("%c") or is_cut(tail_line) then return nil end
 
-  local lines = {}
-  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-    lines[#lines + 1] = (line:gsub("%s+$", ""))
-  end
-  while #lines > 0 and lines[#lines] == "" do
-    lines[#lines] = nil
-  end
-  local last, first = #lines, nil
-  if last == 0 or not footer_fits(lines[last], kind) then return nil end
-  for i = last, 1, -1 do
-    if #lines[i] >= 20 * #RULE and only(lines[i], RULE) then
-      first = i
+  -- Walk backward from the footer to the horizontal prompt rule without splitting earlier scrollback.
+  local rev = { tail_line }
+  local found_rule = false
+  local pos = nl_pos
+  while pos >= 1 do
+    local line_end = pos - 1
+    local prev_nl = line_end
+    while prev_nl >= 1 and text:byte(prev_nl) ~= 10 do
+      prev_nl = prev_nl - 1
+    end
+    local trimmed_end = trim_right_end(text, line_end, prev_nl)
+    local line = trimmed_end > prev_nl and text:sub(prev_nl + 1, trimmed_end) or ""
+    if line:find("%c") or is_cut(line) then return nil end
+    rev[#rev + 1] = line
+    if #line >= 20 * #RULE and only(line, RULE) then
+      found_rule = true
       break
     end
+    pos = prev_nl
   end
-  if not first then return nil end
-  for i = first, last do
-    if lines[i]:find("%c") or is_cut(lines[i]) then return nil end
+  if not found_rule then return nil end
+
+  local count = #rev
+  local lines = {}
+  for i = 1, count do
+    lines[i] = rev[count - i + 1]
   end
+  local first, last = 1, count
 
   local options, column, pointed, below, at = {}, nil, 0, {}, last - 1
   while at > first do

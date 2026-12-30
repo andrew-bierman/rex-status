@@ -148,7 +148,9 @@ end
 --- Parse relative 'Resets in Xd Yh Zm Ws' banner text into bounded positive seconds.
 function M.parse_reset_in_seconds(text)
   if type(text) ~= "string" or text == "" then return nil end
-  local low = text:lower():gsub("%s+", " ")
+  local low = text:lower()
+  if not low:find("resets", 1, true) then return nil end
+  low = low:gsub("%s+", " ")
   local _, start_after = low:find("%f[%a]resets in ")
   if not start_after then return nil end
   -- Walk ordered duration units (d, h, m, s) directly on `low` so letter suffixes like "hours" are rejected.
@@ -361,7 +363,7 @@ function M.resolve_worktree(cwd, cache, config_cache)
   -- Walk upward looking for a readable .git file (worktree) or .git/HEAD (repo).
   local cur = trimmed
   for _ = 1, 64 do
-    local git_dir = nil
+    local git_dir, head = nil, nil
     local dot_git = cur .. "/.git"
     local dot_line = read_first_line(dot_git)
     if dot_line and dot_line:match("^gitdir:%s*") then
@@ -373,12 +375,17 @@ function M.resolve_worktree(cwd, cache, config_cache)
           git_dir = normalize_path(cur .. "/" .. target)
         end
       end
-    elseif read_first_line(dot_git .. "/HEAD") ~= nil then
-      git_dir = dot_git
+    else
+      head = read_first_line(dot_git .. "/HEAD")
+      if head ~= nil then
+        git_dir = dot_git
+      end
     end
 
     if git_dir then
-      local head = read_first_line(git_dir .. "/HEAD")
+      if head == nil then
+        head = read_first_line(git_dir .. "/HEAD")
+      end
       if head then
         head_known = true
         local ref = head:match("^ref:%s*refs/heads/(.+)$")
