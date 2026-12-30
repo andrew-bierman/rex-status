@@ -672,5 +672,19 @@ for k in "${shells[@]}"; do
   fi
 done
 
+# Fast-bypass and wrapper-handoff shim calls must not re-source rex-status-policy.bash,
+# whereas standalone TTY shim calls still load policy as expected.
+REX_STATUS_COMMANDS='make npm' "$INSTALL" "$RUN/fastpath-shims" >/dev/null
+printf 'exit 97\n' >"$RUN/fastpath-shims/libexec/rex-status-policy.bash"
+EXTRA_PATH="$RUN/fastpath-shims/bin"
+check "shim fastpath skips policy file when stdin redirected" shim 'make ok </dev/null' 0 NONE
+check "shim fastpath skips policy file when REX_STATUS=0" shim 'REX_STATUS=0 make ok' 0 NONE
+check "shim fastpath skips policy file when BELLWETHER=0" shim 'BELLWETHER=0 make ok' 0 NONE
+check "shim fastpath skips policy file when filtered by REX_STATUS_COMMANDS" shim 'REX_STATUS_COMMANDS=npm make ok' 0 NONE
+check "shim fastpath skips duplicate policy load on wrapper skip handoff" bash 'npm config get x' 0 NONE
+check "shim fastpath skips duplicate policy load on wrapper allow handoff" bash 'make ok' 0 "$shim_make"
+check "standalone TTY shim still loads policy file when needed" shim 'make ok' 97 NONE
+unset EXTRA_PATH
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

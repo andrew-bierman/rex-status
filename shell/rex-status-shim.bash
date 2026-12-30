@@ -9,12 +9,17 @@ _rex_status_resolve_file() {
   case $path in /*) ;; *) path=./$path ;; esac
   while [ -L "$path" ]; do
     [ "$hops" -lt 40 ] || return 1
-    directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
-    directory=${directory%.}
     # Keep trailing newlines in a link target across command substitution.
-    link=$(command -p readlink "${directory%/}/${path##*/}" && printf '.') || return 1
+    link=$(command -p readlink "$path" && printf '.') || return 1
     link=${link%$'\n.'}
-    case $link in /*) path=$link ;; *) path=${directory%/}/$link ;; esac
+    case $link in
+      /*) path=$link ;;
+      *)
+        directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
+        directory=${directory%.}
+        path=${directory%/}/$link
+        ;;
+    esac
     hops=$((hops + 1))
   done
   directory=$(CDPATH= cd -P -- "${path%/*}/" && printf '%s.' "$PWD") || return 1
@@ -68,20 +73,21 @@ _rex_status_valid_parent() {
   done
 }
 
-_rex_status_child_id() {
+_rex_status_set_child_id() {
   local LC_ALL=C name=$1 slug checksum
   slug=${name//[!A-Za-z0-9_-]/-}
   if [ "$slug" = "$name" ] && [ "${#slug}" -le 27 ]; then
-    printf 'shim-%s\n' "$slug"
+    child=shim-$slug
   else
     checksum=$(printf '%s' "$name" | command -p cksum) || return 1
-    printf 'shim-%s-%s\n' "${slug:0:16}" "${checksum%% *}"
+    child=shim-${slug:0:16}-${checksum%% *}
   fi
 }
 
 _rex_status_resolve_file "$0" || exit 126
 dispatcher=$resolved
-. "${dispatcher%/*}/rex-status-policy.bash" || exit 126
+policy_file=${dispatcher%/*}/rex-status-policy.bash
+[ -r "$policy_file" ] || exit 126
 name=${0##*/}
 # Sourced wrappers have already applied their policy and can see unexported opt-outs.
 # Consume the handoff here so the target's own shim invocations decide independently.
@@ -97,18 +103,32 @@ if ! _rex_status_find "$name"; then
 fi
 target=$found
 
-# A nonempty override further filters the installed names using literal tokens.
-allowed=${REX_STATUS_COMMANDS-}
-allowed=${allowed//$'\t'/ }
-allowed=${allowed//$'\n'/ }
-if [ -n "$allowed" ] && [[ " $allowed " != *" $name "* ]]; then
+# Fast bypasses skip sourcing rex-status-policy.bash and probing bellwether on
+# non-interactive calls, opt-outs, and wrapper-skipped commands.
+if [ "$name" = bellwether ] || [ "${REX_STATUS-}" = 0 ] || [ "${BELLWETHER-}" = 0 ] ||
+  [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] || [ "$wrapper_policy" = skip ]; then
   exec -- "$target" "$@"
 fi
-if [ "$name" = bellwether ] || [ "${REX_STATUS-}" = 0 ] || [ "${BELLWETHER-}" = 0 ] ||
-  [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ] || [ "$wrapper_policy" = skip ] ||
-  { [ "$wrapper_policy" != allow ] && ! _rex_status_wants "$name" "$@"; } ||
-  ! _rex_status_valid_parent "${BELLWETHER_PARENT_ID-}" || ! _rex_status_find bellwether ||
-  ! "$found" --version >/dev/null 2>&1 || ! child=$(_rex_status_child_id "$name"); then
+
+# A nonempty override further filters the installed names using literal tokens.
+allowed=${REX_STATUS_COMMANDS-}
+if [ -n "$allowed" ]; then
+  allowed=${allowed//$'\t'/ }
+  allowed=${allowed//$'\n'/ }
+  if [[ " $allowed " != *" $name "* ]]; then
+    exec -- "$target" "$@"
+  fi
+fi
+
+if [ "$wrapper_policy" != allow ]; then
+  . "$policy_file" || exit 126
+  if ! _rex_status_wants "$name" "$@"; then
+    exec -- "$target" "$@"
+  fi
+fi
+
+if ! _rex_status_valid_parent "${BELLWETHER_PARENT_ID-}" || ! _rex_status_find bellwether ||
+  ! "$found" --version >/dev/null 2>&1 || ! _rex_status_set_child_id "$name"; then
   exec -- "$target" "$@"
 fi
 
