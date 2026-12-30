@@ -83,6 +83,7 @@ local prompt_screen = table.concat({
   rule,
   " Bash command",
   "   git status",
+  "",
   " Do you want to proceed?",
   " ❯ 1. Yes",
   "   2. No",
