@@ -230,8 +230,90 @@ class StatusTests(unittest.TestCase):
         for identifier in ("", "../id", "id%2Fchild", "id?secret", " id"):
             with self.subTest(identifier=identifier):
                 self.assert_error(self.run_status("--server", self.url, identifier), 2)
+        for bad_timeout in ("0", "-1", "0.05", "30.1", "nan", "inf", "abc"):
+            with self.subTest(timeout=bad_timeout):
+                self.assert_error(self.run_status("--server", self.url, "--timeout", bad_timeout, ID), 2)
+        # Invalid second ID in batch fails before any network call.
+        self.assert_error(self.run_status("--server", self.url, ID, "../bad"), 2)
         self.assert_error(self.run_status(ID), 2)
         self.assertEqual(self.server.requests, [])
+
+    def test_non_utf8_body_rejected(self):
+        self.server.replies[SNAPSHOT] = (200, b"\xff\xfe\xfd", {})
+        self.assert_error(self.call(), 3)
+
+    def test_batch_reuses_single_connection_and_openapi_check(self):
+        connections = 0
+
+        class CountingKeepAlive(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                nonlocal connections
+                connections += 1
+                super().setup()
+
+        self.server.RequestHandlerClass = CountingKeepAlive
+        id2 = "conv_exact-456"
+        id3 = "conv_exact-789"
+        snap2 = dict(self.snapshot, id=id2, status="running", harness="claude-code")
+        snap3 = dict(self.snapshot, id=id3, status="idle", harness="agy")
+        self.server.replies[f"/v1/sessions/{id2}?{QUERY}"] = (200, snap2, {})
+        self.server.replies[f"/v1/sessions/{id3}?{QUERY}"] = (200, snap3, {})
+
+        # Duplicate ID is deduplicated while preserving order.
+        result = self.run_status("--server", self.url, "--timeout", "2.5", ID, id2, ID, id3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(connections, 1)
+        self.assertEqual(
+            self.server.requests,
+            [
+                "/openapi.json",
+                SNAPSHOT,
+                f"/v1/sessions/{id2}?{QUERY}",
+                f"/v1/sessions/{id3}?{QUERY}",
+            ],
+        )
+        output = json.loads(result.stdout)
+        self.assertEqual(output["source"], "omnigent")
+        self.assertEqual(output["missing"], [])
+        self.assertEqual([s["id"] for s in output["sessions"]], [ID, id2, id3])
+        self.assertEqual([s["status"] for s in output["sessions"]], ["waiting", "running", "idle"])
+
+    def test_batch_flag_and_partial_missing_session(self):
+        class KeepAlive(Handler):
+            protocol_version = "HTTP/1.1"
+
+        self.server.RequestHandlerClass = KeepAlive
+        missing_id = "conv_missing-999"
+        id2 = "conv_found-2"
+        snap2 = dict(self.snapshot, id=id2, status="idle")
+        self.server.replies[f"/v1/sessions/{missing_id}?{QUERY}"] = (404, {"detail": PRIVATE}, {})
+        self.server.replies[f"/v1/sessions/{id2}?{QUERY}"] = (200, snap2, {})
+
+        # Explicit --batch with one ID (or duplicate ID pair) emits the batch envelope.
+        for extra in (("--batch", ID), (ID, ID)):
+            with self.subTest(extra=extra):
+                self.server.requests.clear()
+                single = self.run_status("--server", self.url, *extra)
+                self.assertEqual(single.returncode, 0, single.stderr)
+                self.assertEqual(self.server.requests, ["/openapi.json", SNAPSHOT])
+                single_out = json.loads(single.stdout)
+                self.assertEqual([s["id"] for s in single_out["sessions"]], [ID])
+                self.assertEqual(single_out["missing"], [])
+
+        # Partial missing exits 1 while returning found sessions and missing IDs without leaking 404 body.
+        self.server.requests.clear()
+        partial = self.run_status("--server", self.url, ID, missing_id, id2)
+        self.assertEqual(partial.returncode, 1, partial.stderr)
+        partial_out = json.loads(partial.stdout)
+        self.assertEqual([s["id"] for s in partial_out["sessions"]], [ID, id2])
+        self.assertEqual(partial_out["missing"], [missing_id])
+
+        # Malformed response on a later session aborts the batch with exit 3 and empty stdout.
+        self.server.replies[f"/v1/sessions/{id2}?{QUERY}"] = (200, {"id": PRIVATE, "status": "idle"}, {})
+        self.assert_error(self.run_status("--server", self.url, ID, id2), 3)
 
 
 if __name__ == "__main__":
