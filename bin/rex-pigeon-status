@@ -41,9 +41,10 @@ REX_TIMEOUT_S = 5
 HTTP_TIMEOUT_S = 10
 DEFAULT_IO_WORKERS = 8
 DEFAULT_QUOTA_CACHE_TTL_S = 60
-_GIT_CACHE_LOCK = threading.Lock()
 _GIT_CACHE_COND = threading.Condition()
 _GIT_CACHE_INFLIGHT: dict[int, set[str]] = {}
+_WT_CACHE_COND = threading.Condition()
+_WT_CACHE_INFLIGHT: dict[int, set[str]] = {}
 _QUOTA_CACHE_LOCK = threading.Lock()
 
 VALID_STATES = frozenset({"working", "idle", "limit_hit", "limit_reset", "exited"})
@@ -1837,14 +1838,13 @@ def _git_info_for_cwd(
     """Return (origin_slug, branch_name) for cwd, singleflight-memoized in git_cache."""
     cache_id = id(git_cache)
     with _GIT_CACHE_COND:
-        inflight = _GIT_CACHE_INFLIGHT.setdefault(cache_id, set())
-        while cwd in inflight:
+        while cwd in _GIT_CACHE_INFLIGHT.get(cache_id, ()):
             _GIT_CACHE_COND.wait()
         if cwd in git_cache:
             cached_slug, cached_branch = git_cache[cwd]
             if not need_branch or cached_branch:
                 return cached_slug, cached_branch
-        inflight.add(cwd)
+        _GIT_CACHE_INFLIGHT.setdefault(cache_id, set()).add(cwd)
 
     origin_slug: str | None = None
     branch = ""
@@ -1926,7 +1926,10 @@ def _read_git_head_branch(git_dir: Path, cwd: str) -> tuple[str | None, bool]:
 
 
 def resolve_worktree_repo(
-    cwd: str, git_cache: dict[str, tuple[str | None, str]] | None = None
+    cwd: str,
+    git_cache: dict[str, tuple[str | None, str]] | None = None,
+    *,
+    wt_cache: dict[str, dict] | None = None,
 ) -> dict:
     """Resolve a working directory or git worktree path back to canonical repo + branch.
 
@@ -1938,107 +1941,130 @@ def resolve_worktree_repo(
         return {"repo": None, "repo_slug": None, "branch": None, "is_worktree": False}
 
     trimmed = cleaned_cwd.rstrip("/") or "/"
-    path_repo: str | None = None
-    path_branch: str | None = None
-    is_worktree = False
+    cache_id = id(wt_cache) if wt_cache is not None else None
+    if wt_cache is not None:
+        with _WT_CACHE_COND:
+            while trimmed in _WT_CACHE_INFLIGHT.get(cache_id, ()):
+                _WT_CACHE_COND.wait()
+            if trimmed in wt_cache:
+                return dict(wt_cache[trimmed])
+            _WT_CACHE_INFLIGHT.setdefault(cache_id, set()).add(trimmed)
 
-    wt_match = WORKTREE_PATH_RE.search(trimmed)
-    if wt_match:
-        path_repo = wt_match.group(1)
-        path_branch = wt_match.group(2)
-        is_worktree = True
+    resolved: dict | None = None
+    try:
+        path_repo: str | None = None
+        path_branch: str | None = None
+        is_worktree = False
 
-    git_repo: str | None = None
-    git_branch: str | None = None
-    head_known = False
-    origin_slug: str | None = None
+        wt_match = WORKTREE_PATH_RE.search(trimmed)
+        if wt_match:
+            path_repo = wt_match.group(1)
+            path_branch = wt_match.group(2)
+            is_worktree = True
 
-    if os.path.isdir(cleaned_cwd):
-        cur = Path(cleaned_cwd)
-        top: Path | None = None
-        while True:
-            if (cur / ".git").exists():
-                top = cur
-                break
-            if cur.parent == cur:
-                break
-            cur = cur.parent
+        git_repo: str | None = None
+        git_branch: str | None = None
+        head_known = False
+        origin_slug: str | None = None
 
-        if top is not None:
-            dot_git = top / ".git"
-            git_dir: Path | None = None
-            if dot_git.is_file():
-                try:
-                    raw_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
-                    raw_line = []
-                if raw_line and raw_line[0].startswith("gitdir:"):
-                    target = raw_line[0][len("gitdir:") :].strip()
-                    if target:
-                        resolved_target = Path(target)
-                        if not resolved_target.is_absolute():
-                            resolved_target = Path(os.path.normpath(str(top / resolved_target)))
-                        git_dir = resolved_target
-            elif dot_git.is_dir():
-                git_dir = dot_git
+        if os.path.isdir(cleaned_cwd):
+            cur = Path(cleaned_cwd)
+            top: Path | None = None
+            while True:
+                if (cur / ".git").exists():
+                    top = cur
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
 
-            if git_dir is not None:
-                git_branch, head_known = _read_git_head_branch(git_dir, cleaned_cwd)
-                common_file = git_dir / "commondir"
-                if common_file.is_file():
-                    is_worktree = True
-                    common_dir: Path | None = None
+            if top is not None:
+                dot_git = top / ".git"
+                git_dir: Path | None = None
+                if dot_git.is_file():
                     try:
-                        raw_common = common_file.read_text(
-                            encoding="utf-8", errors="replace"
-                        ).strip()
+                        raw_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
                     except OSError:
-                        raw_common = ""
-                    if raw_common:
-                        candidate = Path(raw_common)
-                        if not candidate.is_absolute():
-                            candidate = Path(os.path.normpath(str(git_dir / candidate)))
-                        common_dir = candidate
-                    elif "/worktrees/" in str(git_dir):
-                        common_dir = Path(str(git_dir).split("/worktrees/", 1)[0])
-                    if common_dir is not None:
-                        base_name = common_dir.name
-                        if base_name.startswith("."):
-                            git_repo = common_dir.parent.name or None
-                        else:
-                            git_repo = (
-                                base_name[:-4] if base_name.endswith(".git") else base_name
-                            ) or None
-                elif head_known:
-                    git_repo = top.name or None
+                        raw_line = []
+                    if raw_line and raw_line[0].startswith("gitdir:"):
+                        target = raw_line[0][len("gitdir:") :].strip()
+                        if target:
+                            resolved_target = Path(target)
+                            if not resolved_target.is_absolute():
+                                resolved_target = Path(os.path.normpath(str(top / resolved_target)))
+                            git_dir = resolved_target
+                elif dot_git.is_dir():
+                    git_dir = dot_git
 
-                config_dir = common_dir if (common_file.is_file() and common_dir is not None) else git_dir
-                origin_slug = _read_origin_slug_from_git_config(config_dir / "config")
+                if git_dir is not None:
+                    git_branch, head_known = _read_git_head_branch(git_dir, cleaned_cwd)
+                    common_file = git_dir / "commondir"
+                    common_dir: Path | None = None
+                    if common_file.is_file():
+                        is_worktree = True
+                        try:
+                            raw_common = common_file.read_text(
+                                encoding="utf-8", errors="replace"
+                            ).strip()
+                        except OSError:
+                            raw_common = ""
+                        if raw_common:
+                            candidate = Path(raw_common)
+                            if not candidate.is_absolute():
+                                candidate = Path(os.path.normpath(str(git_dir / candidate)))
+                            common_dir = candidate
+                        elif "/worktrees/" in str(git_dir):
+                            common_dir = Path(str(git_dir).split("/worktrees/", 1)[0])
+                        if common_dir is not None:
+                            base_name = common_dir.name
+                            if base_name.startswith("."):
+                                git_repo = common_dir.parent.name or None
+                            else:
+                                git_repo = (
+                                    base_name[:-4] if base_name.endswith(".git") else base_name
+                                ) or None
+                    elif head_known:
+                        git_repo = top.name or None
 
-        if origin_slug is None or not head_known:
-            cache = git_cache if git_cache is not None else {}
-            fallback_slug, cached_branch = _git_info_for_cwd(
-                cleaned_cwd, cache, need_branch=not head_known
-            )
-            if origin_slug is None:
-                origin_slug = fallback_slug
-            if not head_known and cached_branch and cached_branch != "HEAD":
-                git_branch = cached_branch
-                head_known = True
+                    config_dir = common_dir if (common_file.is_file() and common_dir is not None) else git_dir
+                    origin_slug = _read_origin_slug_from_git_config(config_dir / "config")
 
-    repo_name = (
-        git_repo
-        or path_repo
-        or (origin_slug.split("/", 1)[1] if origin_slug else None)
-        or (os.path.basename(trimmed) or None)
-    )
-    branch = git_branch if head_known else path_branch
-    return {
-        "repo": repo_name,
-        "repo_slug": origin_slug,
-        "branch": branch or None,
-        "is_worktree": is_worktree,
-    }
+            if origin_slug is None or not head_known:
+                cache = git_cache if git_cache is not None else {}
+                fallback_slug, cached_branch = _git_info_for_cwd(
+                    cleaned_cwd, cache, need_branch=not head_known
+                )
+                if origin_slug is None:
+                    origin_slug = fallback_slug
+                if not head_known and cached_branch and cached_branch != "HEAD":
+                    git_branch = cached_branch
+                    head_known = True
+
+        repo_name = (
+            git_repo
+            or path_repo
+            or (origin_slug.split("/", 1)[1] if origin_slug else None)
+            or (os.path.basename(trimmed) or None)
+        )
+        branch = git_branch if head_known else path_branch
+        resolved = {
+            "repo": repo_name,
+            "repo_slug": origin_slug,
+            "branch": branch or None,
+            "is_worktree": is_worktree,
+        }
+        return dict(resolved)
+    finally:
+        if wt_cache is not None and cache_id is not None:
+            with _WT_CACHE_COND:
+                if resolved is not None:
+                    wt_cache[trimmed] = resolved
+                inflight_set = _WT_CACHE_INFLIGHT.get(cache_id)
+                if inflight_set is not None:
+                    inflight_set.discard(trimmed)
+                    if not inflight_set:
+                        _WT_CACHE_INFLIGHT.pop(cache_id, None)
+                _WT_CACHE_COND.notify_all()
 
 
 def map_block_to_repos(
@@ -2047,6 +2073,8 @@ def map_block_to_repos(
     block_label: str,
     repos: list[str],
     git_cache: dict[str, tuple[str | None, str]],
+    *,
+    wt_cache: dict[str, dict] | None = None,
 ) -> set[str]:
     """Map a Rex block to portfolio repo(s) via cwd/git worktree/remote/branch or labels."""
     canonical_by_key = {r.lower(): r for r in repos}
@@ -2069,7 +2097,7 @@ def map_block_to_repos(
         if cwd in seen_cwds:
             continue
         seen_cwds.add(cwd)
-        wt = resolve_worktree_repo(cwd, git_cache)
+        wt = resolve_worktree_repo(cwd, git_cache, wt_cache=wt_cache)
         origin_slug = wt["repo_slug"]
         branch = wt["branch"] or ""
         resolved_repo = wt["repo"] or ""
@@ -2119,6 +2147,7 @@ def inspect_board_sessions(
     unreadable = False
 
     git_cache: dict[str, tuple[str | None, str]] = {}
+    wt_cache: dict[str, dict] = {}
     working_repos: set[str] = set()
     idle_pane_count = 0
     idle_over_threshold_count = 0
@@ -2189,7 +2218,7 @@ def inspect_board_sessions(
             # An unreadable block is neither known idle nor dropped from idle timers.
             unreadable = True
             working_repos.update(
-                map_block_to_repos(proc_doc, session_label, block_label, repos, git_cache)
+                map_block_to_repos(proc_doc, session_label, block_label, repos, git_cache, wt_cache=wt_cache)
             )
             continue
 
@@ -2203,7 +2232,7 @@ def inspect_board_sessions(
         if is_working:
             block_idle_since.pop(bid, None)
             working_repos.update(
-                map_block_to_repos(proc_doc, session_label, block_label, repos, git_cache)
+                map_block_to_repos(proc_doc, session_label, block_label, repos, git_cache, wt_cache=wt_cache)
             )
         else:
             idle_pane_count += 1
@@ -2619,24 +2648,47 @@ def _check_lua_plugins_isolated(
                     time.sleep(0.05)
 
                 rpc_timeout = max(timeout_s + 7, 15)
-                check_proc = subprocess.run(
-                    [
-                        rex_bin,
-                        "--server",
-                        endpoint,
-                        "--autostart=false",
-                        f"--timeout={rpc_timeout}s",
-                        "config",
-                        "check",
-                        str(init_lua_path),
-                        "--json",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=rpc_timeout + 2,
-                )
+                check_cmd = [
+                    rex_bin,
+                    "--server",
+                    endpoint,
+                    "--autostart=false",
+                    f"--timeout={rpc_timeout}s",
+                    "config",
+                    "check",
+                    str(init_lua_path),
+                    "--json",
+                ]
+                actions_cmd = [
+                    rex_bin,
+                    "--server",
+                    endpoint,
+                    "--autostart=false",
+                    f"--timeout={rpc_timeout}s",
+                    "actions",
+                ]
+                with ThreadPoolExecutor(max_workers=2) as rpc_exec:
+                    check_fut = rpc_exec.submit(
+                        subprocess.run,
+                        check_cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=rpc_timeout + 2,
+                    )
+                    actions_fut = rpc_exec.submit(
+                        subprocess.run,
+                        actions_cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=rpc_timeout + 2,
+                    )
+                    check_proc = check_fut.result()
+                    actions_proc = actions_fut.result()
+
                 diag_plugins: set[str] = set()
                 check_action_names: list[str] = []
                 if check_proc.stdout.strip():
@@ -2665,21 +2717,6 @@ def _check_lua_plugins_isolated(
                     diag_plugins.add(pname)
                     failures.append({"plugin": pname, "error": err_txt, "check": "lua"})
 
-                actions_proc = subprocess.run(
-                    [
-                        rex_bin,
-                        "--server",
-                        endpoint,
-                        "--autostart=false",
-                        f"--timeout={rpc_timeout}s",
-                        "actions",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=rpc_timeout + 2,
-                )
                 if actions_proc.returncode != 0:
                     err_txt = _sanitize_error_text(actions_proc.stderr or "rex actions failed")
                     failures.append({"plugin": "rex-lua", "error": err_txt, "check": "lua"})
@@ -2757,13 +2794,6 @@ def run_plugin_health_checks(
     )
     failures: list[dict] = []
 
-    if init_lua_path.is_file():
-        failures.extend(
-            _check_lua_plugins_isolated(
-                rex_bin, init_lua_path, lua_plugins, cache_dir, timeout_s
-            )
-        )
-
     cli_targets: list[tuple[str, str, tuple[str, ...], str]] = []
     for p in lua_plugins:
         if p["name"] == "rex-atuin":
@@ -2789,10 +2819,35 @@ def run_plugin_health_checks(
     for name, path in cli_plugins.items():
         cli_targets.append((name, str(path), ("--help",), "cli"))
 
-    cli_results = _parallel_map(
-        lambda item: _check_cli_plugin(item[0], item[1], item[2], timeout_s, check=item[3]),
-        cli_targets,
-    )
+    has_lua = init_lua_path.is_file()
+    if has_lua and cli_targets:
+        with ThreadPoolExecutor(max_workers=2) as check_exec:
+            lua_fut = check_exec.submit(
+                _check_lua_plugins_isolated,
+                rex_bin,
+                init_lua_path,
+                lua_plugins,
+                cache_dir,
+                timeout_s,
+            )
+            cli_fut = check_exec.submit(
+                _parallel_map,
+                lambda item: _check_cli_plugin(item[0], item[1], item[2], timeout_s, check=item[3]),
+                cli_targets,
+            )
+            failures.extend(lua_fut.result())
+            cli_results = cli_fut.result()
+    else:
+        if has_lua:
+            failures.extend(
+                _check_lua_plugins_isolated(
+                    rex_bin, init_lua_path, lua_plugins, cache_dir, timeout_s
+                )
+            )
+        cli_results = _parallel_map(
+            lambda item: _check_cli_plugin(item[0], item[1], item[2], timeout_s, check=item[3]),
+            cli_targets,
+        )
     for fail in cli_results:
         if fail:
             failures.append(fail)
@@ -3951,6 +4006,7 @@ def collect_triage_snapshot(
         quotas = {}
 
     git_cache: dict[str, tuple[str | None, str]] = {}
+    wt_cache: dict[str, dict] = {}
 
     _session_entries, block_targets = _collect_terminal_blocks(
         rex_bin, sessions_list, watch=watch
@@ -4036,7 +4092,7 @@ def collect_triage_snapshot(
         elif state != "working" and state != "limit_hit" and osc_state not in ("blocked", "error") and osc_msg:
             ask = detect_ask_in_text(osc_msg)
 
-        wt = resolve_worktree_repo(cand["cwd"], git_cache)
+        wt = resolve_worktree_repo(cand["cwd"], git_cache, wt_cache=wt_cache)
         is_other = harness == "unknown"
 
         bucket, reason = classify_triage_pane(
@@ -4676,21 +4732,6 @@ def main(argv: list[str] | None = None) -> int:
 
         now = time.time()
         scan_cache: dict = {}
-        new_events = evaluate_once(
-            str(rex_bin),
-            state,
-            host,
-            now,
-            heartbeat_interval=heartbeat_interval,
-            watch_sessions=watch,
-            include_all_sessions=include_all,
-            allow_capture=allow_capture,
-            scan_cache=scan_cache,
-            state_dir=state_dir,
-            quota_cache_ttl_s=quota_cache_ttl_s,
-            write_quota_cache=not args.dry_run,
-        )
-
         det_state = load_detector_state(state_dir)
         det_dirty = False
 
@@ -4767,7 +4808,7 @@ def main(argv: list[str] | None = None) -> int:
                     det_state.pop(k, None)
             return evs
 
-        def _run_plugins_detector() -> list[dict]:
+        def _run_plugins_detector(plugins_det_state: dict) -> list[dict]:
             xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
             init_lua_path = Path(
                 args.plugins_init_lua
@@ -4807,12 +4848,7 @@ def main(argv: list[str] | None = None) -> int:
                 or str(plugins_cfg.get("rex_bin") or "")
                 or str(rex_bin)
             )
-            plugins_det_state = {
-                k: det_state[k]
-                for k in ("plugins_health",)
-                if k in det_state
-            }
-            evs = evaluate_plugins_health(
+            return evaluate_plugins_health(
                 plugins_rex_bin,
                 plugins_det_state,
                 host,
@@ -4825,36 +4861,51 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=timeout_s,
                 extra_cli_plugins=extra_cli_list,
             )
-            if "plugins_health" in plugins_det_state:
-                det_state["plugins_health"] = plugins_det_state["plugins_health"]
-            return evs
 
-        if not board_disabled and not plugins_disabled:
-            with ThreadPoolExecutor(max_workers=2) as det_exec:
-                board_fut = det_exec.submit(_run_board_detector)
-                plugins_fut = det_exec.submit(_run_plugins_detector)
+        # Plugins health is independent of live session inspection, so overlap it with evaluate_once.
+        plugins_det_state = (
+            {"plugins_health": dict(det_state["plugins_health"])}
+            if isinstance(det_state.get("plugins_health"), dict)
+            else {}
+        )
+        plugins_exec = ThreadPoolExecutor(max_workers=1) if not plugins_disabled else None
+        plugins_fut = (
+            plugins_exec.submit(_run_plugins_detector, plugins_det_state)
+            if plugins_exec is not None
+            else None
+        )
+        try:
+            new_events = evaluate_once(
+                str(rex_bin),
+                state,
+                host,
+                now,
+                heartbeat_interval=heartbeat_interval,
+                watch_sessions=watch,
+                include_all_sessions=include_all,
+                allow_capture=allow_capture,
+                scan_cache=scan_cache,
+                state_dir=state_dir,
+                quota_cache_ttl_s=quota_cache_ttl_s,
+                write_quota_cache=not args.dry_run,
+            )
+            if not board_disabled:
                 try:
-                    new_events.extend(board_fut.result())
+                    new_events.extend(_run_board_detector())
                     det_dirty = True
                 except Exception as err:
                     print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
+            if plugins_fut is not None:
                 try:
                     new_events.extend(plugins_fut.result())
+                    if "plugins_health" in plugins_det_state:
+                        det_state["plugins_health"] = plugins_det_state["plugins_health"]
                     det_dirty = True
                 except Exception as err:
                     print(f"rex-pigeon-status: plugins_health error: {type(err).__name__}", file=sys.stderr)
-        elif not board_disabled:
-            try:
-                new_events.extend(_run_board_detector())
-                det_dirty = True
-            except Exception as err:
-                print(f"rex-pigeon-status: board_starved error: {type(err).__name__}", file=sys.stderr)
-        elif not plugins_disabled:
-            try:
-                new_events.extend(_run_plugins_detector())
-                det_dirty = True
-            except Exception as err:
-                print(f"rex-pigeon-status: plugins_health error: {type(err).__name__}", file=sys.stderr)
+        finally:
+            if plugins_exec is not None:
+                plugins_exec.shutdown(wait=True)
 
         if args.dry_run:
             for ev in new_events:
